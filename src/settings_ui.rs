@@ -123,7 +123,7 @@ impl SettingsUi {
             + 3.0 * row_h
             + gap
             + sec_h
-            + 5.0 * row_h
+            + 6.0 * row_h
             + gap
             + sec_h
             + formats_rows * 30.0 * d
@@ -250,6 +250,19 @@ impl SettingsUi {
         self.row_toggle(r, "首尾循环", s.wrap, 5, left, right, cy, row_h, d, a);
         cy += row_h;
         self.row_toggle(r, "显示导航栏", s.nav_bar, 7, left, right, cy, row_h, d, a);
+        cy += row_h;
+        self.row_toggle(
+            r,
+            "详情默认展示",
+            s.details_default,
+            8,
+            left,
+            right,
+            cy,
+            row_h,
+            d,
+            a,
+        );
         cy += row_h;
         self.row_segment(
             r, "打开时缩放",
@@ -550,6 +563,8 @@ impl SettingsUi {
                     s.wrap = !s.wrap;
                 } else if slot == 7 {
                     s.nav_bar = !s.nav_bar;
+                } else if slot == 8 {
+                    s.details_default = !s.details_default;
                 }
                 Action::Changed
             }

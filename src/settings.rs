@@ -88,6 +88,7 @@ pub struct Settings {
     pub wheel: WheelMode,
     pub wrap: bool,
     pub nav_bar: bool,
+    pub details_default: bool,
     pub open_zoom: OpenZoom,
     pub fs_bg: FullscreenBg,
 }
@@ -102,6 +103,7 @@ impl Default for Settings {
             wheel: WheelMode::Zoom,
             wrap: false,
             nav_bar: false,
+            details_default: false,
             open_zoom: OpenZoom::Smart,
             fs_bg: FullscreenBg::Backdrop,
         }
@@ -179,6 +181,9 @@ impl Settings {
                 "nav_bar" => {
                     s.nav_bar = matches!(value, "1" | "true" | "yes" | "on");
                 }
+                "details_default" => {
+                    s.details_default = matches!(value, "1" | "true" | "yes" | "on");
+                }
                 "open_zoom" => {
                     s.open_zoom = match value {
                         "fit" => OpenZoom::Fit,
@@ -239,6 +244,10 @@ impl Settings {
         }));
         out.push_str(&format!("wrap={}\n", if self.wrap { 1 } else { 0 }));
         out.push_str(&format!("nav_bar={}\n", if self.nav_bar { 1 } else { 0 }));
+        out.push_str(&format!(
+            "details_default={}\n",
+            if self.details_default { 1 } else { 0 }
+        ));
         out.push_str(&format!("open_zoom={}\n", match self.open_zoom {
             OpenZoom::Smart => "smart",
             OpenZoom::Fit => "fit",

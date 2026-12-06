@@ -12,7 +12,7 @@ The name comes from **mi casa** ("my home" in Spanish). Photos should live in yo
 
 ## Features
 
-- **One exe, ~700 KB.** No third-party DLLs, no installer, no runtime.
+- **One exe, ~750 KB.** No third-party DLLs, no installer, no runtime.
 - **Opens instantly.** Fullscreen, blurred desktop behind the photo, image centred and not stretched to the edges.
 - **Everything the OS can decode:** JPEG / PNG / TIFF / BMP / GIF / WebP / HEIC and more, with EXIF orientation applied.
 - **Big images don't blow up memory.** Decoded at display resolution, not at source resolution.
@@ -20,6 +20,7 @@ The name comes from **mi casa** ("my home" in Spanish). Photos should live in yo
 - **Two modes:** fullscreen and window. Double-click the title strip to switch; the window supports Aero Snap.
 - **Bottom filmstrip:** optional. Collapses to a thick line at the bottom; slides out when the mouse approaches the bottom edge, wheel scrolls horizontally, click to switch.
 - **Small images stay reasonable:** photo formats still fit the window; PNG/GIF/WebP graphics are capped at 4× and 45% of the screen's short side, and tiny icons use integer nearest-neighbour scaling.
+- **Details panel:** docks on the right and shrinks the image; shows an RGB histogram, file info, camera/lens/exposure metadata, with GPS hidden by default. Click ⓘ or press `I` to toggle.
 - **Single instance.** Opening another photo reuses the existing window.
 
 ## Usage
@@ -34,7 +35,7 @@ You can also drag and drop an image onto `micasa.exe`.
 |---|---|
 | Wheel | Zoom at cursor (switchable to paging in Settings; Ctrl+wheel always zooms) |
 | Drag (zoomed) | Pan, with rubber-band edges |
-| Double-click image | Toggle fit / 100% |
+| Double-click image | Toggle the smart/fit base and 100% |
 | Click image | Show / hide the overlay |
 | Click outside image | Toggle window / fullscreen |
 | Double-click title strip | Fullscreen |
@@ -42,8 +43,9 @@ You can also drag and drop an image onto `micasa.exe`.
 | ← / → | Previous / next image |
 | R / Shift+R | Rotate 90° CW / CCW |
 | 0 / 1 | Fit / 100% |
+| I | Toggle the details panel |
 | F11 | Window / fullscreen |
-| Esc | Close |
+| Esc | Close details, then settings, then the app |
 
 ## Settings
 
@@ -58,6 +60,7 @@ Click the gear in the top-right corner. Changes apply immediately:
 | Wheel action | Zoom / paging |
 | Wrap navigation | On / off |
 | Navigation bar | On / off (bottom filmstrip, reveals near the bottom) |
+| Details open by default | Open the panel on launch; manual close only affects the current session |
 | Zoom on open | Smart / fit / 100% |
 | Fullscreen background | Blurred desktop / solid black |
 

@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::decode::{Decoder, Event, Frame, WM_FRAME_READY};
+use crate::details::Details;
 use crate::files;
 use crate::log;
 use crate::render::{rect, Align, Bitmap, Color, Renderer, BG};
@@ -56,7 +57,7 @@ fn ease_in_cubic(t: f32) -> f32 {
 const TIMER_TICK: usize = 1;
 const TITLE_H: f32 = 36.0;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
-const CAPSULE_W: f32 = 130.0;
+const CAPSULE_W: f32 = 156.0;
 const CAPSULE_H: f32 = 26.0;
 
 // 右上角加载状态：150ms 内完成就当没发生；转圈至少停留 300ms 再切对勾；
@@ -110,6 +111,7 @@ struct Loaded {
     full_side: u32,
     is_preview: bool,
     has_alpha: bool,
+    hist: Vec<u32>,
 }
 
 /// 右上角加载指示的状态机。refine 不参与，避免每次缩放都转圈。
@@ -200,6 +202,15 @@ struct App {
     thumbs: HashMap<PathBuf, ThumbState>,
     strip_gen: u64,
     film: Filmstrip,
+    details_open: bool,
+    last_details_default: bool,
+    details_scroll: f32,
+    details_max_scroll: f32,
+    details_gps_hit: Option<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F>,
+    details: Option<Details>,
+    details_key: Option<(PathBuf, u64)>,
+    details_show_gps: bool,
+    hist_bmp: Option<Bitmap>,
     last_title_click: Option<(Instant, f32, f32)>,
     dbl_test: Option<(Instant, u8)>,
     anim_logged: u8,
@@ -250,6 +261,7 @@ pub fn run(path: PathBuf) -> Result<()> {
     let decoder = Decoder::spawn(hwnd);
     let thumb_worker = ThumbWorker::spawn(hwnd);
     let settings = Settings::load();
+    let details_default = settings.details_default;
     let animations = crate::window::animations_enabled();
     let image_anim = settings.image_anim.enabled(animations);
     let (folder, index) = files::siblings(&path, &settings);
@@ -307,6 +319,15 @@ pub fn run(path: PathBuf) -> Result<()> {
         thumbs: HashMap::new(),
         strip_gen: 0,
         film: Filmstrip::new(),
+        details_open: details_default,
+        last_details_default: details_default,
+        details_scroll: 0.0,
+        details_max_scroll: 0.0,
+        details_gps_hit: None,
+        details: None,
+        details_key: None,
+        details_show_gps: false,
+        hist_bmp: None,
         last_title_click: None,
         dbl_test: std::env::var_os("MICASA_DBLTEST").map(|_| (Instant::now(), 0)),
         anim_logged: 0,
@@ -428,8 +449,21 @@ impl App {
         ((rc.right - rc.left).max(1) as f32, (rc.bottom - rc.top).max(1) as f32)
     }
 
+    fn details_width_for(&self, cw: f32) -> f32 {
+        if self.details_open {
+            (320.0 * self.dpi).min(cw * 0.45)
+        } else {
+            0.0
+        }
+    }
+
+    fn content(&self) -> (f32, f32) {
+        let (cw, ch) = self.client();
+        (cw - self.details_width_for(cw), ch)
+    }
+
     fn max_side(&self) -> u32 {
-        let (w, h) = self.client();
+        let (w, h) = self.content();
         (((w.max(h) as f64) * 1.5) as u32).clamp(1024, 8192)
     }
 
@@ -469,6 +503,12 @@ impl App {
         self.error = None;
         self.load_mark = LoadMark::Pending { since: Instant::now() };
         self.requested_side = 0;
+        self.details = None;
+        self.details_key = None;
+        self.details_scroll = 0.0;
+        self.details_show_gps = false;
+        self.details_gps_hit = None;
+        self.hist_bmp = None;
         self.appear = 0.0;
         self.last_input = Instant::now();
         self.overlay_alpha = 1.0;
@@ -520,6 +560,8 @@ impl App {
             self.view.zoom,
             self.image_dims.1 * self.view.zoom
         ));
+        let analysis = sample_pixels(&frame.pixels);
+        let hist = histogram(&analysis);
         match self.renderer.upload(frame.width, frame.height, &frame.pixels) {
             Ok(bitmap) => {
                 self.frame = Some(Loaded {
@@ -529,6 +571,7 @@ impl App {
                     full_side: frame.full_side,
                     is_preview: frame.preview,
                     has_alpha: frame.has_alpha,
+                    hist,
                 });
                 self.image_dims = disp;
                 log::line(&format!(
@@ -536,7 +579,7 @@ impl App {
                     frame.gen, frame.width, frame.height
                 ));
                 self.requested_side = frame.width.max(frame.height);
-                let (vw, vh) = self.client();
+                let (vw, vh) = self.content();
                 if first {
                     let (iw, ih) = self.image_dims;
                     let (vwf, vhf) = (vw as f64, vh as f64);
@@ -596,6 +639,10 @@ impl App {
                 if settles_load {
                     self.settle_load(Instant::now());
                 }
+                self.hist_bmp = None;
+                if self.details_open {
+                    self.ensure_details();
+                }
                 self.error = None;
                 crate::log::line("uploaded");
                 if self.start_in_window && !self.toggled_once {
@@ -617,6 +664,7 @@ impl App {
 
     fn layout(&self) -> Layout {
         let (cw, ch) = self.client();
+        let (vw, _) = self.content();
         let d = self.dpi;
         let capsule_w = CAPSULE_W * d;
         let capsule_h = CAPSULE_H * d;
@@ -626,7 +674,7 @@ impl App {
             title_h: TITLE_H * d,
             capsule,
             left_arrow: (24.0 * d + 20.0 * d, arrows.1),
-            right_arrow: (cw - 24.0 * d - 20.0 * d, arrows.1),
+            right_arrow: (vw - 24.0 * d - 20.0 * d, arrows.1),
             arrow_r: 20.0 * d,
         }
     }
@@ -635,7 +683,7 @@ impl App {
         if self.frame.is_none() {
             return None;
         }
-        let (vw, vh) = self.client();
+        let (vw, vh) = self.content();
         let (x, y, w, h) = self
             .view
             .image_rect(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
@@ -667,13 +715,16 @@ impl App {
                 let wi = (work.right - work.left) as f64;
                 let hi = (work.bottom - work.top) as f64;
                 let big = std::env::var_os("MICASA_WINBIG").is_some();
-                let (ww, wh) = if big {
+                let (mut ww, wh) = if big {
                     // 调试用：窗口铺满工作区，照片四周留出边距观察亚克力
                     (wi, hi)
                 } else {
                     let scale = (wi / w).min(hi / h).min(1.0);
                     ((w * scale).max(320.0), (h * scale).max(240.0))
                 };
+                if self.details_open && !big {
+                    ww = (ww + (320.0 * self.dpi) as f64).min(wi);
+                }
                 let cx = x + w * 0.5;
                 let cy = y + h * 0.5;
                 let left = (cx - ww * 0.5).clamp(work.left as f64, (work.right as f64 - ww).max(work.left as f64));
@@ -692,13 +743,25 @@ impl App {
                 }
                 crate::log::line(&format!("toggle -> window {}x{}", ww, wh));
                 self.pinned_hidden = false;
-        self.mode = Mode::Window;
-                // 窗口正好包住图片：居中
-                let (vw, vh) = self.client();
-                let _ = self.renderer.resize(vw as u32, vh as u32);
-                self.view.cx = self.image_dims.0 * 0.5;
-                self.view.cy = self.image_dims.1 * 0.5;
-                self.view.clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+                self.mode = Mode::Window;
+                let (cw, ch) = self.client();
+                let _ = self.renderer.resize(cw as u32, ch as u32);
+                let (vw, vh) = self.content();
+                if self.details_open {
+                    self.view.reset_fit(
+                        self.image_dims.0,
+                        self.image_dims.1,
+                        vw as f64,
+                        vh as f64,
+                    );
+                    self.zoom_target = self.view.zoom;
+                } else {
+                    // 窗口正好包住图片：居中
+                    self.view.cx = self.image_dims.0 * 0.5;
+                    self.view.cy = self.image_dims.1 * 0.5;
+                    self.view
+                        .clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+                }
             }
             Mode::Window => {
                 let mon = crate::window::monitor_rect(self.hwnd);
@@ -706,8 +769,9 @@ impl App {
                 self.pinned_hidden = false;
                 self.mode = Mode::Fullscreen;
                 self.dpi = crate::window::dpi(self.hwnd);
-                let (vw, vh) = self.client();
-                let _ = self.renderer.resize(vw as u32, vh as u32);
+                let (cw, ch) = self.client();
+                let _ = self.renderer.resize(cw as u32, ch as u32);
+                let (vw, vh) = self.content();
                 // 回到全屏一律重新 fit，保证和第一次打开是同一个样子
                 self.view
                     .reset_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
@@ -727,7 +791,7 @@ impl App {
 
     /// 整体插值到目标缩放：起点和终点都算好，避免中途被夹紧拉扯出现方向反转。
     fn animate_to_zoom(&mut self, z1: f64, anchor: Option<(f64, f64)>) {
-        let (vw, vh) = self.client();
+        let (vw, vh) = self.content();
         let (iw, ih) = self.image_dims;
         if iw <= 0.0 || ih <= 0.0 {
             return;
@@ -789,8 +853,92 @@ impl App {
         self.open_current();
     }
 
+    fn toggle_details(&mut self) {
+        self.set_details(!self.details_open);
+    }
+
+    fn set_details(&mut self, open: bool) {
+        if self.details_open == open {
+            return;
+        }
+        let (ovw, ovh) = self.content();
+        let fit_old = View::fit_zoom(
+            self.image_dims.0,
+            self.image_dims.1,
+            ovw as f64,
+            ovh as f64,
+        );
+        let was_fit = (self.view.zoom - fit_old).abs() < 1e-4;
+        self.details_open = open;
+        log::line(if open { "details open" } else { "details close" });
+        self.details_scroll = 0.0;
+        self.details_gps_hit = None;
+        self.hist_bmp = None;
+        let (vw, vh) = self.content();
+        if self.frame.is_some() {
+            if was_fit {
+                let z = View::fit_zoom(
+                    self.image_dims.0,
+                    self.image_dims.1,
+                    vw as f64,
+                    vh as f64,
+                );
+                if self.image_anim {
+                    self.animate_to_zoom(z, None);
+                } else {
+                    self.view
+                        .reset_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+                    self.zoom_target = self.view.zoom;
+                }
+            } else {
+                self.view
+                    .clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+            }
+        }
+        if open {
+            self.ensure_details();
+        }
+        self.film.center_pending = true;
+        self.last_input = Instant::now();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn ensure_details(&mut self) {
+        if !self.details_open || self.frame.is_none() {
+            return;
+        }
+        let key = (self.path.clone(), self.gen);
+        if self.details_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.details = Some(crate::details::load(
+            &self.path,
+            (self.image_dims.0 as u32, self.image_dims.1 as u32),
+        ));
+        self.details_key = Some(key);
+        self.hist_bmp = None;
+    }
+
+    fn ensure_hist(&mut self) {
+        if !self.details_open || self.hist_bmp.is_some() {
+            return;
+        }
+        let Some(frame) = &self.frame else {
+            return;
+        };
+        if frame.hist.is_empty() {
+            return;
+        }
+        let buf = hist_pixels(&frame.hist);
+        if let Ok(b) = self.renderer.upload(256, 96, &buf) {
+            self.hist_bmp = Some(b);
+        }
+    }
+
     fn base_zoom(&self) -> f64 {
-        let (vw, vh) = self.client();
+        let (vw, vh) = self.content();
         let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
         match self.settings.open_zoom {
             OpenZoom::Smart => View::smart_zoom(
@@ -842,6 +990,7 @@ impl App {
 
     fn draw(&mut self) {
         let (cw, ch) = self.client();
+        let (vw, vh) = self.content();
         let (sw, sh) = self.renderer.size();
         // 背景按交换链尺寸铺满，而不是 client：窗口刚显示时 GetClientRect
         // 可能短暂返回错误高度（实测 48px），漏掉的区域会被 DWM 显示成白色。
@@ -872,7 +1021,7 @@ impl App {
 
         let (ix, iy, iw, ih) =
             self.view
-                .image_rect(self.image_dims.0, self.image_dims.1, cw as f64, ch as f64);
+                .image_rect(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
         // 打开/关闭：0.86 -> 1.0，ease-out（关闭时 ease-in）
         let e = if self.closing.is_some() {
             ease_in_cubic(self.appear)
@@ -880,8 +1029,8 @@ impl App {
             ease_out_cubic(self.appear)
         };
         let s = (0.86 + 0.14 * e) as f64;
-        let cx0 = cw as f64 * 0.5;
-        let cy0 = ch as f64 * 0.5;
+        let cx0 = vw as f64 * 0.5;
+        let cy0 = vh as f64 * 0.5;
         let ix2 = cx0 + (ix - cx0) * s;
         let iy2 = cy0 + (iy - cy0) * s;
         let iw2 = iw * s;
@@ -908,8 +1057,8 @@ impl App {
                 let ph = prev.height as f64 * self.view.zoom;
                 let dx = self.prev_dir * 14.0 * (1.0 - t) * self.dpi;
                 rect(
-                    (cw as f64 * 0.5 - pw * 0.5) as f32 + dx,
-                    (ch as f64 * 0.5 - ph * 0.5) as f32,
+                    (vw as f64 * 0.5 - pw * 0.5) as f32 + dx,
+                    (vh as f64 * 0.5 - ph * 0.5) as f32,
                     pw as f32,
                     ph as f32,
                 )
@@ -928,6 +1077,8 @@ impl App {
                 self.renderer.image(&loaded.bitmap, dst, a, hq);
             }
         }
+
+        self.draw_details(cw, ch);
 
         let layout = self.layout();
         let cap = (
@@ -966,7 +1117,12 @@ impl App {
             self.renderer
                 .text(
                     &name,
-                    rect(24.0 * self.dpi, 11.0 * self.dpi, cw - 200.0 * self.dpi, layout.title_h),
+                    rect(
+                        24.0 * self.dpi,
+                        11.0 * self.dpi,
+                        (vw - 260.0 * self.dpi).max(80.0),
+                        layout.title_h,
+                    ),
                     13.0,
                     Color::rgba(255, 255, 255, 0.65 * a),
                     Align::Left,
@@ -983,7 +1139,7 @@ impl App {
                 1.0,
             );
 
-            let icons = ["⇱", "↺", "↻", "⚙", "✕"];
+            let icons = ["⇱", "↺", "↻", "ⓘ", "⚙", "✕"];
             for (i, glyph) in icons.iter().enumerate() {
                 let slot = layout.capsule.left + (i as f32) * 26.0 * self.dpi;
                 if self.pressed_button == Some(i) || self.hover_button == Some(i) {
@@ -1037,7 +1193,7 @@ impl App {
         }
 
         self.draw_load_mark();
-        self.draw_filmstrip(cw, ch);
+        self.draw_filmstrip(vw, vh);
 
         if self.mode == Mode::Window {
             self.renderer.stroke_round(
@@ -1112,6 +1268,10 @@ impl App {
         } else {
             self.film.near = false;
         }
+        if self.settings.details_default != self.last_details_default {
+            self.last_details_default = self.settings.details_default;
+            self.set_details(self.settings.details_default);
+        }
         let (folder, index) = files::siblings(&self.path, &self.settings);
         self.folder = folder;
         self.index = index;
@@ -1135,6 +1295,245 @@ impl App {
     }
 
     /// 加载指示画在胶囊左侧，但不吃 overlay 的透明度：胶囊淡出了它也要在。
+    fn draw_details(&mut self, cw: f32, ch: f32) {
+        if !self.details_open {
+            return;
+        }
+        let pw = self.details_width_for(cw);
+        if pw < 80.0 {
+            return;
+        }
+        let d = self.dpi;
+        let px = cw - pw;
+        let pad = 18.0 * d;
+        self.renderer
+            .fill(rect(px, 0.0, pw, ch), Color::rgba(18, 18, 21, 0.97));
+        self.renderer.line(
+            px,
+            0.0,
+            px,
+            ch,
+            Color::rgba(255, 255, 255, 0.10),
+            1.0,
+        );
+
+        let name = self
+            .path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let name = truncate(&name, 34);
+        self.renderer
+            .text(
+                "详情",
+                rect(px + pad, 70.0 * d, pw - pad * 2.0, 20.0 * d),
+                13.0 * d,
+                Color::rgba(255, 255, 255, 0.88),
+                Align::Left,
+            )
+            .ok();
+        self.renderer
+            .text(
+                &name,
+                rect(px + pad, 94.0 * d, pw - pad * 2.0, 20.0 * d),
+                12.0 * d,
+                Color::rgba(255, 255, 255, 0.70),
+                Align::Left,
+            )
+            .ok();
+        self.renderer
+            .text(
+                &format!(
+                    "{} × {}  ·  {:.1} MP",
+                    self.image_dims.0 as u32,
+                    self.image_dims.1 as u32,
+                    self.image_dims.0 * self.image_dims.1 / 1e6
+                ),
+                rect(px + pad, 112.0 * d, pw - pad * 2.0, 18.0 * d),
+                10.0 * d,
+                Color::rgba(255, 255, 255, 0.42),
+                Align::Left,
+            )
+            .ok();
+
+        self.ensure_hist();
+        let chart = rect(px + pad, 132.0 * d, pw - pad * 2.0, 84.0 * d);
+        self.renderer
+            .fill_round(chart, 6.0 * d, Color::rgba(10, 10, 12, 0.75));
+        self.renderer.stroke_round(
+            chart,
+            6.0 * d,
+            Color::rgba(255, 255, 255, 0.08),
+            1.0,
+        );
+        if let Some(bmp) = &self.hist_bmp {
+            self.renderer.image(
+                bmp,
+                rect(chart.left + 1.0, chart.top + 1.0, chart.right - chart.left - 2.0, chart.bottom - chart.top - 2.0),
+                1.0,
+                false,
+            );
+        } else {
+            self.renderer
+                .text(
+                    "直方图计算中…",
+                    rect(chart.left, chart.top, chart.right - chart.left, chart.bottom - chart.top),
+                    10.0 * d,
+                    Color::rgba(255, 255, 255, 0.35),
+                    Align::Center,
+                )
+                .ok();
+        }
+
+        // 滚动区
+        let top = 226.0 * d;
+        let view_h = (ch - top - 8.0 * d).max(1.0);
+        let mut total = 0.0;
+        if let Some(details) = &self.details {
+            for sec in &details.sections {
+                total += 26.0 * d + sec.rows.len() as f32 * 34.0 * d + 8.0 * d;
+            }
+            if !details.gps.is_empty() {
+                total += 26.0 * d
+                    + if self.details_show_gps {
+                        details.gps.len() as f32 * 32.0 * d + 24.0 * d
+                    } else {
+                        32.0 * d
+                    };
+            }
+        }
+        self.details_max_scroll = (total - view_h).max(0.0);
+        self.details_scroll = self.details_scroll.clamp(0.0, self.details_max_scroll);
+        self.details_gps_hit = None;
+
+        let clip = rect(px, top, pw, view_h);
+        self.renderer.push_clip(clip);
+        let mut y = top - self.details_scroll;
+        if let Some(details) = &self.details {
+            for sec in &details.sections {
+                self.renderer
+                    .text(
+                        sec.title,
+                        rect(px + pad, y + 4.0 * d, pw - pad * 2.0, 16.0 * d),
+                        10.5 * d,
+                        Color::rgba(255, 255, 255, 0.40),
+                        Align::Left,
+                    )
+                    .ok();
+                let lx = px + pad + 42.0 * d;
+                self.renderer.line(
+                    lx,
+                    y + 12.0 * d,
+                    px + pw - pad,
+                    y + 12.0 * d,
+                    Color::rgba(255, 255, 255, 0.07),
+                    1.0,
+                );
+                y += 26.0 * d;
+                for (label, value) in &sec.rows {
+                    self.renderer
+                        .text(
+                            label,
+                            rect(px + pad, y, pw - pad * 2.0, 14.0 * d),
+                            9.5 * d,
+                            Color::rgba(255, 255, 255, 0.40),
+                            Align::Left,
+                        )
+                        .ok();
+                    self.renderer
+                        .text(
+                            value,
+                            rect(px + pad, y + 13.0 * d, pw - pad * 2.0, 18.0 * d),
+                            11.0 * d,
+                            Color::rgba(255, 255, 255, 0.82),
+                            Align::Left,
+                        )
+                        .ok();
+                    y += 34.0 * d;
+                }
+                y += 8.0 * d;
+            }
+            if !details.gps.is_empty() {
+                self.renderer
+                    .text(
+                        "位置",
+                        rect(px + pad, y + 4.0 * d, pw - pad * 2.0, 16.0 * d),
+                        10.5 * d,
+                        Color::rgba(255, 255, 255, 0.40),
+                        Align::Left,
+                    )
+                    .ok();
+                y += 26.0 * d;
+                if self.details_show_gps {
+                    for (label, value) in &details.gps {
+                        self.renderer
+                            .text(
+                                label,
+                                rect(px + pad, y, pw - pad * 2.0, 14.0 * d),
+                                9.5 * d,
+                                Color::rgba(255, 255, 255, 0.40),
+                                Align::Left,
+                            )
+                            .ok();
+                        self.renderer
+                            .text(
+                                value,
+                                rect(px + pad, y + 13.0 * d, pw - pad * 2.0, 18.0 * d),
+                                11.0 * d,
+                                Color::rgba(255, 255, 255, 0.82),
+                                Align::Left,
+                            )
+                            .ok();
+                        y += 32.0 * d;
+                    }
+                    let hit = rect(px + pad, y, pw - pad * 2.0, 24.0 * d);
+                    self.renderer
+                        .text(
+                            "点击隐藏位置",
+                            rect(hit.left, hit.top, hit.right - hit.left, hit.bottom - hit.top),
+                            9.5 * d,
+                            Color::rgba(255, 255, 255, 0.38),
+                            Align::Left,
+                        )
+                        .ok();
+                    self.details_gps_hit = Some(hit);
+                } else {
+                    let hit = rect(px + pad, y, pw - pad * 2.0, 26.0 * d);
+                    self.renderer
+                        .fill_round(hit, 6.0 * d, Color::rgba(255, 255, 255, 0.06));
+                    self.renderer
+                        .text(
+                            "位置信息已隐藏 · 点击显示",
+                            rect(hit.left + 8.0 * d, hit.top, hit.right - hit.left - 16.0 * d, hit.bottom - hit.top),
+                            9.5 * d,
+                            Color::rgba(255, 255, 255, 0.48),
+                            Align::Left,
+                        )
+                        .ok();
+                    self.details_gps_hit = Some(hit);
+                }
+            }
+        }
+        self.renderer.pop_clip();
+
+        if self.details_max_scroll > 0.5 {
+            let track = rect(px + pw - 6.0 * d, top, 3.0 * d, view_h);
+            self.renderer
+                .fill_round(track, 1.5 * d, Color::rgba(255, 255, 255, 0.06));
+            let th = (view_h * view_h / (view_h + self.details_max_scroll)).max(18.0 * d);
+            let p = if self.details_max_scroll > 0.0 {
+                self.details_scroll / self.details_max_scroll
+            } else {
+                0.0
+            };
+            self.renderer.fill_round(
+                rect(track.left, top + p * (view_h - th), track.right - track.left, th),
+                1.5 * d,
+                Color::rgba(255, 255, 255, 0.24),
+            );
+        }
+    }
+
     fn pixelated(&self) -> bool {
         let s = self.image_dims.0.max(self.image_dims.1);
         s > 0.0
@@ -1198,7 +1597,7 @@ impl App {
         if !self.film_visible() {
             return;
         }
-        let (cw, ch) = self.client();
+        let (cw, ch) = self.content();
         let (_bar, al, ar, sw, _sh) = self.film_metrics(cw, ch);
         let view = (ar - al).max(1.0);
         let content = self.folder.len() as f32 * sw;
@@ -1612,7 +2011,7 @@ impl App {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         } else if (self.zoom_target - self.view.zoom).abs() > 0.0005 {
-            let (vw, vh) = self.client();
+            let (vw, vh) = self.content();
             let dx = self.zoom_anchor.0 - vw as f64 * 0.5;
             let dy = self.zoom_anchor.1 - vh as f64 * 0.5;
             let ix = self.view.cx + dx / self.view.zoom;
@@ -1636,7 +2035,7 @@ impl App {
         } else if (self.zoom_target - self.view.zoom).abs() > 0.0 {
             // 收敛后精确吸附，避免 is_fit 判定失败导致双击失灵
             self.view.zoom = self.zoom_target;
-            let (vw, vh) = self.client();
+            let (vw, vh) = self.content();
             self.view
                 .clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
         }
@@ -1713,7 +2112,7 @@ impl App {
             if let Some(loaded) = &self.frame {
                 // 预览帧只是占位，不要为它触发精修，否则会和主图解码打架
                 if !loaded.is_preview {
-                    let (vw, vh) = self.client();
+                    let (vw, vh) = self.content();
                     let _ = (vw, vh);
                     // 屏幕上整图的显示尺寸；位图小于它就是在放大显示
                     let display_max = (self.image_dims.0 * self.view.zoom)
@@ -1765,6 +2164,29 @@ impl App {
             }
             return;
         }
+        if self.details_open {
+            let (cw, _) = self.client();
+            let px = cw - self.details_width_for(cw);
+            if x >= px && self.hit_button(x, y).is_none() {
+                let hand = self
+                    .details_gps_hit
+                    .map(|r| rect_contains(r, x, y))
+                    .unwrap_or(false);
+                let cur = if hand {
+                    windows::Win32::UI::WindowsAndMessaging::IDC_HAND
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::IDC_ARROW
+                };
+                unsafe {
+                    if let Ok(h) =
+                        windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, cur)
+                    {
+                        SetCursor(Some(h));
+                    }
+                }
+                return;
+            }
+        }
         if self.film_visible() {
             let (_, ch) = self.client();
             let near = y >= ch - 64.0 * self.dpi && self.drag.is_none();
@@ -1811,7 +2233,7 @@ impl App {
             }
         }
         unsafe {
-            let (vw, vh) = self.client();
+            let (vw, vh) = self.content();
             let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
             let (ix, iy, iw, ih) = self.view.image_rect(
                 self.image_dims.0,
@@ -1860,7 +2282,7 @@ impl App {
             return;
         }
 
-        let (vw, vh) = self.client();
+        let (vw, vh) = self.content();
         if let Some(drag) = &mut self.drag {
             let dx = (x - drag.start.0) as f64;
             let dy = (y - drag.start.1) as f64;
@@ -1910,7 +2332,7 @@ impl App {
             return None;
         }
         let slot = ((x - layout.capsule.left) / (26.0 * self.dpi)).floor() as i32;
-        if (0..5).contains(&slot) {
+        if (0..6).contains(&slot) {
             Some(slot as usize)
         } else {
             None
@@ -1937,7 +2359,7 @@ impl App {
         if self.mode != Mode::Window {
             return false;
         }
-        let (cw, _) = self.client();
+        let (cw, _) = self.content();
         let d = self.dpi;
         y >= 0.0 && y < TITLE_H * d && x > 8.0 * d && x < cw - 8.0 * d
     }
@@ -1952,6 +2374,24 @@ impl App {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
             return;
+        }
+        if self.details_open {
+            let (cw, _) = self.client();
+            if x >= cw - self.details_width_for(cw) && self.hit_button(x, y).is_none() {
+                if let Some(hit) = self.details_gps_hit {
+                    if rect_contains(hit, x, y) {
+                        self.details_show_gps = !self.details_show_gps;
+                        self.details_gps_hit = None;
+                        self.modal_click_swallow = true;
+                        unsafe {
+                            let _ = InvalidateRect(Some(self.hwnd), None, false);
+                        }
+                        return;
+                    }
+                }
+                self.modal_click_swallow = true;
+                return;
+            }
         }
         if self.film_visible()
             && self.film.reveal > 0.5
@@ -1975,7 +2415,7 @@ impl App {
             return;
         }
         // 点在图片上：放大后开始平移
-        let (vw, vh) = self.client();
+        let (vw, vh) = self.content();
         let (ix, iy, iw, ih) = self
             .view
             .image_rect(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
@@ -2008,6 +2448,12 @@ impl App {
         }
         if self.settings_ui.open {
             return;
+        }
+        if self.details_open {
+            let (cw, _) = self.client();
+            if x >= cw - self.details_width_for(cw) && self.hit_button(x, y).is_none() {
+                return;
+            }
         }
         if self.film_visible()
             && self.film.reveal > 0.5
@@ -2056,7 +2502,7 @@ impl App {
             return;
         }
         if self.drag.take().is_some() {
-            let (vw, vh) = self.client();
+            let (vw, vh) = self.content();
             let mut target = View {
                 zoom: self.view.zoom,
                 cx: self.view.cx,
@@ -2079,11 +2525,12 @@ impl App {
                     0 => self.toggle_mode(),
                     1 => self.rotate(false),
                     2 => self.rotate(true),
-                    3 => {
+                    3 => self.toggle_details(),
+                    4 => {
                         self.settings_ui.show();
                         self.last_input = Instant::now();
                     }
-                    4 => self.begin_close(),
+                    5 => self.begin_close(),
                     _ => {}
                 }
             }
@@ -2095,6 +2542,12 @@ impl App {
     fn on_double_click(&mut self, x: f32, y: f32) {
         if self.settings_ui.open {
             return;
+        }
+        if self.details_open {
+            let (cw, _) = self.client();
+            if x >= cw - self.details_width_for(cw) && self.hit_button(x, y).is_none() {
+                return;
+            }
         }
         if self.film_visible() && rect_contains(self.film.bar, x, y) {
             return;
@@ -2130,11 +2583,23 @@ impl App {
             }
             return;
         }
+        if self.details_open {
+            let (cw, _) = self.client();
+            if (pt.x as f32) >= cw - self.details_width_for(cw) {
+                self.details_scroll = (self.details_scroll
+                    - delta * 70.0 * self.dpi)
+                    .clamp(0.0, self.details_max_scroll);
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+                return;
+            }
+        }
         if self.film_visible()
             && self.film.reveal > 0.5
             && rect_contains(self.film.bar, pt.x as f32, pt.y as f32)
         {
-            let (cw, ch) = self.client();
+            let (cw, ch) = self.content();
             let (_bar, al, ar, sw, _sh) = self.film_metrics(cw, ch);
             let view = (ar - al).max(1.0);
             let content = self.folder.len() as f32 * sw;
@@ -2151,7 +2616,7 @@ impl App {
             self.navigate(if delta > 0.0 { -1 } else { 1 });
             return;
         }
-        let (vw, vh) = self.client();
+        let (vw, vh) = self.content();
         let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
         let factor = 1.1_f64.powf(delta as f64);
         self.zoom_anim = None;
@@ -2165,6 +2630,100 @@ impl App {
 
 fn rect_contains(r: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+fn sample_pixels(pixels: &[u8]) -> Vec<u8> {
+    let n = pixels.len() / 4;
+    if n == 0 {
+        return Vec::new();
+    }
+    let max = 65_536usize;
+    if n <= max {
+        return pixels.to_vec();
+    }
+    let step = (n + max - 1) / max;
+    let mut out = Vec::with_capacity(max * 4);
+    let mut i = 0usize;
+    while i < n && out.len() < max * 4 {
+        let o = i * 4;
+        out.extend_from_slice(&pixels[o..o + 4]);
+        i += step;
+    }
+    out
+}
+
+/// 3 个 256 桶：R / G / B。透明像素跳过。
+fn histogram(pixels: &[u8]) -> Vec<u32> {
+    let mut h = vec![0u32; 768];
+    for p in pixels.chunks_exact(4) {
+        if p[3] < 16 {
+            continue;
+        }
+        h[p[2] as usize] += 1;
+        h[256 + p[1] as usize] += 1;
+        h[512 + p[0] as usize] += 1;
+    }
+    h
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i >= max {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn hist_pixels(hist: &[u32]) -> Vec<u8> {
+    let mut max = 1u32;
+    for v in hist.iter() {
+        max = max.max(*v);
+    }
+    let mut heights = [0f32; 3];
+    let mut buf = vec![0u8; 256 * 96 * 4];
+    for y in 0..96 {
+        for x in 0..256 {
+            let i = (y * 256 + x) * 4;
+            buf[i] = 28;
+            buf[i + 1] = 28;
+            buf[i + 2] = 24;
+            buf[i + 3] = 255;
+        }
+    }
+    let colors = [(255.0, 76.0, 76.0), (72.0, 205.0, 100.0), (80.0, 132.0, 255.0)];
+    for x in 0..256 {
+        for c in 0..3 {
+            let v = hist[c * 256 + x] as f32 / max as f32;
+            heights[c] = v.sqrt() * 94.0;
+        }
+        for y in 0..96 {
+            let mut br = 0.0f32;
+            let mut bg = 0.0f32;
+            let mut bb = 0.0f32;
+            for c in 0..3 {
+                let h = heights[c];
+                if h > 0.0 && y as f32 >= 94.0 - h {
+                    br += colors[c].0 * 0.45;
+                    bg += colors[c].1 * 0.45;
+                    bb += colors[c].2 * 0.45;
+                }
+            }
+            if br + bg + bb <= 0.0 {
+                continue;
+            }
+            let i = (y * 256 + x) * 4;
+            let (r0, g0, b0) = (buf[i + 2] as f32, buf[i + 1] as f32, buf[i] as f32);
+            buf[i] = (b0 * 0.55 + bb).min(255.0) as u8;
+            buf[i + 1] = (g0 * 0.55 + bg).min(255.0) as u8;
+            buf[i + 2] = (r0 * 0.55 + br).min(255.0) as u8;
+            buf[i + 3] = 255;
+        }
+    }
+    buf
 }
 
 fn min_zoom(fit: f64) -> f64 {
@@ -2219,7 +2778,8 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
             with_app(|app| {
                 let (w, h) = app.client();
                 let _ = app.renderer.resize(w as u32, h as u32);
-                app.view.clamp(app.image_dims.0, app.image_dims.1, w as f64, h as f64);
+                let (vw, vh) = app.content();
+                app.view.clamp(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
                 app.film.center_pending = true;
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -2430,29 +2990,37 @@ fn on_key(app: &mut App, vk: u16) {
         }
         return;
     }
+    if vk == 0x49 {
+        app.toggle_details();
+        return;
+    }
+    if vk == VK_ESCAPE.0 && app.details_open {
+        app.set_details(false);
+        return;
+    }
     match vk {
         v if v == VK_ESCAPE.0 => app.begin_close(),
         v if v == VK_LEFT.0 => app.navigate(-1),
         v if v == VK_RIGHT.0 => app.navigate(1),
         v if v == VK_F11.0 => app.toggle_mode(),
         v if v == VK_OEM_PLUS.0 || v == VK_ADD.0 => {
-            let (vw, vh) = app.client();
+            let (vw, vh) = app.content();
             let fit = View::fit_zoom(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
             app.zoom_target = (app.zoom_target * 1.1).clamp(min_zoom(fit), fit * 8.0);
             app.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
         }
         v if v == VK_OEM_MINUS.0 || v == VK_SUBTRACT.0 => {
-            let (vw, vh) = app.client();
+            let (vw, vh) = app.content();
             let fit = View::fit_zoom(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
             app.zoom_target = (app.zoom_target / 1.1).clamp(min_zoom(fit), fit * 8.0);
             app.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
         }
         0x30 => {
-            let (vw, vh) = app.client();
+            let (vw, vh) = app.content();
             app.view.reset_fit(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
         }
         0x31 => {
-            let (vw, vh) = app.client();
+            let (vw, vh) = app.content();
             app.view.set_zoom_centered(1.0, app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
             app.zoom_target = 1.0;
         }

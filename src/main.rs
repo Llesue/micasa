@@ -3,6 +3,7 @@
 mod app;
 mod backdrop;
 mod decode;
+mod details;
 mod files;
 mod log;
 mod render;
