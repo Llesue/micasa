@@ -618,11 +618,13 @@ impl App {
             crate::window::hide_cover(h);
         }
         crate::window::cloak(self.hwnd, false);
-        // 不再等 160ms 淡出：关窗必须先把窗口销毁，进程随后由 main 强制退出。
+        // 不再等 160ms 淡出：关窗必须先把窗口销毁，然后硬终止进程，
+        // 避开 ExitProcess/DLL detach 在大图纹理上卡住。
         crate::window::close(self.hwnd);
         unsafe {
             PostQuitMessage(0);
         }
+        crate::hard_exit(0);
     }
 
     fn open_path(&mut self, path: PathBuf) {
@@ -3772,6 +3774,7 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 unsafe {
                     PostQuitMessage(0);
                 }
+                crate::hard_exit(0);
             }
             Some(LRESULT(0))
         }

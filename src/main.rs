@@ -87,10 +87,22 @@ fn main() {
             let text = format!("micasa 启动失败\n\n{err}");
             window::message_box(&text);
         }
-        std::process::exit(1);
+        hard_exit(1);
     }
     // 窗口已经销毁。进程不在这里等 thread-local App 析构：
     // 大图的 D2D/DComp 清理可能卡住，worker 线程也可能还在跑。
-    log::line("exit");
-    std::process::exit(0);
+    hard_exit(0);
+}
+
+/// 硬终止进程：ExitProcess 会跑 DLL_PROCESS_DETACH，D3D/DComp/WIC 或
+/// 大图纹理在 detach 阶段可能卡几分钟；TerminateProcess 直接让内核回收。
+pub(crate) fn hard_exit(code: u32) -> ! {
+    crate::log::line(&format!("hard exit {code}"));
+    unsafe {
+        let _ = windows::Win32::System::Threading::TerminateProcess(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            code,
+        );
+    }
+    std::process::abort()
 }
