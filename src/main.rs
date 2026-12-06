@@ -31,7 +31,9 @@ fn main() {
     }
 
     let path = path.unwrap();
-    if let Some(existing) = window::find_existing() {
+    let existing = window::find_existing();
+    log::line(&format!("existing={}", existing.is_some()));
+    if let Some(existing) = existing {
         window::send_open(existing, &path);
         return;
     }
