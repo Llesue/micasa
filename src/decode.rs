@@ -11,9 +11,8 @@ use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Imaging::{
     IWICImagingFactory, WICBitmapDitherTypeNone,
-    WICBitmapInterpolationModeHighQualityCubic, WICBitmapTransformOptions,
-    WICDecodeMetadataCacheOnDemand, CLSID_WICImagingFactory,
-    GUID_WICPixelFormat32bppPBGRA,
+    WICBitmapInterpolationModeHighQualityCubic, WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -180,15 +179,10 @@ fn decode_one(
             .Initialize(&frame, tw, th, WICBitmapInterpolationModeHighQualityCubic)
             .map_err(|e| format!("缩放失败: {e}"))?;
 
-        let rotator = factory.CreateBitmapFlipRotator().map_err(|e| e.to_string())?;
-        rotator
-            .Initialize(&scaler, transform_for(orientation))
-            .map_err(|e| format!("旋转失败: {e}"))?;
-
         let converter = factory.CreateFormatConverter().map_err(|e| e.to_string())?;
         converter
             .Initialize(
-                &rotator,
+                &scaler,
                 &GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapDitherTypeNone,
                 None,
@@ -201,29 +195,46 @@ fn decode_one(
             "decode src={}x{} orient={} scale={:.4} out={}x{} max={}",
             sw, sh, orientation, scale, tw, th, max_side
         ));
-        let (dw, dh) = if orientation >= 5 { (th, tw) } else { (tw, th) };
-        let stride = dw * 4;
-        let mut buf = vec![0u8; (stride * dh) as usize];
+        let stride = tw * 4;
+        let mut buf = vec![0u8; (stride * th) as usize];
         converter
             .CopyPixels(std::ptr::null(), stride, &mut buf)
             .map_err(|e| format!("读取像素失败: {e}"))?;
 
+        // 自己处理方向：WIC 的 FlipRotator 在部分大图上会把进程打崩
+        let (buf, dw, dh) = apply_orientation(buf, tw, th, orientation);
         Ok(Frame { gen, refine, width: dw, height: dh, pixels: buf })
     }
 }
 
-fn transform_for(orientation: u16) -> WICBitmapTransformOptions {
-    // WIC 的组合值：0 无、1 转90、2 转180、3 转270、4 水平翻转、
-    // 5 转90+翻转、6 转180+翻转、7 转270+翻转
-    let raw = match orientation {
-        2 => 4,
-        3 => 2,
-        4 => 6,
-        5 => 5,
-        6 => 1,
-        7 => 7,
-        8 => 3,
-        _ => 0,
-    };
-    WICBitmapTransformOptions(raw)
+/// 把源像素按 EXIF 方向转成显示方向。像素格式是 4 字节 BGRA。
+fn apply_orientation(src: Vec<u8>, w: u32, h: u32, orientation: u16) -> (Vec<u8>, u32, u32) {
+    if orientation <= 1 || orientation > 8 {
+        return (src, w, h);
+    }
+
+    let (dw, dh) = if orientation >= 5 { (h, w) } else { (w, h) };
+    let mut dst = vec![0u8; src.len()];
+    let (sw, sh) = (w as usize, h as usize);
+    let dwu = dw as usize;
+
+    for y in 0..sh {
+        for x in 0..sw {
+            let (dx, dy) = match orientation {
+                2 => (sw - 1 - x, y),
+                3 => (sw - 1 - x, sh - 1 - y),
+                4 => (x, sh - 1 - y),
+                5 => (y, x),
+                6 => (sh - 1 - y, x),
+                7 => (sh - 1 - y, sw - 1 - x),
+                8 => (y, sw - 1 - x),
+                _ => (x, y),
+            };
+            let si = (y * sw + x) * 4;
+            let di = (dy * dwu + dx) * 4;
+            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+
+    (dst, dw, dh)
 }
