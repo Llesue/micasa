@@ -123,6 +123,7 @@ struct App {
     last_capsule: (f32, f32, f32, f32),
     last_title_click: Option<(Instant, f32, f32)>,
     dbl_test: Option<(Instant, u8)>,
+    anim_logged: u8,
     title_drag: Option<(f32, f32)>,
     shot_path: Option<String>,
     shot_done: bool,
@@ -214,6 +215,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         last_capsule: (0.0, 0.0, 0.0, 0.0),
         last_title_click: None,
         dbl_test: std::env::var_os("MICASA_DBLTEST").map(|_| (Instant::now(), 0)),
+        anim_logged: 0,
         title_drag: None,
         shot_path: std::env::var("MICASA_SHOT").ok(),
         shot_done: false,
@@ -651,7 +653,9 @@ impl App {
 
         if let Some(prev) = &self.prev {
             let t = self.transition;
-            let a = (1.0 - t).max(0.0) * e;
+            // 旧图保持不透明，新图从 0 淡入覆盖。
+            // 如果两张都半透明，背景会按 t(1-t) 透出来，看起来像闪一下。
+            let a = e;
             let p_dst = if self.prev_refine {
                 // 精修：同一矩形，交叉淡入
                 dst
@@ -889,8 +893,19 @@ impl App {
             }
         }
 
-        if self.appear < 1.0 && self.closing.is_none() {
+        // 只有画面已经在屏幕上时才推进出现动画，否则解码期间就播完了
+        if self.appear < 1.0 && self.closing.is_none() && self.frame.is_some() {
             self.appear = (self.appear + dt / 0.22).min(1.0);
+            if std::env::var_os("MICASA_ANIMLOG").is_some() {
+                let step = (self.appear * 4.0) as u8;
+                if step > self.anim_logged {
+                    self.anim_logged = step;
+                    log::line(&format!(
+                        "anim appear={:.2} dt={:.4} zoom={:.4}",
+                        self.appear, dt, self.view.zoom
+                    ));
+                }
+            }
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
@@ -920,6 +935,12 @@ impl App {
             self.view.cy = iy - dy / next;
             self.view
                 .clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+            if std::env::var_os("MICASA_ANIMLOG").is_some() {
+                log::line(&format!(
+                    "zoomanim {:.4} -> {:.4}",
+                    self.view.zoom, self.zoom_target
+                ));
+            }
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
