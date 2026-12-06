@@ -1,8 +1,8 @@
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
-    DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
+    DWMWA_CLOAK, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::UI::Controls::MARGINS;
@@ -286,6 +286,25 @@ pub fn monitor_rect(hwnd: HWND) -> RECT {
         } else {
             RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
         }
+    }
+}
+
+/// 过渡期间把窗口从 DWM 合成里藏起来，避免先看到旧内容/旧位置。
+pub fn cloak(hwnd: HWND, on: bool) {
+    let v = windows::core::BOOL(if on { 1 } else { 0 });
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &v as *const _ as *const core::ffi::c_void,
+            4,
+        );
+    }
+}
+
+pub fn flush_composition() {
+    unsafe {
+        let _ = DwmFlush();
     }
 }
 

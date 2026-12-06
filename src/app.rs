@@ -759,6 +759,10 @@ impl App {
     }
 
     fn toggle_mode(&mut self) {
+        // 窗口几何变化时 DWM 会先合成旧缓冲，出现“窗口先跳到左上角/旧画面”
+        // 的抖动。先 cloak，等新尺寸的第一帧 present 之后再显示。
+        crate::window::cloak(self.hwnd, true);
+        crate::window::flush_composition();
         match self.mode {
             Mode::Fullscreen => {
                 let work = crate::window::work_area(self.hwnd);
@@ -843,6 +847,10 @@ impl App {
             if self.mode == Mode::Window { "window" } else { "fullscreen" },
             self.dpi
         ));
+        // 先按新几何画一帧并提交，DWM 合成完成后再取消 cloak
+        self.draw();
+        crate::window::flush_composition();
+        crate::window::cloak(self.hwnd, false);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
