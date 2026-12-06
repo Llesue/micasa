@@ -2850,24 +2850,6 @@ impl App {
                 // 放大和缩小都先钉住鼠标下的图像点；中心不再线性插值。
                 cx = ix - dx / z;
                 cy = iy - dy / z;
-                if a.z1 < a.z0 - 1e-6 {
-                    // 缩小到图小于视口时连续归中；权重在图刚好铺满视口时为 1，
-                    // 再大 25% 后才完全交给锚点。避免旧 clamp 在 1.0 边界跳变。
-                    let (vw, vh) = self.content();
-                    let (iw, ih) = self.image_dims;
-                    let wx = zoom_center_weight(iw * z / vw as f64);
-                    let wy = zoom_center_weight(ih * z / vh as f64);
-                    cx += (iw * 0.5 - cx) * wx;
-                    cy += (ih * 0.5 - cy) * wy;
-                    if iw * z > vw as f64 {
-                        let half = vw as f64 * 0.5 / z;
-                        cx = cx.clamp(half, iw - half);
-                    }
-                    if ih * z > vh as f64 {
-                        let half = vh as f64 * 0.5 / z;
-                        cy = cy.clamp(half, ih - half);
-                    }
-                }
                 // 目标点可能被 snap/clamp 到中心或边界，最后 15% 平滑并过去。
                 let t = (((p - 0.85) / 0.15).clamp(0.0, 1.0)) as f64;
                 cx += (a.cx1 - cx) * t;
@@ -3753,13 +3735,6 @@ fn min_zoom(fit: f64) -> f64 {
     (fit * 0.5).min(1.0)
 }
 
-fn zoom_center_weight(ratio: f64) -> f64 {
-    if ratio <= 1.0 {
-        1.0
-    } else {
-        (1.0 - (ratio - 1.0) / 0.25).clamp(0.0, 1.0)
-    }
-}
 
 fn max_zoom(fit: f64) -> f64 {
     // 正常图保持 8×fit；超大图至少允许到 100%，否则 fit 很小时滚轮上不去。
