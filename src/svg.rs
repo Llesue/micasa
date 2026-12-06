@@ -1,5 +1,6 @@
 //! 极简 SVG 光栅化：path / rect / circle / ellipse / line / polyline / polygon，
-//! 支持 viewBox、transform、fill/stroke、fill-rule、opacity。
+//! 支持 viewBox、transform、fill/stroke、fill-rule、opacity，
+//! 以及 <style> 里的简单 class/id/tag 选择器。
 //!
 //! 目标是看图标和简单矢量图，不是完整 SVG 实现：
 //! 文本、渐变、滤镜、clipPath、mask、use、pattern 一律跳过。
@@ -134,6 +135,8 @@ struct Node {
     name: String,
     attrs: Vec<(String, String)>,
     children: Vec<Node>,
+    /// 只对 <style> 有意义；XML 解析时把 CSS 文本存进来。
+    text: String,
 }
 
 impl Node {
@@ -153,7 +156,13 @@ fn parse_xml(src: &str) -> Result<Node, String> {
 
     while i < b.len() {
         if b[i] != b'<' {
-            i += 1;
+            let end = find(src, i, "<").unwrap_or(b.len());
+            if let Some(top) = stack.last_mut() {
+                if top.name.eq_ignore_ascii_case("style") {
+                    top.text.push_str(&decode_entities(&src[i..end]));
+                }
+            }
+            i = end;
             continue;
         }
         if src[i..].starts_with("<!--") {
@@ -165,7 +174,17 @@ fn parse_xml(src: &str) -> Result<Node, String> {
             continue;
         }
         if src[i..].starts_with("<![CDATA[") {
-            i = find(src, i + 9, "]]>").map(|p| p + 3).unwrap_or(b.len());
+            match find(src, i + 9, "]]>") {
+                Some(close) => {
+                    if let Some(top) = stack.last_mut() {
+                        if top.name.eq_ignore_ascii_case("style") {
+                            top.text.push_str(&src[i + 9..close]);
+                        }
+                    }
+                    i = close + 3;
+                }
+                None => i = b.len(),
+            }
             continue;
         }
         if src[i..].starts_with("<!") {
@@ -272,6 +291,7 @@ fn parse_xml(src: &str) -> Result<Node, String> {
             name,
             attrs,
             children: Vec::new(),
+            text: String::new(),
         };
         if self_close {
             attach(&mut stack, &mut root, node);
@@ -471,7 +491,7 @@ impl Default for Style {
 }
 
 impl Style {
-    fn for_node(&self, node: &Node) -> Self {
+    fn for_node(&self, node: &Node, css: &CssSheet) -> Self {
         let mut s = self.clone();
         for prop in [
             "fill",
@@ -486,6 +506,8 @@ impl Style {
                 apply_prop(&mut s, prop, v);
             }
         }
+        // CSS 规则优先于表示属性，inline style 最后覆盖。
+        css.apply(&mut s, node);
         if let Some(style) = node.attr("style") {
             for part in style.split(';') {
                 if let Some((k, v)) = part.split_once(':') {
@@ -528,9 +550,231 @@ fn apply_prop(s: &mut Style, key: &str, value: &str) {
     }
 }
 
+/// 极简 CSS：只处理 <style> 里的简单选择器和当前渲染器支持的属性。
+/// 不支持伪类、属性选择器、@media、var() 和完整级联。
+#[derive(Default)]
+struct CssSheet {
+    rules: Vec<CssRule>,
+}
+
+struct CssRule {
+    selector: SimpleSelector,
+    props: Vec<(String, String)>,
+    specificity: (u8, u8, u8),
+}
+
+#[derive(Default)]
+struct SimpleSelector {
+    tag: Option<String>,
+    id: Option<String>,
+    classes: Vec<String>,
+    universal: bool,
+}
+
+impl SimpleSelector {
+    /// 解析 `.cls`、`#id`、`path`、`path.cls`、`.a.b`、`*`。
+    /// 带后代/子选择器的（`svg .cls`）取最后一个复合选择器，避免直接放弃整条规则。
+    fn parse(src: &str) -> Option<Self> {
+        let src = src.trim();
+        if src.is_empty()
+            || src.contains(':')
+            || src.contains('[')
+            || src.contains(']')
+            || src.starts_with('@')
+        {
+            return None;
+        }
+        let last = src
+            .split(|c: char| c.is_whitespace() || matches!(c, '>' | '+' | '~'))
+            .rfind(|part| !part.is_empty())?;
+        let bytes = last.as_bytes();
+        let mut i = 0;
+        let mut tag = None;
+        let mut id = None;
+        let mut classes = Vec::new();
+        let mut universal = false;
+
+        if bytes.get(i) == Some(&b'*') {
+            universal = true;
+            i += 1;
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'#' {
+                i += 1;
+            }
+            if i > start {
+                tag = Some(last[start..i].to_ascii_lowercase());
+            }
+        }
+        while i < bytes.len() {
+            let kind = bytes[i];
+            if kind != b'.' && kind != b'#' {
+                return None;
+            }
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'#' {
+                i += 1;
+            }
+            if i == start {
+                return None;
+            }
+            let name = &last[start..i];
+            if kind == b'.' {
+                classes.push(name.to_string());
+            } else {
+                if id.is_some() {
+                    return None;
+                }
+                id = Some(name.to_string());
+            }
+        }
+        if tag.is_none() && id.is_none() && classes.is_empty() && !universal {
+            return None;
+        }
+        Some(Self {
+            tag,
+            id,
+            classes,
+            universal,
+        })
+    }
+
+    fn matches(&self, node: &Node) -> bool {
+        if !self.universal {
+            if let Some(tag) = &self.tag {
+                if !node.name.eq_ignore_ascii_case(tag) {
+                    return false;
+                }
+            }
+        }
+        if let Some(id) = &self.id {
+            if node.attr("id") != Some(id.as_str()) {
+                return false;
+            }
+        }
+        for class in &self.classes {
+            let found = node
+                .attr("class")
+                .map(|v| v.split_whitespace().any(|c| c == class))
+                .unwrap_or(false);
+            if !found {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn specificity(&self) -> (u8, u8, u8) {
+        (
+            self.id.is_some() as u8,
+            self.classes.len().min(255) as u8,
+            self.tag.is_some() as u8,
+        )
+    }
+}
+
+impl CssSheet {
+    fn parse(text: &str) -> Self {
+        let clean = strip_css_comments(text);
+        let mut rules = Vec::new();
+        let mut i = 0;
+        while i < clean.len() {
+            let Some(open_rel) = clean[i..].find('{') else {
+                break;
+            };
+            let open = i + open_rel;
+            let selector_text = clean[i..open].trim();
+            let Some(close_rel) = clean[open + 1..].find('}') else {
+                break;
+            };
+            let close = open + 1 + close_rel;
+            if !selector_text.is_empty() && !selector_text.starts_with('@') {
+                let props = parse_css_decls(&clean[open + 1..close]);
+                if !props.is_empty() {
+                    for selector in selector_text.split(',') {
+                        if let Some(selector) = SimpleSelector::parse(selector) {
+                            let specificity = selector.specificity();
+                            rules.push(CssRule {
+                                selector,
+                                props: props.clone(),
+                                specificity,
+                            });
+                        }
+                    }
+                }
+            }
+            i = close + 1;
+        }
+        // 低 specificity 先应用，高的后应用；同 specificity 保持源码顺序。
+        rules.sort_by_key(|r| r.specificity);
+        Self { rules }
+    }
+
+    fn apply(&self, style: &mut Style, node: &Node) {
+        for rule in &self.rules {
+            if rule.selector.matches(node) {
+                for (key, value) in &rule.props {
+                    apply_prop(style, key, value);
+                }
+            }
+        }
+    }
+}
+
+fn collect_style_text(node: &Node, out: &mut String) {
+    if node.name.eq_ignore_ascii_case("style") {
+        out.push_str(&node.text);
+        out.push('\n');
+    }
+    for child in &node.children {
+        collect_style_text(child, out);
+    }
+}
+
+fn strip_css_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        match rest[start + 2..].find("*/") {
+            Some(end) => rest = &rest[start + 2 + end + 2..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_css_decls(body: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for decl in body.split(';') {
+        let Some((key, value)) = decl.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let mut value = value.trim();
+        if value.to_ascii_lowercase().ends_with("!important") {
+            value = value[..value.len() - "!important".len()].trim();
+        }
+        if !key.is_empty() && !value.is_empty() {
+            out.push((key, value.to_string()));
+        }
+    }
+    out
+}
+
 fn parse_color(s: &str) -> Option<Rgba> {
     let s = s.trim();
     if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("transparent") {
+        return None;
+    }
+    // 渐变/变量暂不支持；按无填充处理，避免整块变黑。
+    let head = s.get(..4).unwrap_or("");
+    if head.eq_ignore_ascii_case("url(") || head.eq_ignore_ascii_case("var(") {
         return None;
     }
     if let Some(hex) = s.strip_prefix('#') {
@@ -780,10 +1024,13 @@ fn render(
         };
         let _ = target.Clear(Some(&clear));
 
-        let root_style = style.for_node(svg);
+        let mut css_text = String::new();
+        collect_style_text(svg, &mut css_text);
+        let css = CssSheet::parse(&css_text);
+        let root_style = style.for_node(svg, &css);
         let base = mul(parse_transform(svg.attr("transform").unwrap_or("")), root);
         for child in &svg.children {
-            draw_node(&factory, &target, child, &root_style, base);
+            draw_node(&factory, &target, child, &root_style, &css, base);
         }
 
         target
@@ -803,6 +1050,7 @@ fn draw_node(
     target: &ID2D1RenderTarget,
     node: &Node,
     parent_style: &Style,
+    css: &CssSheet,
     parent_matrix: Matrix3x2,
 ) {
     let name = node.name.as_str();
@@ -839,7 +1087,7 @@ fn draw_node(
         return;
     }
 
-    let style = parent_style.for_node(node);
+    let style = parent_style.for_node(node, css);
     let m = mul(
         parse_transform(node.attr("transform").unwrap_or("")),
         parent_matrix,
@@ -923,7 +1171,7 @@ fn draw_node(
     }
 
     for child in &node.children {
-        draw_node(factory, target, child, &style, m);
+        draw_node(factory, target, child, &style, css, m);
     }
 }
 

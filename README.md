@@ -15,7 +15,7 @@
 - **一个 exe，约 1 MB**，无第三方 DLL、无运行时依赖；另提供可选安装包（开始菜单 / 文件关联 / 卸载）
 - **打开即看**：全屏显示，桌面做模糊背景，图片居中且不铺满屏幕
 - **支持系统能解的格式**：JPEG / PNG / TIFF / BMP / GIF / WebP / HEIC 等（取决于系统解码器），自动应用 EXIF 方向
-- **SVG / SVGZ**：内置简单矢量渲染，支持 path / rect / circle / ellipse / line / polyline / polygon、viewBox、transform 和透明度；文本、渐变、滤镜不显示
+- **SVG / SVGZ**：内置简单矢量渲染，支持 path / rect / circle / ellipse / line / polyline / polygon、viewBox、transform 和透明度；支持 `<style>` 里的简单 class/id/tag 选择器（伪类、@media、var() 和完整级联不支持）；文本、渐变、滤镜不显示
 - **GIF / APNG 动画**：自动播放，失焦/最小化暂停，循环次数遵循文件；缩放后不重置动画
 - **多页 TIFF**：左右键在文件内部翻页，标题栏显示当前页
 - **大图不炸内存**：按显示分辨率解码，而不是按原图分辨率
@@ -134,4 +134,4 @@ cargo xwin build --release --target x86_64-pc-windows-msvc
 
 ## 许可
 
-暂未确定（All rights reserved）。
+MIT，见 [LICENSE](LICENSE)。

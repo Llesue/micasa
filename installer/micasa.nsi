@@ -103,6 +103,8 @@ LangString LStrNeed64         ${LANG_SIMPCHINESE} "Micasa 需要 64 位 Windows�
 LangString LStrNeed64         ${LANG_ENGLISH}     "Micasa requires 64-bit Windows."
 LangString LStrNeedWin10      ${LANG_SIMPCHINESE} "Micasa 需要 Windows 10 或更高版本。"
 LangString LStrNeedWin10      ${LANG_ENGLISH}     "Micasa requires Windows 10 or later."
+LangString LStrCloseFailed    ${LANG_SIMPCHINESE} "无法关闭正在运行的 Micasa，或安装目录不可写。请先退出 Micasa，然后重试。"
+LangString LStrCloseFailed    ${LANG_ENGLISH}     "Could not close Micasa or write to the install folder. Please exit Micasa and try again."
 
 
 ; 每个扩展名：Open with 条目 + Applications SupportedTypes + Default Apps 映射。
@@ -126,7 +128,25 @@ Section "$(LStrSecMain)" SecMain
   SetOverwrite on
 
   ; 覆盖安装时先关掉正在运行的 Micasa，避免 exe 被占用。
-  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM micasa.exe /F'
+  ExecWait '"$SYSDIR\taskkill.exe" /F /IM micasa.exe'
+  Sleep 500
+  ExecWait '"$SYSDIR\taskkill.exe" /F /IM micasa.exe'
+  Sleep 300
+
+  ; 确认 exe 可写；否则 File 会静默留下旧版本。
+  ${If} ${FileExists} "$INSTDIR\micasa.exe"
+    ClearErrors
+    FileOpen $2 "$INSTDIR\micasa.exe" a
+    ${If} ${Errors}
+      IfSilent close_failed
+      MessageBox MB_ICONSTOP "$(LStrCloseFailed)"
+      close_failed:
+      SetErrorLevel 2
+      Quit
+    ${Else}
+      FileClose $2
+    ${EndIf}
+  ${EndIf}
 
   File /oname=micasa.exe "${APP_EXE}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -245,7 +265,9 @@ Section "Uninstall"
   SetShellVarContext all
   SetRegView 64
 
-  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM micasa.exe /F'
+  ExecWait '"$SYSDIR\taskkill.exe" /F /IM micasa.exe'
+  Sleep 500
+  ExecWait '"$SYSDIR\taskkill.exe" /F /IM micasa.exe'
 
   Delete "$SMPROGRAMS\Micasa\Micasa.lnk"
   Delete "$SMPROGRAMS\Micasa\Uninstall Micasa.lnk"
