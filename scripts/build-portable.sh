@@ -20,7 +20,7 @@ if [ ! -f "${app}" ]; then
     exit 1
 fi
 
-for f in README.md README.en.md LICENSE THIRD_PARTY_NOTICES.md RELEASE_NOTES.md assets/screenshot.jpg; do
+for f in README.md README.en.md LICENSE THIRD_PARTY_NOTICES.md RELEASE_NOTES.md assets/screenshot.jpg assets/micasa-logo.svg; do
     if [ ! -f "$f" ]; then
         echo "error: $f not found" >&2
         exit 1
@@ -38,7 +38,7 @@ cp "${app}" "${stage}/${name}/micasa.exe"
 : > "${stage}/${name}/micasa.ini"
 mkdir -p "${stage}/${name}/assets"
 cp README.md README.en.md LICENSE THIRD_PARTY_NOTICES.md RELEASE_NOTES.md "${stage}/${name}/"
-cp assets/screenshot.jpg "${stage}/${name}/assets/"
+cp assets/screenshot.jpg assets/micasa-logo.svg "${stage}/${name}/assets/"
 
 rm -f "${out}"
 python3 - "${stage}/${name}" "${out}" <<'PY'

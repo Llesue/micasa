@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/micasa-logo.svg" alt="Micasa" width="420">
+</p>
+
 # Micasa image viewer
 
 > 轻量、原生、全屏无工具栏的图片查看器。

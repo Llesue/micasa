@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg id="_图层_1" data-name="图层 1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 260">
+  <defs>
+    <style>
+      .cls-1 {
+        fill: #ffd41f;
+      }
+
+      .cls-2 {
+        fill: #dcf9eb;
+      }
+
+      .cls-3 {
+        fill: #d3d388;
+      }
+
+      .cls-4 {
+        fill: #bec6af;
+      }
+
+      .cls-5 {
+        fill: #477c51;
+      }
+
+      .cls-6 {
+        fill: #344235;
+      }
+
+      .cls-7 {
+        fill: #f6ecc9;
+      }
+
+      .cls-8 {
+        fill: #9bb06f;
+      }
+    </style>
+  </defs>
+  <rect class="cls-2" x="-101.21" y="-24.91" width="901.21" height="293.95"/>
+  <path class="cls-5" d="M448.93,192.18S86.12,115.96-101.21,130.89v210.7l563.3-10.15-13.16-139.25Z"/>
+  <path class="cls-3" d="M800,173.36s-324.2-27.29-581.36,16.32c-217.26,36.85,10.17,226.8,10.17,226.8h571.19v-243.12Z"/>
+  <path class="cls-8" d="M-101.21,184.2s487.41-10.15,901.21,66v166.28H-101.21v-232.28Z"/>
+  <polygon class="cls-5" points="152.93 201.77 90.59 237.98 278.6 243.21 345.51 200.44 258.94 190.58 152.93 201.77"/>
+  <g>
+    <polygon class="cls-4" points="152.93 148.06 152.93 201.77 267.23 201.77 265.96 148.06 152.93 148.06"/>
+    <polygon class="cls-6" points="197.22 93.07 148.85 148.06 265.96 148.06 308.22 97.14 345.13 145 351.05 144.53 310 92.37 284.16 92.37 283.91 81.55 273.85 81.04 273.85 92.37 197.22 93.07"/>
+    <polygon class="cls-7" points="345.51 200.44 345.13 145 308.22 97.14 265.96 148.06 267.23 201.77 345.51 200.44"/>
+    <polygon class="cls-6" points="180.23 164.38 188.31 164.38 188.57 179.09 180.23 178.83 180.23 164.38"/>
+    <polygon class="cls-6" points="302.62 123.4 310.45 123.4 310.06 139.69 302.62 139.37 302.62 123.4"/>
+  </g>
+  <g>
+    <circle class="cls-1" cx="697.69" cy="85.15" r="31.34"/>
+    <rect class="cls-1" x="694.95" y="29.02" width="5.45" height="15.66"/>
+    <rect class="cls-1" x="694.95" y="125.62" width="5.45" height="15.66"/>
+    <rect class="cls-1" x="660.79" y="43.17" width="5.45" height="15.66" transform="translate(158.28 484.11) rotate(-45)"/>
+    <rect class="cls-1" x="729.1" y="111.47" width="5.45" height="15.66" transform="translate(129.99 552.42) rotate(-45)"/>
+    <rect class="cls-1" x="646.65" y="77.32" width="5.45" height="15.66" transform="translate(564.22 734.52) rotate(-90)"/>
+    <rect class="cls-1" x="743.24" y="77.32" width="5.45" height="15.66" transform="translate(660.82 831.12) rotate(-90)"/>
+    <rect class="cls-1" x="660.79" y="111.47" width="5.45" height="15.66" transform="translate(1048.34 672.84) rotate(-135)"/>
+    <rect class="cls-1" x="729.1" y="43.17" width="5.45" height="15.66" transform="translate(1213.24 604.53) rotate(-135)"/>
+  </g>
+</svg>

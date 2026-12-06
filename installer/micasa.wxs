@@ -97,6 +97,9 @@
             <Component Id="DocScreenshot" Guid="*" Win64="yes">
               <File Id="ScreenshotJpg" Source="$(var.Screenshot)" KeyPath="yes" />
             </Component>
+            <Component Id="DocLogo" Guid="*" Win64="yes">
+              <File Id="MicasaLogoSvg" Source="$(var.Logo)" KeyPath="yes" />
+            </Component>
           </Directory>
         </Directory>
       </Directory>
@@ -152,6 +155,7 @@
       <ComponentRef Id="DocNotices" />
       <ComponentRef Id="DocReleaseNotes" />
       <ComponentRef Id="DocScreenshot" />
+      <ComponentRef Id="DocLogo" />
     </Feature>
 
     <Feature Id="DesktopShortcut"

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/micasa-logo.svg" alt="Micasa" width="420">
+</p>
+
 # Micasa image viewer
 
 > A lightweight, native, full-screen image viewer with no toolbar.
