@@ -86,6 +86,7 @@ pub struct Settings {
     pub overlay_idle: OverlayIdle,
     pub wheel: WheelMode,
     pub wrap: bool,
+    pub nav_bar: bool,
     pub open_zoom: OpenZoom,
     pub fs_bg: FullscreenBg,
 }
@@ -99,6 +100,7 @@ impl Default for Settings {
             overlay_idle: OverlayIdle::S2_5,
             wheel: WheelMode::Zoom,
             wrap: false,
+            nav_bar: false,
             open_zoom: OpenZoom::Fit,
             fs_bg: FullscreenBg::Backdrop,
         }
@@ -169,6 +171,9 @@ impl Settings {
                 "wrap" => {
                     s.wrap = matches!(value, "1" | "true" | "yes" | "on");
                 }
+                "nav_bar" => {
+                    s.nav_bar = matches!(value, "1" | "true" | "yes" | "on");
+                }
                 "open_zoom" => {
                     s.open_zoom =
                         if value == "actual" { OpenZoom::Actual } else { OpenZoom::Fit };
@@ -218,6 +223,7 @@ impl Settings {
             WheelMode::Page => "page",
         }));
         out.push_str(&format!("wrap={}\n", if self.wrap { 1 } else { 0 }));
+        out.push_str(&format!("nav_bar={}\n", if self.nav_bar { 1 } else { 0 }));
         out.push_str(&format!("open_zoom={}\n", match self.open_zoom {
             OpenZoom::Fit => "fit",
             OpenZoom::Actual => "actual",

@@ -1,6 +1,7 @@
 //! 应用状态机：窗口、输入、绘制。
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,7 @@ use crate::log;
 use crate::render::{rect, Align, Bitmap, Color, Renderer, BG};
 use crate::settings::{AlphaBg, FullscreenBg, OpenZoom, Settings, WheelMode};
 use crate::settings_ui::{Action as SettingsAction, SettingsUi};
+use crate::thumbs::{ThumbWorker, WM_THUMB_READY};
 use crate::view::View;
 
 thread_local! {
@@ -68,6 +70,37 @@ const LOAD_CHECK_FADE: f32 = 0.18;
 enum Mode {
     Fullscreen,
     Window,
+}
+
+enum ThumbState {
+    Loading,
+    Ready { bmp: Bitmap, w: u32, h: u32 },
+    Failed,
+}
+
+struct Filmstrip {
+    alpha: f32,
+    hovered: bool,
+    scroll: f32,
+    target: f32,
+    center_pending: bool,
+    bar: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+    slots: Vec<(usize, windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F)>,
+}
+
+impl Filmstrip {
+    fn new() -> Self {
+        let zero = rect(0.0, 0.0, 0.0, 0.0);
+        Self {
+            alpha: 0.0,
+            hovered: false,
+            scroll: 0.0,
+            target: 0.0,
+            center_pending: true,
+            bar: zero,
+            slots: Vec::new(),
+        }
+    }
 }
 
 struct Loaded {
@@ -163,6 +196,10 @@ struct App {
     settings: Settings,
     settings_ui: SettingsUi,
     modal_click_swallow: bool,
+    thumb_worker: ThumbWorker,
+    thumbs: HashMap<PathBuf, ThumbState>,
+    strip_gen: u64,
+    film: Filmstrip,
     last_title_click: Option<(Instant, f32, f32)>,
     dbl_test: Option<(Instant, u8)>,
     anim_logged: u8,
@@ -211,6 +248,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         DragAcceptFiles(hwnd, true);
     }
     let decoder = Decoder::spawn(hwnd);
+    let thumb_worker = ThumbWorker::spawn(hwnd);
     let settings = Settings::load();
     let animations = crate::window::animations_enabled();
     let image_anim = settings.image_anim.enabled(animations);
@@ -265,6 +303,10 @@ pub fn run(path: PathBuf) -> Result<()> {
         settings,
         settings_ui: SettingsUi::new(),
         modal_click_swallow: false,
+        thumb_worker,
+        thumbs: HashMap::new(),
+        strip_gen: 0,
+        film: Filmstrip::new(),
         last_title_click: None,
         dbl_test: std::env::var_os("MICASA_DBLTEST").map(|_| (Instant::now(), 0)),
         anim_logged: 0,
@@ -408,6 +450,12 @@ impl App {
         self.path = path;
         self.folder = folder;
         self.index = index;
+        self.strip_gen += 1;
+        self.thumb_worker.set_gen(self.strip_gen);
+        self.thumbs.clear();
+        self.film.scroll = 0.0;
+        self.film.target = 0.0;
+        self.film.center_pending = true;
         self.prev = None;
         self.transition = 1.0;
         self.appear = 0.0;
@@ -724,6 +772,18 @@ impl App {
         self.pending_dir = delta as f32;
         self.index = next;
         self.path = self.folder[next].clone();
+        self.film.center_pending = true;
+        self.open_current();
+    }
+
+    fn open_index(&mut self, idx: usize) {
+        if idx >= self.folder.len() || idx == self.index {
+            return;
+        }
+        self.pending_dir = if idx > self.index { 1.0 } else { -1.0 };
+        self.index = idx;
+        self.path = self.folder[idx].clone();
+        self.film.center_pending = true;
         self.open_current();
     }
 
@@ -735,6 +795,10 @@ impl App {
                 self.last_input = Instant::now();
                 // 方向和尺寸都变了，重新解一次
                 self.gen += 1;
+                // 文件内容变了，所有缩略图都作废（队列里的旧任务也会因 gen 被丢弃）
+                self.strip_gen += 1;
+                self.thumb_worker.set_gen(self.strip_gen);
+                self.thumbs.clear();
                 self.load_mark = LoadMark::Pending { since: Instant::now() };
                 let side = self.max_side();
                 self.decoder.request(self.path.clone(), self.gen, side);
@@ -941,6 +1005,7 @@ impl App {
         }
 
         self.draw_load_mark();
+        self.draw_filmstrip(cw, ch);
 
         if self.mode == Mode::Window {
             self.renderer.stroke_round(
@@ -1010,6 +1075,11 @@ impl App {
         }
         self.settings.save();
         self.image_anim = self.settings.image_anim.enabled(self.animations);
+        if self.settings.nav_bar {
+            self.film.center_pending = true;
+        } else {
+            self.film.hovered = false;
+        }
         let (folder, index) = files::siblings(&self.path, &self.settings);
         self.folder = folder;
         self.index = index;
@@ -1033,6 +1103,195 @@ impl App {
     }
 
     /// 加载指示画在胶囊左侧，但不吃 overlay 的透明度：胶囊淡出了它也要在。
+    fn trim_thumbs(&mut self) {
+        if self.thumbs.len() <= 256 {
+            return;
+        }
+        let lo = self.index.saturating_sub(64);
+        let hi = (self.index + 64).min(self.folder.len());
+        let mut drop = None;
+        for (path, state) in &self.thumbs {
+            if matches!(state, ThumbState::Loading) {
+                continue;
+            }
+            match self.folder.iter().position(|p| p == path) {
+                Some(i) if i >= lo && i < hi => {}
+                _ => {
+                    drop = Some(path.clone());
+                    break;
+                }
+            }
+        }
+        if let Some(path) = drop {
+            self.thumbs.remove(&path);
+        }
+    }
+
+    fn film_visible(&self) -> bool {
+        self.settings.nav_bar && self.folder.len() > 1 && !self.pinned_hidden
+    }
+
+    fn film_metrics(&self, cw: f32, ch: f32) -> (windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, f32, f32, f32, f32) {
+        let d = self.dpi;
+        let bar_h = 88.0 * d;
+        let m = 14.0 * d;
+        let pad = 10.0 * d;
+        let text_w = 64.0 * d;
+        let slot_w = 84.0 * d;
+        let slot_h = bar_h - 2.0 * pad;
+        // 图少的时候把胶囊收窄并居中，避免一条空荡荡的长条
+        let content = self.folder.len() as f32 * slot_w;
+        let want = content + 2.0 * pad + text_w + 8.0 * d;
+        let bar_w = want.min(cw - 2.0 * m);
+        let bar_x = (cw - bar_w) * 0.5;
+        let bar = rect(bar_x, ch - m - bar_h, bar_w, bar_h);
+        let area_l = bar.left + pad;
+        let area_r = bar.right - pad - text_w;
+        (bar, area_l, area_r, slot_w, slot_h)
+    }
+
+    fn film_center_selected(&mut self) {
+        if !self.film_visible() {
+            return;
+        }
+        let (cw, ch) = self.client();
+        let (_bar, al, ar, sw, _sh) = self.film_metrics(cw, ch);
+        let view = (ar - al).max(1.0);
+        let content = self.folder.len() as f32 * sw;
+        let max_scroll = (content - view).max(0.0);
+        let t = ((self.index as f32 + 0.5) * sw - view * 0.5).clamp(0.0, max_scroll);
+        self.film.target = t;
+        self.film.center_pending = false;
+    }
+
+    fn draw_filmstrip(&mut self, cw: f32, ch: f32) {
+        let visible = self.film_visible();
+        if !visible && self.film.alpha <= 0.001 {
+            self.film.slots.clear();
+            return;
+        }
+        if self.folder.len() < 2 {
+            self.film.slots.clear();
+            return;
+        }
+        let d = self.dpi;
+        let (bar, area_l, area_r, slot_w, slot_h) = self.film_metrics(cw, ch);
+        self.film.bar = bar;
+        if self.film.center_pending {
+            self.film_center_selected();
+        }
+        let view = (area_r - area_l).max(1.0);
+        let content = self.folder.len() as f32 * slot_w;
+        let max_scroll = (content - view).max(0.0);
+        self.film.target = self.film.target.clamp(0.0, max_scroll);
+        self.film.scroll = self.film.scroll.clamp(0.0, max_scroll);
+
+        let a = self.film.alpha;
+        if a <= 0.001 {
+            self.film.slots.clear();
+            return;
+        }
+        self.renderer.fill_round(
+            bar,
+            12.0 * d,
+            Color::rgba(16, 16, 18, 0.62 * a),
+        );
+        self.renderer.stroke_round(
+            bar,
+            12.0 * d,
+            Color::rgba(255, 255, 255, 0.12 * a),
+            1.0,
+        );
+
+        self.film.slots.clear();
+        let first = ((self.film.scroll / slot_w).floor() as isize - 1).max(0) as usize;
+        let last = (((self.film.scroll + view) / slot_w).ceil() as isize + 1)
+            .min(self.folder.len() as isize)
+            .max(0) as usize;
+        let target_px = (slot_h * 1.8).clamp(96.0, 320.0) as u32;
+        let mut missing: Vec<PathBuf> = Vec::new();
+        let pad = 3.0 * d;
+
+        for i in first..last {
+            let x = area_l + i as f32 * slot_w - self.film.scroll;
+            let gap = 3.0 * d;
+            let slot = rect(x + gap * 0.5, bar.top + 10.0 * d, slot_w - gap, slot_h);
+            let selected = i == self.index;
+            if selected {
+                self.renderer.fill_round(
+                    slot,
+                    6.0 * d,
+                    Color::rgba(255, 255, 255, 0.12 * a),
+                );
+            } else {
+                self.renderer.fill_round(
+                    slot,
+                    6.0 * d,
+                    Color::rgba(255, 255, 255, 0.05 * a),
+                );
+            }
+
+            let path = self.folder[i].clone();
+            match self.thumbs.get(&path) {
+                Some(ThumbState::Ready { bmp, w, h }) => {
+                    let max_w = (slot.right - slot.left - pad * 2.0).max(1.0);
+                    let max_h = (slot.bottom - slot.top - pad * 2.0).max(1.0);
+                    let s = (max_w / *w as f32).min(max_h / *h as f32);
+                    let iw = *w as f32 * s;
+                    let ih = *h as f32 * s;
+                    let dst = rect(
+                        slot.left + (slot.right - slot.left - iw) * 0.5,
+                        slot.top + (slot.bottom - slot.top - ih) * 0.5,
+                        iw,
+                        ih,
+                    );
+                    let op = a * if selected { 1.0 } else { 0.78 };
+                    self.renderer.image(bmp, dst, op, false);
+                }
+                _ => {
+                    missing.push(path);
+                }
+            }
+            if selected {
+                self.renderer.stroke_round(
+                    slot,
+                    6.0 * d,
+                    Color::rgba(255, 255, 255, 0.78 * a),
+                    2.0 * d,
+                );
+            }
+            self.film.slots.push((i, slot));
+        }
+
+        let idx = format!("{} / {}", self.index + 1, self.folder.len());
+        self.renderer
+            .text(
+                &idx,
+                rect(area_r + 4.0 * d, bar.top, bar.right - area_r - 8.0 * d, bar.bottom - bar.top),
+                11.0 * d,
+                Color::rgba(255, 255, 255, 0.55 * a),
+                Align::Center,
+            )
+            .ok();
+
+        for path in missing {
+            self.thumbs.insert(path.clone(), ThumbState::Loading);
+            self.thumb_worker
+                .request(self.strip_gen, path, target_px);
+        }
+    }
+
+    fn film_slot_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.film_visible() || !rect_contains(self.film.bar, x, y) {
+            return None;
+        }
+        self.film
+            .slots
+            .iter()
+            .find(|(_, r)| rect_contains(*r, x, y))
+            .map(|(i, _)| *i)
+    }
+
     fn draw_load_mark(&mut self) {
         if self.pinned_hidden {
             return;
@@ -1353,6 +1612,30 @@ impl App {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
+
+        let film_target = if self.film_visible() {
+            if self.film.hovered { 1.0 } else { 0.38 }
+        } else {
+            0.0
+        };
+        if (self.film.alpha - film_target).abs() > 0.002 {
+            let k = 1.0 - (-dt * 15.0).exp();
+            self.film.alpha += (film_target - self.film.alpha) * k;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+        if (self.film.scroll - self.film.target).abs() > 0.4 {
+            let k = 1.0 - (-dt * 18.0).exp();
+            self.film.scroll += (self.film.target - self.film.scroll) * k;
+            if (self.film.scroll - self.film.target).abs() <= 0.4 {
+                self.film.scroll = self.film.target;
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+
         let idle = match self.settings.overlay_idle.duration() {
             Some(t) => self.last_input.elapsed() > t,
             None => false,
@@ -1435,6 +1718,36 @@ impl App {
                 }
             }
             return;
+        }
+        if self.film_visible() {
+            let over = rect_contains(self.film.bar, x, y);
+            if over != self.film.hovered {
+                self.film.hovered = over;
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+            if over && self.drag.is_none() {
+                let hand = self.film_slot_at(x, y).is_some();
+                let cur = if hand {
+                    windows::Win32::UI::WindowsAndMessaging::IDC_HAND
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::IDC_ARROW
+                };
+                unsafe {
+                    if let Ok(h) =
+                        windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, cur)
+                    {
+                        SetCursor(Some(h));
+                    }
+                }
+                return;
+            }
+        } else if self.film.hovered {
+            self.film.hovered = false;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
         }
         if self.pinned_hidden {
             let dx = x - self.pin_anchor.0;
@@ -1593,6 +1906,12 @@ impl App {
             }
             return;
         }
+        if self.film_visible() && rect_contains(self.film.bar, x, y) {
+            if let Some(i) = self.film_slot_at(x, y) {
+                self.open_index(i);
+            }
+            return;
+        }
         if let Some(b) = self.hit_button(x, y) {
             self.pressed_button = Some(b);
             return;
@@ -1638,6 +1957,9 @@ impl App {
             return;
         }
         if self.settings_ui.open {
+            return;
+        }
+        if self.film_visible() && rect_contains(self.film.bar, x, y) {
             return;
         }
         if self.title_drag.take().is_some() {
@@ -1721,6 +2043,9 @@ impl App {
         if self.settings_ui.open {
             return;
         }
+        if self.film_visible() && rect_contains(self.film.bar, x, y) {
+            return;
+        }
         if self.hit_button(x, y).is_some() {
             return;
         }
@@ -1754,6 +2079,20 @@ impl App {
             }
             return;
         }
+        if self.film_visible() && rect_contains(self.film.bar, pt.x as f32, pt.y as f32) {
+            let (cw, ch) = self.client();
+            let (_bar, al, ar, sw, _sh) = self.film_metrics(cw, ch);
+            let view = (ar - al).max(1.0);
+            let content = self.folder.len() as f32 * sw;
+            let max_scroll = (content - view).max(0.0);
+            self.film.target =
+                (self.film.target - delta * 140.0 * self.dpi).clamp(0.0, max_scroll);
+            self.film.hovered = true;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            return;
+        }
         if self.settings.wheel == WheelMode::Page && !ctrl {
             self.navigate(if delta > 0.0 { -1 } else { 1 });
             return;
@@ -1768,6 +2107,10 @@ impl App {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
+}
+
+fn rect_contains(r: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
 fn draw_alpha_bg(
@@ -1809,6 +2152,7 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 let (w, h) = app.client();
                 let _ = app.renderer.resize(w as u32, h as u32);
                 app.view.clamp(app.image_dims.0, app.image_dims.1, w as f64, h as f64);
+                app.film.center_pending = true;
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -1818,6 +2162,37 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         WM_TIMER if wparam.0 == TIMER_TICK => {
             with_app(|app| app.tick());
             None
+        }
+        WM_THUMB_READY => {
+            with_app(|app| {
+                while let Ok(t) = app.thumb_worker.events.try_recv() {
+                    let loading =
+                        matches!(app.thumbs.get(&t.path), Some(ThumbState::Loading));
+                    if !loading {
+                        continue;
+                    }
+                    if t.width == 0 || t.height == 0 {
+                        app.thumbs.insert(t.path, ThumbState::Failed);
+                        continue;
+                    }
+                    match app.renderer.upload(t.width, t.height, &t.pixels) {
+                        Ok(bmp) => {
+                            app.thumbs.insert(
+                                t.path,
+                                ThumbState::Ready { bmp, w: t.width, h: t.height },
+                            );
+                        }
+                        Err(_) => {
+                            app.thumbs.insert(t.path, ThumbState::Failed);
+                        }
+                    }
+                    app.trim_thumbs();
+                }
+                unsafe {
+                    let _ = InvalidateRect(Some(app.hwnd), None, false);
+                }
+            });
+            Some(LRESULT(0))
         }
         WM_FRAME_READY => {
             with_app(|app| {

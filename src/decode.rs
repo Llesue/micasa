@@ -164,7 +164,7 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
 
 
 /// 从 JPEG 的 APP2 段里提取内嵌 ICC（WIC 的 GetColorContexts 不可靠）
-fn extract_icc(path: &std::path::Path) -> Option<Vec<u8>> {
+pub(crate) fn extract_icc(path: &std::path::Path) -> Option<Vec<u8>> {
     let data = std::fs::read(path).ok()?;
     let mut chunks: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut i = 2usize;
@@ -275,7 +275,7 @@ fn patch_component_ids(buf: &mut [u8]) -> bool {
 }
 
 /// 如果组件 ID 不标准，读入整个文件、修正后从内存解码。
-fn open_decoder(
+pub(crate) fn open_decoder(
     factory: &IWICImagingFactory,
     path: &std::path::Path,
 ) -> std::result::Result<(windows::Win32::Graphics::Imaging::IWICBitmapDecoder, Option<windows::Win32::Graphics::Imaging::IWICStream>), String> {
@@ -757,7 +757,7 @@ fn decode_one(
 
 
 /// CMYK -> sRGB。用 lcms2，和 ImageMagick 同一个引擎。
-fn cmyk_to_bgra(embedded: Option<&[u8]>, raw: Vec<u8>, _w: u32, _h: u32) -> Result<Vec<u8>, String> {
+pub(crate) fn cmyk_to_bgra(embedded: Option<&[u8]>, raw: Vec<u8>, _w: u32, _h: u32) -> Result<Vec<u8>, String> {
     let profile_bytes = match embedded {
         Some(b) => b.to_vec(),
         None => {
@@ -836,7 +836,7 @@ fn system_cmyk_profile() -> Option<std::path::PathBuf> {
 /// 有些编码器（例如微信导出）把 JPEG 组件 ID 写成 0/1/2，
 /// WIC 会因此跳过 YCbCr 转换，画面变暗发绿。这里把 ID 改回 1/2/3。
 /// 把源像素按 EXIF 方向转成显示方向。像素格式是 4 字节 BGRA。
-fn apply_orientation(src: Vec<u8>, w: u32, h: u32, orientation: u16) -> (Vec<u8>, u32, u32) {
+pub(crate) fn apply_orientation(src: Vec<u8>, w: u32, h: u32, orientation: u16) -> (Vec<u8>, u32, u32) {
     if orientation <= 1 || orientation > 8 {
         return (src, w, h);
     }

@@ -9,6 +9,7 @@ mod render;
 mod rotate;
 mod settings;
 mod settings_ui;
+mod thumbs;
 mod view;
 mod window;
 

@@ -1,0 +1,275 @@
+//! 底部导航栏的缩略图线程。和主解码分开，避免大图阻塞缩略图。
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+use windows::core::Interface;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Imaging::{
+    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat32bppPBGRA,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+pub const WM_THUMB_READY: u32 = WM_APP + 2;
+
+pub struct Thumb {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+enum Job {
+    Load { gen: u64, path: PathBuf, target: u32 },
+    Quit,
+}
+
+pub struct ThumbWorker {
+    tx: Sender<Job>,
+    latest: Arc<AtomicU64>,
+    pub events: Receiver<Thumb>,
+}
+
+impl ThumbWorker {
+    pub fn spawn(hwnd: HWND) -> Self {
+        let (job_tx, job_rx) = channel::<Job>();
+        let (evt_tx, evt_rx) = channel::<Thumb>();
+        let latest = Arc::new(AtomicU64::new(0));
+        let latest_for_worker = latest.clone();
+        let hwnd_raw = hwnd.0 as isize;
+
+        std::thread::Builder::new()
+            .name("wic-thumbs".into())
+            .spawn(move || {
+                let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                worker(hwnd, evt_tx, job_rx, latest_for_worker);
+            })
+            .expect("spawn thumb thread");
+
+        Self { tx: job_tx, latest, events: evt_rx }
+    }
+
+    pub fn set_gen(&self, gen: u64) {
+        self.latest.store(gen, Ordering::SeqCst);
+    }
+
+    pub fn request(&self, gen: u64, path: PathBuf, target: u32) {
+        let _ = self.tx.send(Job::Load { gen, path, target });
+    }
+}
+
+impl Drop for ThumbWorker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Job::Quit);
+    }
+}
+
+fn worker(hwnd: HWND, tx: Sender<Thumb>, rx: Receiver<Job>, latest: Arc<AtomicU64>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let factory: IWICImagingFactory =
+        match unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) } {
+            Ok(f) => f,
+            Err(e) => {
+                crate::log::line(&format!("thumb factory failed: {e}"));
+                return;
+            }
+        };
+
+    while let Ok(job) = rx.recv() {
+        match job {
+            Job::Quit => break,
+            Job::Load { gen, path, target } => {
+                if latest.load(Ordering::SeqCst) != gen {
+                    continue;
+                }
+                match decode_thumb(&factory, &path, target) {
+                    Ok(thumb) => {
+                        let _ = tx.send(thumb);
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_THUMB_READY, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    Err(e) => {
+                        crate::log::line(&format!("thumb failed {}: {e}", path.display()));
+                        // 失败也让 UI 知道，避免一直占位
+                        let _ = tx.send(Thumb {
+                            path,
+                            width: 0,
+                            height: 0,
+                            pixels: Vec::new(),
+                        });
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_THUMB_READY, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn decode_thumb(
+    factory: &IWICImagingFactory,
+    path: &std::path::Path,
+    target: u32,
+) -> Result<Thumb, String> {
+    let target = target.clamp(64, 512);
+    unsafe {
+        let (decoder, _stream) = crate::decode::open_decoder(factory, path)?;
+        let frame = decoder.GetFrame(0).map_err(|e| format!("读取帧失败: {e}"))?;
+        let mut sw = 0u32;
+        let mut sh = 0u32;
+        let _ = frame.GetSize(&mut sw, &mut sh);
+        if sw == 0 || sh == 0 {
+            return Err("尺寸为 0".into());
+        }
+        let orientation = crate::files::exif_orientation(path);
+        let is_cmyk =
+            frame.GetPixelFormat().map(|g| g == GUID_WICPixelFormat32bppCMYK).unwrap_or(false);
+
+        // 目标尺寸按长边等比
+        let scale = target as f64 / sw.max(sh) as f64;
+        let tw = ((sw as f64 * scale).round() as u32).max(1);
+        let th = ((sh as f64 * scale).round() as u32).max(1);
+
+        // CMYK 走和主图相同的 lcms 转换，避免 WIC 自带转换明显偏色
+        if is_cmyk {
+            if let Ok(t) =
+                frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>()
+            {
+                let (mut w, mut h) = (tw, th);
+                if t.GetClosestSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
+                    let stride = w * 4;
+                    let mut raw = vec![0u8; (stride * h) as usize];
+                    if t.CopyPixels(
+                        std::ptr::null(),
+                        w,
+                        h,
+                        &GUID_WICPixelFormat32bppCMYK,
+                        windows::Win32::Graphics::Imaging::WICBitmapTransformRotate0,
+                        stride,
+                        &mut raw,
+                    )
+                    .is_ok()
+                    {
+                        let icc = crate::decode::extract_icc(path);
+                        if let Ok(out) = crate::decode::cmyk_to_bgra(icc.as_deref(), raw, w, h) {
+                            let (buf, dw, dh) =
+                                crate::decode::apply_orientation(out, w, h, orientation);
+                            let (buf, dw, dh) = box_down(buf, dw, dh, target);
+                            return Ok(Thumb {
+                                path: path.to_path_buf(),
+                                width: dw,
+                                height: dh,
+                                pixels: buf,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut got = None;
+        // JPEG 走 DCT 分级，1/8 通常约 680px，再在 CPU 上缩到 160
+        if let Ok(t) =
+            frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>()
+        {
+            let (mut w, mut h) = (tw, th);
+            if t.GetClosestSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
+                let stride = w * 4;
+                let mut buf = vec![0u8; (stride * h) as usize];
+                if t.CopyPixels(
+                    std::ptr::null(),
+                    w,
+                    h,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    windows::Win32::Graphics::Imaging::WICBitmapTransformRotate0,
+                    stride,
+                    &mut buf,
+                )
+                .is_ok()
+                {
+                    got = Some((buf, w, h));
+                }
+            }
+        }
+
+        let (buf, w, h) = match got {
+            Some(v) => v,
+            None => {
+                let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
+                scaler
+                    .Initialize(&frame, tw, th, WICBitmapInterpolationModeHighQualityCubic)
+                    .map_err(|e| format!("缩放失败: {e}"))?;
+                let converter =
+                    factory.CreateFormatConverter().map_err(|e| e.to_string())?;
+                converter
+                    .Initialize(
+                        &scaler,
+                        &GUID_WICPixelFormat32bppPBGRA,
+                        WICBitmapDitherTypeNone,
+                        None,
+                        0.0,
+                        Default::default(),
+                    )
+                    .map_err(|e| format!("转换失败: {e}"))?;
+                let stride = tw * 4;
+                let mut buf = vec![0u8; (stride * th) as usize];
+                converter
+                    .CopyPixels(std::ptr::null(), stride, &mut buf)
+                    .map_err(|e| format!("读取像素失败: {e}"))?;
+                (buf, tw, th)
+            }
+        };
+
+        let (buf, w, h) = crate::decode::apply_orientation(buf, w, h, orientation);
+        let (buf, w, h) = box_down(buf, w, h, target);
+        Ok(Thumb { path: path.to_path_buf(), width: w, height: h, pixels: buf })
+    }
+}
+
+/// 简单盒式缩小。缩略图只用于导航，质量够用，速度比重新走 WIC 快。
+fn box_down(src: Vec<u8>, w: u32, h: u32, target: u32) -> (Vec<u8>, u32, u32) {
+    if w.max(h) <= target || w == 0 || h == 0 {
+        return (src, w, h);
+    }
+    let scale = target as f64 / w.max(h) as f64;
+    let dw = ((w as f64 * scale).round() as u32).max(1);
+    let dh = ((h as f64 * scale).round() as u32).max(1);
+    let mut dst = vec![0u8; (dw * dh * 4) as usize];
+    for dy in 0..dh {
+        let y0 = (dy as u64 * h as u64 / dh as u64) as u32;
+        let y1 = (((dy + 1) as u64 * h as u64 / dh as u64) as u32).max(y0 + 1);
+        for dx in 0..dw {
+            let x0 = (dx as u64 * w as u64 / dw as u64) as u32;
+            let x1 = (((dx + 1) as u64 * w as u64 / dw as u64) as u32).max(x0 + 1);
+            let mut acc = [0u32; 4];
+            let mut n = 0u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let si = ((y * w + x) * 4) as usize;
+                    acc[0] += src[si] as u32;
+                    acc[1] += src[si + 1] as u32;
+                    acc[2] += src[si + 2] as u32;
+                    acc[3] += src[si + 3] as u32;
+                    n += 1;
+                }
+            }
+            let n = n.max(1);
+            let di = ((dy * dw + dx) * 4) as usize;
+            dst[di] = (acc[0] / n) as u8;
+            dst[di + 1] = (acc[1] / n) as u8;
+            dst[di + 2] = (acc[2] / n) as u8;
+            dst[di + 3] = (acc[3] / n) as u8;
+        }
+    }
+    (dst, dw, dh)
+}
