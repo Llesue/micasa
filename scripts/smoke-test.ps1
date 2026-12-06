@@ -1,4 +1,4 @@
-# 在笔记本上跑一次快速验证（由 build 脚本复制过来）
+# 在本机跑一次快速验证：启动、截图、打印日志
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path

@@ -1,0 +1,76 @@
+# Micasa image viewer
+
+> **A lightning-fast, Picasa-like image viewer built with Rust.**
+
+English · [简体中文](README.md)
+
+I spent years using the extracted **Picasa Photo Viewer** — double-click, image, done. Almost no interface. But it has problems with image display: wrong colours on CMYK files, slow with huge images, and no extra detail when you zoom in. So I'm building my own in Rust: keep what made it feel light, fix the rest.
+
+The name comes from **mi casa** ("my home" in Spanish). Photos should live in your folders, not in someone's cloud account.
+
+---
+
+## Features
+
+- **One exe, ~380 KB.** No third-party DLLs, no installer, no runtime.
+- **Opens instantly.** Fullscreen, blurred desktop behind the photo, image centred and not stretched to the edges.
+- **Everything the OS can decode:** JPEG / PNG / TIFF / BMP / GIF / WebP / HEIC and more, with EXIF orientation applied.
+- **Big images don't blow up memory.** Decoded at display resolution, not at source resolution.
+- **Zoom follows the cursor.** When you stop, a higher-resolution decode fades in.
+- **Two modes:** fullscreen and window. Double-click the title strip to switch; the window supports Aero Snap.
+- **Single instance.** Opening another photo reuses the existing window.
+
+## Usage
+
+```cmd
+micasa.exe "D:\Photos\example.jpg"
+```
+
+You can also drag and drop an image onto `micasa.exe`.
+
+| Input | Action |
+|---|---|
+| Wheel | Zoom at cursor |
+| Drag (zoomed) | Pan, with rubber-band edges |
+| Double-click image | Toggle fit / 100% |
+| Click image | Show / hide the overlay |
+| Click outside image | Toggle window / fullscreen |
+| Double-click title strip | Fullscreen |
+| Drag title strip | Move window |
+| ← / → | Previous / next image |
+| R / Shift+R | Rotate 90° CW / CCW |
+| 0 / 1 | Fit / 100% |
+| F11 | Window / fullscreen |
+| Esc | Close |
+
+## Build
+
+Rust stable with the MSVC toolchain:
+
+```bash
+cargo build --release --target x86_64-pc-windows-msvc
+```
+
+The binary is `target/x86_64-pc-windows-msvc/release/micasa.exe`. It links the CRT statically, so no Visual C++ runtime is required.
+
+Cross-compiling from Linux works with [`cargo-xwin`](https://github.com/rust-cross/cargo-xwin):
+
+```bash
+cargo xwin build --release --target x86_64-pc-windows-msvc
+```
+
+## Under the hood
+
+Native Win32 + Direct2D + DirectComposition, with decoding through the Windows Imaging Component (WIC). No Electron, no .NET, no third-party GUI toolkit.
+
+- Rendering: D3D11 + DXGI composition swap chain + Direct2D 1.1
+- Decoding: WIC on a dedicated thread; EXIF orientation applied on the CPU
+- Background: a blurred desktop snapshot in fullscreen; system acrylic in window mode
+
+## Status
+
+Early. It works, but features and polish are still landing. Issues are welcome.
+
+## License
+
+TBD (all rights reserved).

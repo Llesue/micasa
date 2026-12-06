@@ -1,73 +1,76 @@
-# micasa
+# Micasa image viewer
 
-一个极简的 Windows 看图器。Rust + 原生 Win32 + WIC + Direct2D，单个 exe，无第三方 DLL。
+> **A lightning-fast, Picasa-like image viewer built with Rust.**
 
-对标的是 `PicasaPhotoViewer.exe`，不是整个 Picasa：双击打开、秒出图、全屏看、随时缩回窗口。
+[English](README.en.md) · 简体中文
 
-## 现在能用的
+我用了很多年 Picasa Photo Viewer 的提取版——双击就能看图，几乎没有界面负担。但它在图像显示上有一些绕不过去的问题：CMYK 偏色、超大图打开慢、放大之后细节跟不上。所以我决定用 Rust 写一个：保留它的轻快，把这些毛病修掉。
 
-- 全屏打开，桌面快照 + 高斯模糊背景
-- WIC 解码（JPEG/PNG/TIFF/BMP/GIF 等系统支持的格式），自动应用 EXIF 方向
-- 滚轮以光标为锚点缩放，放大后拖拽平移，双击切 fit / 100%
-- 同文件夹左右翻页（方向键或屏幕两侧箭头）
-- 单击图片外围 → 缩成窗口；窗口里拖标题条移动、拖边缘拉伸；点 ⇱ 或 F11 回全屏
-- 窗口模式使用系统亚克力（Win11 背景材质 / Win10 Acrylic），失败自动退纯深色
-- 打开、翻页有交叉过渡；界面全隐时光标一起隐藏
-- 单实例：再打开图片会复用已开的窗口
-- 右上胶囊：⇱ 切形态、↺ ↻ 旋转（写 EXIF，不重编码）、✕ 关闭
-- 鼠标静止 2.5 秒，界面元素淡出
+名字来自西班牙语 **mi casa**（我的家）——照片本来就该待在家里，而不是被导入到某个云端账户里。
 
-## 还没做的
+---
 
-- HEIC/AVIF（依赖系统商店扩展）
-- PSD 合成图
-- 文件关联 / 设为默认应用
-- 拖放文件到窗口（现在只能拖到 exe 上）
-- 预取下一张
+## 特点
 
-## 调试开关
+- **一个 exe，约 380 KB**，无第三方 DLL、无安装包、无运行时依赖
+- **打开即看**：全屏显示，桌面做模糊背景，图片居中且不铺满屏幕
+- **支持系统能解的格式**：JPEG / PNG / TIFF / BMP / GIF / WebP / HEIC 等（取决于系统解码器），自动应用 EXIF 方向
+- **大图不炸内存**：按显示分辨率解码，而不是按原图分辨率
+- **缩放跟手**：以光标为锚点，松手后按需重新解码更高分辨率并淡入
+- **两种形态**：全屏 / 窗口，双击标题条切换，窗口支持 Aero Snap
+- **单实例**：再次打开图片会复用已有窗口
 
-| 环境变量 | 作用 |
+## 使用
+
+```cmd
+micasa.exe "D:\Photos\example.jpg"
+```
+
+也可以把图片直接拖到 `micasa.exe` 上。
+
+| 操作 | 行为 |
 |---|---|
-| `MICASA_SHOT=<path>` | 第一帧画完后把窗口内容存成 PNG |
-| `MICASA_WINMODE=1` | 启动后立刻切到窗口模式 |
-| `MICASA_QUIET=1` | 失败时不弹消息框，直接退出 |
-| `MICASA_WINBIG=1` | 窗口模式刻意比图片大一圈，方便观察亚克力 |
-| `MICASA_CLASS` / `MICASA_LOG` | 隔离测试用：独立窗口类名与日志路径 |
+| 滚轮 | 以光标为锚点缩放 |
+| 放大后拖动 | 平移（边界有橡皮筋） |
+| 双击图片 | 在「适应窗口」和「100%」之间切换 |
+| 单击图片 | 显示 / 隐藏悬浮层 |
+| 单击图片外围 | 切换窗口 / 全屏 |
+| 双击标题条 | 全屏 |
+| 拖动标题条 | 移动窗口 |
+| ← / → | 上一张 / 下一张 |
+| R / Shift+R | 顺时针 / 逆时针旋转 90° |
+| 0 / 1 | 适应窗口 / 100% |
+| F11 | 窗口 / 全屏 |
+| Esc | 关闭 |
 
 ## 构建
 
-所有编译都在 `parasite` 上跑，本机只编辑文件：
+需要 Rust stable 和 MSVC 工具链：
 
 ```bash
-./scripts/build-remote.sh check          # 类型检查
-./scripts/build-remote.sh build --release # 出 exe（走 cargo-xwin）
+cargo build --release --target x86_64-pc-windows-msvc
 ```
 
-产物在 `parasite:~/micasa/target/x86_64-pc-windows-msvc/release/micasa.exe`。
+产物是 `target/x86_64-pc-windows-msvc/release/micasa.exe`。使用静态 CRT 链接，不需要安装 Visual C++ 运行库。
 
-真机验证：
+在 Linux 上交叉编译可以使用 [`cargo-xwin`](https://github.com/rust-cross/cargo-xwin)：
 
 ```bash
-scp /tmp/opencode/micasa.exe laptop:micasa-test/
-ssh laptop 'powershell -File %USERPROFILE%\micasa-test\test-on-laptop.ps1'
+cargo xwin build --release --target x86_64-pc-windows-msvc
 ```
 
-失败时看 `%TEMP%\micasa.log`，远程没有控制台，日志是唯一的诊断手段。
+## 技术
 
-## 结构
+原生 Win32 + Direct2D + DirectComposition，解码走系统的 Windows Imaging Component（WIC）。没有 Electron、没有 .NET、没有第三方 GUI 框架。
 
-| 文件 | 职责 |
-|---|---|
-| `src/app.rs` | 状态机、输入、布局、绘制顺序 |
-| `src/window.rs` | 窗口类、消息循环、显示器与 DPI |
-| `src/render.rs` | D3D11 + DXGI + D2D + DWrite |
-| `src/decode.rs` | WIC 解码线程（独占 COM 对象） |
-| `src/backdrop.rs` | 抓屏 + 降采样 + 盒式模糊 |
-| `src/view.rs` | 缩放/平移数学（中心点表示） |
-| `src/files.rs` | 文件夹枚举、自然排序、EXIF 方向读取 |
-| `src/rotate.rs` | 改写 EXIF Orientation |
+- 渲染：D3D11 + DXGI 合成交换链 + Direct2D 1.1
+- 解码：WIC，独立线程，EXIF 方向在 CPU 侧应用
+- 背景：全屏时抓取桌面快照并做盒式模糊；窗口模式使用系统亚克力
 
-## 体积
+## 状态
 
-Release 约 210 KB（静态 CRT），不依赖任何运行库。
+早期版本。已经能用，但还在补功能和打磨细节。欢迎提 issue。
+
+## 许可
+
+暂未确定（All rights reserved）。

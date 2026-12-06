@@ -5,3 +5,12 @@
 .DS_Store
 /notes
 /dist
+
+# 本地设计稿与笔记，不公开
+/docs
+/notes
+
+# 环境与凭据
+.env
+*.secret
+*.log
