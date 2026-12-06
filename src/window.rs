@@ -1,5 +1,7 @@
+use std::cell::RefCell;
+
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
     DWMWA_CLOAK, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -7,9 +9,10 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
-    GetStockObject, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
+    GetDC, GetMonitorInfoW, GetStockObject, MonitorFromWindow, ReleaseDC, SelectObject,
+    UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HBRUSH,
+    HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -17,12 +20,13 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
     GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK, MSG,
-    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOW,
-    SW_SHOWNOACTIVATE, ULW_OPAQUE, WINDOW_EX_STYLE, WM_COPYDATA, WM_DESTROY, WM_NCCALCSIZE,
-    WNDCLASSW, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
-    WS_POPUP, WS_THICKFRAME, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK,
+    MSG, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOW,
+    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_COPYDATA, WM_DESTROY, WM_ERASEBKGND, WM_NCCALCSIZE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WINDOW_STYLE, WS_EX_TOOLWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_POPUP, WS_THICKFRAME, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE,
 };
 
 static CLASS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
@@ -70,7 +74,7 @@ pub fn create(fullscreen: bool, rect: RECT) -> Result<HWND> {
     let style = WINDOW_STYLE(WS_POPUP.0 | WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0);
     // WS_EX_NOREDIRECTIONBITMAP：DWM 不再分配重定向表面，交给 DComp
     let ex = WINDOW_EX_STYLE(0x0020_0000);
-    unsafe {
+    let hwnd = unsafe {
         CreateWindowExW(
             ex,
             class_name(),
@@ -85,7 +89,8 @@ pub fn create(fullscreen: bool, rect: RECT) -> Result<HWND> {
             Some(hinstance()),
             None,
         )
-    }
+    }?;
+    Ok(hwnd)
 }
 
 pub fn show(hwnd: HWND) {
@@ -310,21 +315,96 @@ pub fn flush_composition() {
     }
 }
 
-/// 在切换窗口几何的瞬间盖住整个显示器，内容是切换前的屏幕快照。
-/// 这样 cloak 主窗口的那几帧不会露出桌面。
+/// 切换几何期间盖住整个显示器的快照窗口。
+/// 用普通窗口 + WM_PAINT 画 BitBlt 的位图，不走 layered window：
+/// UpdateLayeredWindow 在部分机器上直接返回 ERROR_GEN_FAILURE。
+struct CoverGdi {
+    mem: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+thread_local! {
+    static COVER_GDI: RefCell<Option<CoverGdi>> = const { RefCell::new(None) };
+}
+static COVER_CLASS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn free_cover(c: CoverGdi) {
+    unsafe {
+        let _ = SelectObject(c.mem, c.old);
+        let _ = DeleteObject(c.bmp.into());
+        let _ = DeleteDC(c.mem);
+    }
+}
+
+unsafe extern "system" fn cover_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            COVER_GDI.with(|g| {
+                if let Some(c) = g.borrow().as_ref() {
+                    let _ = BitBlt(hdc, 0, 0, c.width, c.height, Some(c.mem), 0, 0, SRCCOPY);
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        WM_NCDESTROY => {
+            let c = COVER_GDI.with(|g| g.borrow_mut().take());
+            if let Some(c) = c {
+                free_cover(c);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn ensure_cover_class() {
+    COVER_CLASS.get_or_init(|| unsafe {
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(cover_wndproc),
+            hInstance: hinstance(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH(std::ptr::null_mut()),
+            lpszClassName: w!("MicasaCover"),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+    });
+}
+
+/// 抓一张当前屏幕，盖在最前面。窗口内容是静态快照，等主窗口换完几何
+/// 并且新帧上屏后再销毁，中间不会露出桌面。
 pub fn show_cover(mon: RECT) -> Option<HWND> {
     let width = (mon.right - mon.left).max(1);
     let height = (mon.bottom - mon.top).max(1);
+    ensure_cover_class();
     unsafe {
         let screen = GetDC(None);
         if screen.is_invalid() {
             return None;
         }
         let mem = CreateCompatibleDC(Some(screen));
+        if mem.is_invalid() {
+            ReleaseDC(None, screen);
+            return None;
+        }
         let mut bmi = BITMAPINFO::default();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = width;
-        bmi.bmiHeader.biHeight = -height;
+        bmi.bmiHeader.biHeight = -height; // 自上而下
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB.0;
@@ -340,18 +420,25 @@ pub fn show_cover(mon: RECT) -> Option<HWND> {
         };
         let old = SelectObject(mem, dib.into());
         let ok = BitBlt(mem, 0, 0, width, height, Some(screen), mon.left, mon.top, SRCCOPY).is_ok();
-        SelectObject(mem, old);
+        ReleaseDC(None, screen);
 
         if !ok {
+            let _ = SelectObject(mem, old);
             let _ = DeleteObject(dib.into());
             let _ = DeleteDC(mem);
-            ReleaseDC(None, screen);
             return None;
         }
 
+        COVER_GDI.with(|g| {
+            let prev = g.borrow_mut().replace(CoverGdi { mem, bmp: dib, old, width, height });
+            if let Some(c) = prev {
+                free_cover(c);
+            }
+        });
+
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-            w!("Static"),
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            w!("MicasaCover"),
             w!(""),
             WS_POPUP,
             mon.left,
@@ -362,48 +449,37 @@ pub fn show_cover(mon: RECT) -> Option<HWND> {
             None,
             None,
             None,
-        )
-        .ok();
-
-        let result = if let Some(h) = hwnd {
-            let dst = POINT { x: 0, y: 0 };
-            let src = POINT { x: 0, y: 0 };
-            let size = SIZE { cx: width, cy: height };
-            let upd = UpdateLayeredWindow(
-                h,
-                Some(screen),
-                Some(&dst),
-                Some(&size),
-                Some(mem),
-                Some(&src),
-                Default::default(),
-                None,
-                ULW_OPAQUE,
-            );
-            if upd.is_ok() {
-                let _ = SetWindowPos(
-                    h,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
+        );
+        match hwnd {
+            Ok(h) => {
                 let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                // 同步画一遍，保证快照在下一帧合成前就已经在位图上
+                let _ = UpdateWindow(h);
                 Some(h)
-            } else {
-                let _ = DestroyWindow(h);
+            }
+            Err(_) => {
+                let c = COVER_GDI.with(|g| g.borrow_mut().take());
+                if let Some(c) = c {
+                    free_cover(c);
+                }
                 None
             }
-        } else {
-            None
-        };
+        }
+    }
+}
 
-        let _ = DeleteObject(dib.into());
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-        result
+/// 主窗口切到 topmost 后会盖过快照，这里把快照重新提到最前。
+pub fn raise_cover(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
 }
 

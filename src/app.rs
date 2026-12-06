@@ -238,6 +238,7 @@ struct App {
     shot_done: bool,
     start_in_window: bool,
     toggled_once: bool,
+    cover_pending: Option<(HWND, Instant)>,
 }
 
 pub fn run(path: PathBuf) -> Result<()> {
@@ -361,6 +362,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         shot_done: false,
         start_in_window: std::env::var_os("MICASA_WINMODE").is_some(),
         toggled_once: false,
+        cover_pending: None,
     };
 
     APP.with(|slot| *slot.borrow_mut() = Some(app));
@@ -759,12 +761,24 @@ impl App {
     }
 
     fn toggle_mode(&mut self) {
-        // 窗口几何变化时 DWM 会先合成旧缓冲，出现“窗口先跳到左上角/旧画面”
-        // 的抖动。先盖一张当前屏幕快照，再 cloak 主窗口，等新尺寸的第一帧
-        // present 之后再撤掉快照。
+        // 主窗口是 WS_EX_NOREDIRECTIONBITMAP + DComp：换尺寸、切 topmost 时
+        // 交换链会有一两帧没有内容，窗口透明就等于直接透出桌面。先抓一张
+        // 当前屏幕盖在最前面，等新帧稳定上屏后再撤掉。
+        let t0 = Instant::now();
+        if let Some((h, _)) = self.cover_pending.take() {
+            crate::window::hide_cover(h);
+            crate::window::flush_composition();
+        }
         let cover = crate::window::show_cover(crate::window::monitor_rect(self.hwnd));
+        crate::log::line(&format!(
+            "cover ok={} {}ms",
+            cover.is_some(),
+            t0.elapsed().as_millis()
+        ));
         crate::window::flush_composition();
-        crate::window::cloak(self.hwnd, true);
+        // 有快照时主窗口不用藏：快照在最上面，几何变化和空交换链都被它挡住，
+        // 失败时最差也只是多显示一帧旧画面，不会露出桌面。
+        crate::window::cloak(self.hwnd, cover.is_none());
         crate::window::flush_composition();
         match self.mode {
             Mode::Fullscreen => {
@@ -850,15 +864,20 @@ impl App {
             if self.mode == Mode::Window { "window" } else { "fullscreen" },
             self.dpi
         ));
+        // enter_fullscreen 会把主窗口提到 topmost，可能跑到快照上面；
+        // 快照必须保持最前，否则主窗口空一帧就会透出桌面。
+        if let Some(h) = cover {
+            crate::window::raise_cover(h);
+        }
         // 先按新几何画一帧并提交，DWM 合成完成后再取消 cloak
         self.draw();
         crate::window::flush_composition();
         crate::window::cloak(self.hwnd, false);
         crate::window::flush_composition();
-        if let Some(h) = cover {
-            crate::window::hide_cover(h);
-            crate::window::flush_composition();
-        }
+        // 快照不立刻销毁：新交换链的第一帧要过几个合成周期才真正稳定，
+        // 提前撤掉就会闪一帧空白。交给 tick 延迟清理。
+        self.cover_pending = cover.map(|h| (h, Instant::now()));
+        crate::log::line(&format!("toggle done in {}ms", t0.elapsed().as_millis()));
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -2160,6 +2179,23 @@ impl App {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        // 切换全屏/窗口的屏幕快照至少保留 3 帧，等新内容真正上屏
+        if let Some((h, at)) = self.cover_pending {
+            let hold = std::env::var("MICASA_COVER_HOLD")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(50);
+            if at.elapsed() >= Duration::from_millis(hold) {
+                self.cover_pending = None;
+                self.draw();
+                crate::window::flush_composition();
+                crate::window::hide_cover(h);
+                crate::window::flush_composition();
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+        }
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
         self.advance_gif(now);
