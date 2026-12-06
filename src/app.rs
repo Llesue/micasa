@@ -66,6 +66,7 @@ struct Loaded {
     bitmap: Bitmap,
     width: u32,
     height: u32,
+    full_side: u32,
 }
 
 struct ZoomAnim {
@@ -427,6 +428,7 @@ impl App {
                     bitmap,
                     width: frame.width,
                     height: frame.height,
+                    full_side: frame.full_side,
                 });
                 self.image_dims = (frame.width as f64, frame.height as f64);
                 log::line(&format!(
@@ -877,7 +879,7 @@ impl App {
 
         if !self.shot_done {
             if let Some(path) = &self.shot_path {
-                if self.frame.is_some() {
+                if self.frame.is_some() && self.appear > 0.99 {
                     self.renderer.snapshot = Some(path.clone());
                     self.shot_done = true;
                 }
@@ -1062,7 +1064,11 @@ impl App {
             let (vw, vh) = self.client();
             let want = ((vw.max(vh) as f64) * self.view.zoom * 1.2).min(8192.0) as u32;
             let decoded = loaded.width.max(loaded.height);
-            if want > decoded * 5 / 4 && want > self.requested_side + 256 {
+            // 已经解到原图尺寸就不再请求，否则小图会被反复重解
+            if want <= loaded.full_side
+                && want > decoded * 5 / 4
+                && want > self.requested_side + 256
+            {
                 log::line(&format!(
                     "refine request want={want} zoom={:.4} target={:.4} decoded={decoded}",
                     self.view.zoom, self.zoom_target

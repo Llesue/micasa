@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Imaging::{
-    IWICImagingFactory, WICBitmapDitherTypeNone,
+    IWICBitmapSource, IWICColorContext, IWICImagingFactory, WICBitmapDitherTypeNone,
     WICBitmapInterpolationModeHighQualityCubic, WICDecodeMetadataCacheOnDemand,
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat32bppPBGRA,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -27,6 +27,8 @@ pub struct Frame {
     pub refine: bool,
     pub width: u32,
     pub height: u32,
+    /// 原图最长边，用于判断是否已经解到极限，避免小图反复精修
+    pub full_side: u32,
     pub pixels: Vec<u8>,
 }
 
@@ -148,6 +150,7 @@ fn decode_one(
         .chain(std::iter::once(0))
         .collect();
 
+    let t_all = std::time::Instant::now();
     unsafe {
         let decoder = factory
             .CreateDecoderFromFilename(
@@ -159,6 +162,7 @@ fn decode_one(
             .map_err(|e| format!("打开失败: {e}"))?;
 
         let frame = decoder.GetFrame(0).map_err(|e| format!("读取帧失败: {e}"))?;
+        let t_open = t_all.elapsed();
 
         let mut sw = 0u32;
         let mut sh = 0u32;
@@ -179,32 +183,197 @@ fn decode_one(
             .Initialize(&frame, tw, th, WICBitmapInterpolationModeHighQualityCubic)
             .map_err(|e| format!("缩放失败: {e}"))?;
 
-        let converter = factory.CreateFormatConverter().map_err(|e| e.to_string())?;
-        converter
-            .Initialize(
-                &scaler,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                Default::default(),
-            )
-            .map_err(|e| format!("像素格式转换失败: {e}"))?;
-
+        let t_scale = t_all.elapsed();
         crate::log::line(&format!(
             "decode src={}x{} orient={} scale={:.4} out={}x{} max={}",
             sw, sh, orientation, scale, tw, th, max_side
         ));
+
         let stride = tw * 4;
         let mut buf = vec![0u8; (stride * th) as usize];
-        converter
-            .CopyPixels(std::ptr::null(), stride, &mut buf)
-            .map_err(|e| format!("读取像素失败: {e}"))?;
+
+        let is_cmyk =
+            frame.GetPixelFormat().map(|g| g == GUID_WICPixelFormat32bppCMYK).unwrap_or(false);
+
+        if is_cmyk {
+            match cmyk_to_bgra(factory, &frame, &scaler, tw, th) {
+                Ok(v) => buf = v,
+                Err(e) => {
+                    crate::log::line(&format!("cmyk transform failed: {e}"));
+                    let converter = factory.CreateFormatConverter().map_err(|e| e.to_string())?;
+                    converter
+                        .Initialize(
+                            &scaler,
+                            &GUID_WICPixelFormat32bppPBGRA,
+                            WICBitmapDitherTypeNone,
+                            None,
+                            0.0,
+                            Default::default(),
+                        )
+                        .map_err(|e| format!("像素格式转换失败: {e}"))?;
+                    converter
+                        .CopyPixels(std::ptr::null(), stride, &mut buf)
+                        .map_err(|e| format!("读取像素失败: {e}"))?;
+                }
+            }
+        } else {
+            let converter = factory.CreateFormatConverter().map_err(|e| e.to_string())?;
+            converter
+                .Initialize(
+                    &scaler,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    Default::default(),
+                )
+                .map_err(|e| format!("像素格式转换失败: {e}"))?;
+            converter
+                .CopyPixels(std::ptr::null(), stride, &mut buf)
+                .map_err(|e| format!("读取像素失败: {e}"))?;
+        }
+        let t_copy = t_all.elapsed();
 
         // 自己处理方向：WIC 的 FlipRotator 在部分大图上会把进程打崩
         let (buf, dw, dh) = apply_orientation(buf, tw, th, orientation);
-        Ok(Frame { gen, refine, width: dw, height: dh, pixels: buf })
+        crate::log::line(&format!(
+            "timing open={:?} scale_setup={:?} copy={:?} orient={:?} total={:?}",
+            t_open,
+            t_scale - t_open,
+            t_copy - t_scale,
+            t_all.elapsed() - t_copy,
+            t_all.elapsed()
+        ));
+        Ok(Frame { gen, refine, width: dw, height: dh, full_side: sw.max(sh), pixels: buf })
     }
+}
+
+
+/// CMYK -> sRGB。优先文件内嵌 profile，其次系统自带的 CMYK profile。
+fn cmyk_to_bgra(
+    factory: &IWICImagingFactory,
+    frame: &windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode,
+    src: &IWICBitmapSource,
+    w: u32,
+    h: u32,
+) -> windows::core::Result<Vec<u8>> {
+    unsafe {
+        // 先按 CMYK 原样读出来，检查是否需要反相（Adobe APP14 约定）
+        let stride = w * 4;
+        let mut raw = vec![0u8; (stride * h) as usize];
+        src.CopyPixels(std::ptr::null(), stride, &mut raw)?;
+        let invert = false; // WIC 输出的 CMYK 已经是正相（与 ImageMagick 一致）
+        if invert {
+            for chunk in raw.chunks_exact_mut(4) {
+                for c in chunk.iter_mut().take(4) {
+                    *c = 255 - *c;
+                }
+            }
+        }
+
+        let src_ctx = source_profile(factory, frame)?;
+        let srgb = factory.CreateColorContext()?;
+        srgb.InitializeFromExifColorSpace(1)?;
+        let bmp = factory.CreateBitmap(
+            w,
+            h,
+            &GUID_WICPixelFormat32bppCMYK,
+            windows::Win32::Graphics::Imaging::WICBitmapCacheOnLoad,
+        )?;
+        {
+            let rect = windows::Win32::Graphics::Imaging::WICRect {
+                X: 0,
+                Y: 0,
+                Width: w as i32,
+                Height: h as i32,
+            };
+            let lock = bmp.Lock(
+                &rect,
+                windows::Win32::Graphics::Imaging::WICBitmapLockWrite.0 as u32,
+            )?;
+            let mut dst = std::ptr::null_mut();
+            let mut size = 0u32;
+            lock.GetDataPointer(&mut size, &mut dst)?;
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), dst, raw.len());
+        }
+
+        let ct = factory.CreateColorTransformer()?;
+        ct.Initialize(&bmp, &src_ctx, &srgb, &GUID_WICPixelFormat32bppPBGRA)?;
+        let stride = w * 4;
+        let mut buf = vec![0u8; (stride * h) as usize];
+        ct.CopyPixels(std::ptr::null(), stride, &mut buf)?;
+        Ok(buf)
+    }
+}
+
+fn source_profile(
+    factory: &IWICImagingFactory,
+    frame: &windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode,
+) -> windows::core::Result<IWICColorContext> {
+    unsafe {
+        let mut arr: [Option<IWICColorContext>; 1] = [None];
+        let mut count = 0u32;
+        if frame.GetColorContexts(&mut arr, &mut count).is_ok() && count > 0 {
+            if let Some(ctx) = arr[0].take() {
+                crate::log::line("cmyk profile: embedded");
+                return Ok(ctx);
+            }
+        }
+        if let Some(path) = system_cmyk_profile() {
+            let ctx = factory.CreateColorContext()?;
+            let wide: Vec<u16> = path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            ctx.InitializeFromFilename(windows::core::PCWSTR(wide.as_ptr()))?;
+            crate::log::line(&format!("cmyk profile: {}", path.display()));
+            return Ok(ctx);
+        }
+        crate::log::line("cmyk profile: none");
+        factory.CreateColorContext()
+    }
+}
+
+fn system_cmyk_profile() -> Option<std::path::PathBuf> {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let dir = std::path::Path::new(&root)
+        .join("System32")
+        .join("spool")
+        .join("drivers")
+        .join("color");
+    let mut best: Option<std::path::PathBuf> = None;
+    for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+        let p = entry.path();
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "icm" && ext != "icc" {
+            continue;
+        }
+        let mut head = [0u8; 40];
+        if std::fs::File::open(&p)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+            .is_err()
+        {
+            continue;
+        }
+        if &head[16..20] != b"CMYK" {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if name.contains("swop") || name.contains("fogra") || name.contains("coated") {
+            return Some(p);
+        }
+        best = Some(p);
+    }
+    best
 }
 
 /// 把源像素按 EXIF 方向转成显示方向。像素格式是 4 字节 BGRA。
