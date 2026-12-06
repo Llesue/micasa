@@ -19,6 +19,7 @@ The name comes from **mi casa** ("my home" in Spanish). Photos should live in yo
 - **Zoom follows the cursor.** When you stop, a higher-resolution decode fades in.
 - **Two modes:** fullscreen and window. Double-click the title strip to switch; the window supports Aero Snap.
 - **Bottom filmstrip:** optional. Collapses to a thick line at the bottom; slides out when the mouse approaches the bottom edge, wheel scrolls horizontally, click to switch.
+- **Small images stay reasonable:** photo formats still fit the window; PNG/GIF/WebP graphics are capped at 4× and 45% of the screen's short side, and tiny icons use integer nearest-neighbour scaling.
 - **Single instance.** Opening another photo reuses the existing window.
 
 ## Usage
@@ -57,7 +58,7 @@ Click the gear in the top-right corner. Changes apply immediately:
 | Wheel action | Zoom / paging |
 | Wrap navigation | On / off |
 | Navigation bar | On / off (bottom filmstrip, reveals near the bottom) |
-| Zoom on open | Fit / 100% |
+| Zoom on open | Smart / fit / 100% |
 | Fullscreen background | Blurred desktop / solid black |
 
 Settings are stored in `%APPDATA%\micasa\settings.ini`. A `micasa.ini` next to the exe takes priority (portable mode).

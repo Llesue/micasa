@@ -538,23 +538,36 @@ impl App {
                 self.requested_side = frame.width.max(frame.height);
                 let (vw, vh) = self.client();
                 if first {
-                    self.view.reset_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
-                    self.zoom_target = self.view.zoom;
+                    let (iw, ih) = self.image_dims;
+                    let (vwf, vhf) = (vw as f64, vh as f64);
+                    let fit = View::fit_zoom(iw, ih, vwf, vhf);
+                    match self.settings.open_zoom {
+                        OpenZoom::Smart => {
+                            let z = View::smart_zoom(iw, ih, vwf, vhf, photo_like_path(&self.path));
+                            self.view.set_zoom_centered(z, iw, ih, vwf, vhf);
+                            self.zoom_target = z;
+                            self.zoom_anchor = (vwf * 0.5, vhf * 0.5);
+                            log::line(&format!(
+                                "open smart {:.4} (fit {:.4}) dims {:.0}x{:.0} photo={}",
+                                z, fit, iw, ih, photo_like_path(&self.path)
+                            ));
+                        }
+                        OpenZoom::Fit => {
+                            self.view.reset_fit(iw, ih, vwf, vhf);
+                            self.zoom_target = self.view.zoom;
+                        }
+                        OpenZoom::Actual => {
+                            if self.image_anim {
+                                self.view.reset_fit(iw, ih, vwf, vhf);
+                            } else {
+                                self.view.set_zoom_centered(1.0, iw, ih, vwf, vhf);
+                            }
+                            self.zoom_target = 1.0;
+                            self.zoom_anchor = (vwf * 0.5, vhf * 0.5);
+                        }
+                    }
                     if !self.image_anim {
                         self.appear = 1.0;
-                    }
-                    if self.settings.open_zoom == OpenZoom::Actual {
-                        self.zoom_target = 1.0;
-                        self.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
-                        if !self.image_anim {
-                            self.view.set_zoom_centered(
-                                1.0,
-                                self.image_dims.0,
-                                self.image_dims.1,
-                                vw as f64,
-                                vh as f64,
-                            );
-                        }
                     }
                     if std::env::var_os("MICASA_TOGGLE").is_some() && !self.toggled_once {
                         self.toggled_once = true;
@@ -776,6 +789,21 @@ impl App {
         self.open_current();
     }
 
+    fn base_zoom(&self) -> f64 {
+        let (vw, vh) = self.client();
+        let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+        match self.settings.open_zoom {
+            OpenZoom::Smart => View::smart_zoom(
+                self.image_dims.0,
+                self.image_dims.1,
+                vw as f64,
+                vh as f64,
+                photo_like_path(&self.path),
+            ),
+            _ => fit,
+        }
+    }
+
     fn open_index(&mut self, idx: usize) {
         if idx >= self.folder.len() || idx == self.index {
             return;
@@ -894,7 +922,11 @@ impl App {
             if loaded.has_alpha {
                 draw_alpha_bg(&mut self.renderer, self.settings.alpha_bg, dst, a);
             }
-            self.renderer.image(&loaded.bitmap, dst, a, hq);
+            if self.pixelated() {
+                self.renderer.image_pixelated(&loaded.bitmap, dst, a);
+            } else {
+                self.renderer.image(&loaded.bitmap, dst, a, hq);
+            }
         }
 
         let layout = self.layout();
@@ -1103,6 +1135,18 @@ impl App {
     }
 
     /// 加载指示画在胶囊左侧，但不吃 overlay 的透明度：胶囊淡出了它也要在。
+    fn pixelated(&self) -> bool {
+        let s = self.image_dims.0.max(self.image_dims.1);
+        s > 0.0
+            && s <= 128.0
+            && self.view.zoom >= 2.0
+            && (self.view.zoom - self.view.zoom.round()).abs() < 0.01
+            && self.appear >= 0.999
+            && (self.zoom_target - self.view.zoom).abs() < 0.002
+            && self.settle.is_none()
+            && self.prev.is_none()
+    }
+
     fn trim_thumbs(&mut self) {
         if self.thumbs.len() <= 256 {
             return;
@@ -2065,12 +2109,10 @@ impl App {
             self.toggle_mode();
             return;
         }
-        let (vw, vh) = self.client();
-        let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
-        // 按“当前目标”判断方向，而不是瞬时 zoom。
-        // 否则动画没结束就再双击，会被判成还在中途，又设一次 fit。
-        let target_is_fit = (self.zoom_target - fit).abs() < 1e-4;
-        let target = if target_is_fit { 1.0 } else { fit };
+        // 基点可能是智能缩放，不一定是 fit；双击在“基点”和 100% 之间切换。
+        let base = self.base_zoom();
+        let target_is_base = (self.zoom_target - base).abs() < 1e-4;
+        let target = if target_is_base { 1.0 } else { base };
         self.animate_to_zoom(target, Some((x as f64, y as f64)));
     }
 
@@ -2113,7 +2155,7 @@ impl App {
         let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
         let factor = 1.1_f64.powf(delta as f64);
         self.zoom_anim = None;
-        self.zoom_target = (self.zoom_target * factor).clamp(fit * 0.5, fit * 8.0);
+        self.zoom_target = (self.zoom_target * factor).clamp(min_zoom(fit), fit * 8.0);
         self.zoom_anchor = (pt.x as f64, pt.y as f64);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -2123,6 +2165,20 @@ impl App {
 
 fn rect_contains(r: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+fn min_zoom(fit: f64) -> f64 {
+    (fit * 0.5).min(1.0)
+}
+
+fn photo_like_path(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("jpg" | "jpeg" | "jpe" | "jfif" | "tif" | "tiff" | "heic" | "heif" | "avif" | "jxl")
+    )
 }
 
 fn draw_alpha_bg(
@@ -2382,13 +2438,13 @@ fn on_key(app: &mut App, vk: u16) {
         v if v == VK_OEM_PLUS.0 || v == VK_ADD.0 => {
             let (vw, vh) = app.client();
             let fit = View::fit_zoom(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
-            app.zoom_target = (app.zoom_target * 1.1).clamp(fit * 0.5, fit * 8.0);
+            app.zoom_target = (app.zoom_target * 1.1).clamp(min_zoom(fit), fit * 8.0);
             app.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
         }
         v if v == VK_OEM_MINUS.0 || v == VK_SUBTRACT.0 => {
             let (vw, vh) = app.client();
             let fit = View::fit_zoom(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
-            app.zoom_target = (app.zoom_target / 1.1).clamp(fit * 0.5, fit * 8.0);
+            app.zoom_target = (app.zoom_target / 1.1).clamp(min_zoom(fit), fit * 8.0);
             app.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
         }
         0x30 => {

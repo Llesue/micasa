@@ -473,6 +473,20 @@ impl Renderer {
         Some(brush)
     }
 
+    /// 像素图标放大：最近邻，避免插值糊成一团
+    pub fn image_pixelated(&mut self, bmp: &Bitmap, dst: D2D_RECT_F, opacity: f32) {
+        unsafe {
+            self.d2d.DrawBitmap(
+                &bmp.0,
+                Some(&dst),
+                opacity,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+                None,
+            );
+        }
+    }
+
     pub fn image(&mut self, bmp: &Bitmap, dst: D2D_RECT_F, opacity: f32, high_quality: bool) {
         let mode = if high_quality {
             D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC

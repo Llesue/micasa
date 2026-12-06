@@ -45,6 +45,7 @@ pub enum WheelMode {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OpenZoom {
+    Smart,
     Fit,
     Actual,
 }
@@ -101,7 +102,7 @@ impl Default for Settings {
             wheel: WheelMode::Zoom,
             wrap: false,
             nav_bar: false,
-            open_zoom: OpenZoom::Fit,
+            open_zoom: OpenZoom::Smart,
             fs_bg: FullscreenBg::Backdrop,
         }
     }
@@ -175,8 +176,11 @@ impl Settings {
                     s.nav_bar = matches!(value, "1" | "true" | "yes" | "on");
                 }
                 "open_zoom" => {
-                    s.open_zoom =
-                        if value == "actual" { OpenZoom::Actual } else { OpenZoom::Fit };
+                    s.open_zoom = match value {
+                        "fit" => OpenZoom::Fit,
+                        "actual" => OpenZoom::Actual,
+                        _ => OpenZoom::Smart,
+                    };
                 }
                 "fs_bg" => {
                     s.fs_bg = if value == "black" { FullscreenBg::Black } else { FullscreenBg::Backdrop };
@@ -225,6 +229,7 @@ impl Settings {
         out.push_str(&format!("wrap={}\n", if self.wrap { 1 } else { 0 }));
         out.push_str(&format!("nav_bar={}\n", if self.nav_bar { 1 } else { 0 }));
         out.push_str(&format!("open_zoom={}\n", match self.open_zoom {
+            OpenZoom::Smart => "smart",
             OpenZoom::Fit => "fit",
             OpenZoom::Actual => "actual",
         }));

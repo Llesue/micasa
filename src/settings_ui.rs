@@ -253,10 +253,11 @@ impl SettingsUi {
         cy += row_h;
         self.row_segment(
             r, "打开时缩放",
-            &["适应窗口", "100%"],
+            &["智能", "适应窗口", "100%"],
             match s.open_zoom {
-                OpenZoom::Fit => 0,
-                OpenZoom::Actual => 1,
+                OpenZoom::Smart => 0,
+                OpenZoom::Fit => 1,
+                OpenZoom::Actual => 2,
             },
             6, left, right, cy, row_h, d, a,
         );
@@ -626,7 +627,7 @@ fn set_segment(s: &mut Settings, slot: usize, opt: usize) {
             s.wheel = [WheelMode::Zoom, WheelMode::Page][opt];
         }
         6 => {
-            s.open_zoom = [OpenZoom::Fit, OpenZoom::Actual][opt];
+            s.open_zoom = [OpenZoom::Smart, OpenZoom::Fit, OpenZoom::Actual][opt];
         }
         _ => {}
     }

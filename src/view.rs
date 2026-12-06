@@ -29,6 +29,28 @@ impl View {
         (vw / iw).min(vh / ih) * 0.9
     }
 
+    /// 智能打开：照片格式仍按 fit；图形格式限制放大倍数和屏幕占比。
+    /// 长边小于 128px 的图取整数倍，避免像素图标被插值糊掉。
+    pub fn smart_zoom(iw: f64, ih: f64, vw: f64, vh: f64, photo_like: bool) -> f64 {
+        let s = iw.max(ih);
+        let fit = Self::fit_zoom(iw, ih, vw, vh);
+        if photo_like && s > 128.0 {
+            return fit;
+        }
+        let short = vw.min(vh);
+        let hard_cap = short * 0.45;
+        let target = (s * 4.0).clamp(short * 0.15, hard_cap).max(s);
+        let zoom = (target / s).min(fit);
+        if s <= 128.0 && zoom >= 1.0 {
+            // 小图标向上取整，保证像素边界；但不能突破 45% 的硬上限
+            let z = zoom.ceil();
+            if z >= 1.0 && z * s <= hard_cap.max(s) {
+                return z;
+            }
+        }
+        zoom
+    }
+
     pub fn reset_fit(&mut self, iw: f64, ih: f64, vw: f64, vh: f64) {
         self.zoom = Self::fit_zoom(iw, ih, vw, vh);
         self.cx = iw * 0.5;
