@@ -2,6 +2,7 @@
 
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
+use crate::i18n::t;
 use crate::render::{rect, Align, Color, Renderer};
 use crate::settings::{
     AlphaBg, FullscreenBg, ImageAnim, OpenZoom, OverlayIdle, Settings, WheelMode, FORMAT_GROUPS,
@@ -12,6 +13,61 @@ const DIMTEXT: Color = Color::rgba(255, 255, 255, 0.46);
 const FAINT: Color = Color::rgba(255, 255, 255, 0.10);
 const HOVER: Color = Color::rgba(255, 255, 255, 0.07);
 const SELECT: Color = Color::rgba(255, 255, 255, 0.16);
+
+struct InfoSpec {
+    title: (&'static str, &'static str),
+    detail: (&'static str, &'static str),
+    buttons: &'static [((&'static str, &'static str), &'static str)],
+}
+
+const WEBP_INFO: InfoSpec = InfoSpec {
+    title: ("需要 WebP 扩展", "WebP extension required"),
+    detail: ("Microsoft Store: WebP Image Extension", "Microsoft Store: WebP Image Extension"),
+    buttons: &[(("打开商店", "Open Store"), "9PG2DK419DRG")],
+};
+
+const HEIC_INFO: InfoSpec = InfoSpec {
+    title: ("需要 HEIF + HEVC 扩展", "HEIF + HEVC extensions required"),
+    detail: ("HEIF Image Extension + HEVC Video Extension", "HEIF Image Extension + HEVC Video Extension"),
+    buttons: &[
+        (("安装 HEIF", "Install HEIF"), "9PMMSR1CGPWG"),
+        (("安装 HEVC", "Install HEVC"), "9NMZLZ57R3T7"),
+    ],
+};
+
+const AVIF_INFO: InfoSpec = InfoSpec {
+    title: ("需要 AV1 扩展", "AV1 extension required"),
+    detail: ("Microsoft Store: AV1 Video Extension", "Microsoft Store: AV1 Video Extension"),
+    buttons: &[(("打开商店", "Open Store"), "9MVZQVXJBQ9V")],
+};
+
+fn info_spec(key: &str) -> Option<&'static InfoSpec> {
+    match key {
+        "webp" | "webp_anim" => Some(&WEBP_INFO),
+        "heic" => Some(&HEIC_INFO),
+        "avif" => Some(&AVIF_INFO),
+        _ => None,
+    }
+}
+
+fn format_label(key: &str) -> &'static str {
+    match key {
+        "jpeg" => "JPEG",
+        "png" => "PNG",
+        "gif" => "GIF",
+        "bmp" => "BMP",
+        "tiff" => "TIFF",
+        "webp" => "WebP",
+        "webp_anim" => t("WebP 动画", "WebP animation"),
+        "heic" => "HEIC",
+        "avif" => "AVIF",
+        "ico" => "ICO",
+        "jxr" => "JPEG XR",
+        "dds" => "DDS",
+        "svg" => "SVG",
+        _ => "",
+    }
+}
 
 fn fade(c: Color, a: f32) -> Color {
     Color(c.0, c.1, c.2, c.3 * a)
@@ -38,6 +94,7 @@ pub enum Action {
     Changed,
     Reset,
     Close,
+    OpenStore(&'static str),
 }
 
 pub struct SettingsUi {
@@ -52,6 +109,11 @@ pub struct SettingsUi {
     content_h: f32,
     view_h: f32,
     items: Vec<Item>,
+    info_rects: Vec<(usize, D2D_RECT_F)>,
+    info_buttons: Vec<(D2D_RECT_F, &'static str)>,
+    info_hover: Option<usize>,
+    info_pinned: bool,
+    info_panel: D2D_RECT_F,
 }
 
 impl SettingsUi {
@@ -68,6 +130,11 @@ impl SettingsUi {
             content_h: 0.0,
             view_h: 0.0,
             items: Vec::new(),
+            info_rects: Vec::new(),
+            info_buttons: Vec::new(),
+            info_hover: None,
+            info_pinned: false,
+            info_panel: rect(0.0, 0.0, 0.0, 0.0),
         }
     }
 
@@ -77,6 +144,8 @@ impl SettingsUi {
         self.target = 1.0;
         self.scroll = 0.0;
         self.mouse = None;
+        self.info_hover = None;
+        self.info_pinned = false;
     }
 
     pub fn hide(&mut self) {
@@ -143,6 +212,8 @@ impl SettingsUi {
         self.scroll = self.scroll.clamp(0.0, max_scroll);
 
         self.items.clear();
+        self.info_rects.clear();
+        self.info_buttons.clear();
 
         // 压暗背景
         r.fill(rect(0.0, 0.0, cw, ch), Color::rgba(0, 0, 0, 0.55 * a));
@@ -150,7 +221,7 @@ impl SettingsUi {
         r.stroke_round(self.panel, 14.0 * d, fade(FAINT, a), 1.0);
 
         r.text(
-            "设置",
+            t("设置", "Settings"),
             rect(x + pad, y + 15.0 * d, 200.0 * d, 24.0 * d),
             15.0 * d,
             fade(TEXT, a),
@@ -158,7 +229,7 @@ impl SettingsUi {
         )
         .ok();
         r.text(
-            "修改立即生效",
+            t("修改立即生效", "Changes apply instantly"),
             rect(x + pad, y + 37.0 * d, 200.0 * d, 16.0 * d),
             11.0 * d,
             fade(DIMTEXT, a),
@@ -186,11 +257,17 @@ impl SettingsUi {
         let cw_ = right - left;
         let mut cy = self.content_rect.top + 10.0 * d - self.scroll;
 
-        self.section(r, "外观", left, right, cy, d, a);
+        self.section(r, t("外观", "Appearance"), left, right, cy, d, a);
         cy += sec_h;
         self.row_segment(
-            r, "透明图片背景",
-            &["无", "白棋盘", "黑棋盘", "纯黑", "纯白"],
+            r, t("透明图片背景", "Transparent background"),
+            &[
+                t("无", "None"),
+                t("白棋盘", "White checker"),
+                t("黑棋盘", "Dark checker"),
+                t("纯黑", "Black"),
+                t("纯白", "White"),
+            ],
             match s.alpha_bg {
                 AlphaBg::None => 0,
                 AlphaBg::CheckerLight => 1,
@@ -202,8 +279,12 @@ impl SettingsUi {
         );
         cy += row_h;
         self.row_segment(
-            r, "图像动画",
-            &["跟随系统", "开启", "关闭"],
+            r, t("图像动画", "Image animation"),
+            &[
+                t("跟随系统", "System"),
+                t("开启", "On"),
+                t("关闭", "Off"),
+            ],
             match s.image_anim {
                 ImageAnim::System => 0,
                 ImageAnim::On => 1,
@@ -213,8 +294,8 @@ impl SettingsUi {
         );
         cy += row_h;
         self.row_segment(
-            r, "全屏背景",
-            &["桌面模糊", "纯黑"],
+            r, t("全屏背景", "Fullscreen backdrop"),
+            &[t("桌面模糊", "Blurred desktop"), t("纯黑", "Black")],
             match s.fs_bg {
                 FullscreenBg::Backdrop => 0,
                 FullscreenBg::Black => 1,
@@ -223,11 +304,16 @@ impl SettingsUi {
         );
         cy += row_h + gap;
 
-        self.section(r, "交互", left, right, cy, d, a);
+        self.section(r, t("交互", "Interaction"), left, right, cy, d, a);
         cy += sec_h;
         self.row_segment(
-            r, "工具栏自动隐藏",
-            &["1 秒", "2.5 秒", "5 秒", "从不"],
+            r, t("工具栏自动隐藏", "Auto-hide toolbar"),
+            &[
+                t("1 秒", "1 s"),
+                t("2.5 秒", "2.5 s"),
+                t("5 秒", "5 s"),
+                t("从不", "Never"),
+            ],
             match s.overlay_idle {
                 OverlayIdle::S1 => 0,
                 OverlayIdle::S2_5 => 1,
@@ -238,8 +324,8 @@ impl SettingsUi {
         );
         cy += row_h;
         self.row_segment(
-            r, "滚轮行为",
-            &["缩放", "翻页"],
+            r, t("滚轮行为", "Mouse wheel"),
+            &[t("缩放", "Zoom"), t("翻页", "Page")],
             match s.wheel {
                 WheelMode::Zoom => 0,
                 WheelMode::Page => 1,
@@ -247,13 +333,13 @@ impl SettingsUi {
             4, left, right, cy, row_h, d, a,
         );
         cy += row_h;
-        self.row_toggle(r, "首尾循环", s.wrap, 5, left, right, cy, row_h, d, a);
+        self.row_toggle(r, t("首尾循环", "Wrap around"), s.wrap, 5, left, right, cy, row_h, d, a);
         cy += row_h;
-        self.row_toggle(r, "显示导航栏", s.nav_bar, 7, left, right, cy, row_h, d, a);
+        self.row_toggle(r, t("总是显示导航栏", "Always show navigation bar"), s.nav_bar, 7, left, right, cy, row_h, d, a);
         cy += row_h;
         self.row_toggle(
             r,
-            "详情默认展示",
+            t("详情默认展示", "Show details by default"),
             s.details_default,
             8,
             left,
@@ -265,8 +351,12 @@ impl SettingsUi {
         );
         cy += row_h;
         self.row_segment(
-            r, "打开时缩放",
-            &["智能", "适应窗口", "100%"],
+            r, t("打开时缩放", "Initial zoom"),
+            &[
+                t("智能", "Smart"),
+                t("适应窗口", "Fit"),
+                "100%",
+            ],
             match s.open_zoom {
                 OpenZoom::Smart => 0,
                 OpenZoom::Fit => 1,
@@ -276,7 +366,7 @@ impl SettingsUi {
         );
         cy += row_h + gap;
 
-        self.section(r, "文件", left, right, cy, d, a);
+        self.section(r, t("文件", "Formats"), left, right, cy, d, a);
         cy += sec_h;
         let cell_w = cw_ / 3.0;
         for (i, group) in FORMAT_GROUPS.iter().enumerate() {
@@ -304,13 +394,46 @@ impl SettingsUi {
                 r.line(l + sz * 0.44, t + sz * 0.72, l + sz * 0.76, t + sz * 0.30, dark, 1.7 * d);
             }
             r.text(
-                group.label,
-                rect(cr.left + 24.0 * d, cr.top + 4.0 * d, (cr.right - cr.left) - 24.0 * d, 20.0 * d),
+                format_label(group.key),
+                rect(cr.left + 24.0 * d, cr.top + 4.0 * d, (cr.right - cr.left) - 48.0 * d, 20.0 * d),
                 12.0 * d,
                 fade(if on { TEXT } else { DIMTEXT }, a),
                 Align::Left,
             )
             .ok();
+            if info_spec(group.key).is_some() {
+                let ir = rect(cr.right - 22.0 * d, cr.top + 7.0 * d, 14.0 * d, 14.0 * d);
+                let hovered = self.info_hover == Some(i);
+                r.stroke_round(
+                    ir,
+                    ir.right - ir.left,
+                    fade(
+                        if hovered {
+                            Color::rgba(255, 255, 255, 0.75)
+                        } else {
+                            Color::rgba(255, 255, 255, 0.30)
+                        },
+                        a,
+                    ),
+                    1.0,
+                );
+                r.text(
+                    "i",
+                    rect(ir.left, ir.top - 1.0 * d, ir.right - ir.left, ir.bottom - ir.top),
+                    9.0 * d,
+                    fade(
+                        if hovered {
+                            Color::rgba(255, 255, 255, 0.85)
+                        } else {
+                            Color::rgba(255, 255, 255, 0.42)
+                        },
+                        a,
+                    ),
+                    Align::Center,
+                )
+                .ok();
+                self.info_rects.push((i, ir));
+            }
             self.items.push(Item { rect: cr, kind: Kind::Format(i) });
         }
         r.pop_clip();
@@ -326,7 +449,7 @@ impl SettingsUi {
             r.fill_round(reset, 8.0 * d, fade(HOVER, a));
         }
         r.text(
-            "恢复默认",
+            t("恢复默认", "Reset"),
             rect(reset.left, reset.top, reset.right - reset.left, reset.bottom - reset.top),
             12.0 * d,
             fade(Color::rgba(255, 255, 255, 0.60), a),
@@ -343,7 +466,7 @@ impl SettingsUi {
         };
         r.fill_round(done, 8.0 * d, fade(done_bg, a));
         r.text(
-            "完成",
+            t("完成", "Done"),
             rect(done.left, done.top, done.right - done.left, done.bottom - done.top),
             12.0 * d,
             fade(Color::rgba(20, 20, 23, 0.92), a),
@@ -371,6 +494,66 @@ impl SettingsUi {
                 1.5 * d,
                 fade(Color::rgba(255, 255, 255, 0.24), a),
             );
+        }
+
+        // 扩展格式的 info 提示
+        self.info_panel = rect(0.0, 0.0, 0.0, 0.0);
+        if let Some(idx) = self.info_hover {
+            if let Some((_, icon)) = self.info_rects.iter().find(|(i, _)| *i == idx) {
+                if let Some(group) = FORMAT_GROUPS.get(idx) {
+                    if let Some(spec) = info_spec(group.key) {
+                        let tw = 320.0 * d;
+                        let th = 104.0 * d + (spec.buttons.len() as f32 - 1.0).max(0.0) * 0.0;
+                        let mut tx = icon.left - 24.0 * d;
+                        tx = tx.clamp(8.0 * d, cw - tw - 8.0 * d);
+                        let ty = (icon.top - th - 8.0 * d).max(8.0 * d);
+                        let tip = rect(tx, ty, tw, th);
+                        self.info_panel = tip;
+                        r.fill_round(tip, 9.0 * d, Color::rgba(18, 18, 22, 0.99 * a));
+                        r.stroke_round(tip, 9.0 * d, Color::rgba(255, 255, 255, 0.16 * a), 1.0);
+                        r.text(
+                            t(spec.title.0, spec.title.1),
+                            rect(tip.left + 14.0 * d, tip.top + 10.0 * d, tw - 28.0 * d, 18.0 * d),
+                            11.5 * d,
+                            fade(TEXT, a),
+                            Align::Left,
+                        )
+                        .ok();
+                        r.text(
+                            t(spec.detail.0, spec.detail.1),
+                            rect(tip.left + 14.0 * d, tip.top + 30.0 * d, tw - 28.0 * d, 16.0 * d),
+                            10.0 * d,
+                            fade(DIMTEXT, a),
+                            Align::Left,
+                        )
+                        .ok();
+                        let mut bx = tip.left + 14.0 * d;
+                        for &((lz, le), id) in spec.buttons {
+                            let bw = 130.0 * d;
+                            let br = rect(bx, tip.top + 54.0 * d, bw, 26.0 * d);
+                            r.fill_round(br, 7.0 * d, Color::rgba(255, 255, 255, 0.90 * a));
+                            r.text(
+                                t(lz, le),
+                                rect(br.left, br.top, br.right - br.left, br.bottom - br.top),
+                                10.5 * d,
+                                Color::rgba(20, 20, 23, 0.92 * a),
+                                Align::Center,
+                            )
+                            .ok();
+                            self.info_buttons.push((br, id));
+                            bx += bw + 8.0 * d;
+                        }
+                        r.text(
+                            t("安装后请重启 micasa", "Restart micasa after installing"),
+                            rect(tip.left + 14.0 * d, tip.top + 84.0 * d, tw - 28.0 * d, 14.0 * d),
+                            9.0 * d,
+                            fade(Color::rgba(255, 255, 255, 0.34), a),
+                            Align::Left,
+                        )
+                        .ok();
+                    }
+                }
+            }
         }
     }
 
@@ -530,6 +713,36 @@ impl SettingsUi {
             return false;
         }
         self.mouse = Some((x, y));
+        if self.info_pinned {
+            return true;
+        }
+        let over_icon = self
+            .info_rects
+            .iter()
+            .find(|(_, r)| contains(*r, x, y))
+            .map(|(i, _)| *i);
+        let over_panel = contains(self.info_panel, x, y);
+        // 图标到气泡之间有一小段空隙，用两者并集的扩展矩形连起来，
+        // 否则鼠标移向 Store 按钮时提示会先消失。
+        let bridge = self.info_hover.and_then(|idx| {
+            let (_, icon) = self.info_rects.iter().find(|(i, _)| *i == idx)?;
+            if self.info_panel.right <= self.info_panel.left {
+                return None;
+            }
+            let l = icon.left.min(self.info_panel.left) - 12.0;
+            let t = icon.top.min(self.info_panel.top) - 12.0;
+            let r = icon.right.max(self.info_panel.right) + 12.0;
+            let b = icon.bottom.max(self.info_panel.bottom) + 12.0;
+            Some(rect(l, t, r - l, b - t))
+        });
+        let next = if over_icon.is_some() {
+            over_icon
+        } else if over_panel || bridge.map(|r| contains(r, x, y)).unwrap_or(false) {
+            self.info_hover
+        } else {
+            None
+        };
+        self.info_hover = next;
         true
     }
 
@@ -542,6 +755,24 @@ impl SettingsUi {
             self.hide();
             return Action::Close;
         }
+        if let Some((_, id)) = self
+            .info_buttons
+            .iter()
+            .find(|(r, _)| contains(*r, x, y))
+        {
+            return Action::OpenStore(id);
+        }
+        if let Some((idx, _)) = self.info_rects.iter().find(|(_, r)| contains(*r, x, y)) {
+            // 点 info 图标可把气泡钉住，方便慢慢移到 Store 按钮
+            self.info_hover = Some(*idx);
+            self.info_pinned = true;
+            return Action::None;
+        }
+        if self.info_pinned && contains(self.info_panel, x, y) {
+            return Action::None;
+        }
+        self.info_hover = None;
+        self.info_pinned = false;
         let hit = self
             .items
             .iter()

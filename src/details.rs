@@ -9,6 +9,7 @@ use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
+use crate::i18n::t;
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName, GPS_DEFAULT,
 };
@@ -98,9 +99,9 @@ fn shutter(v: f64) -> String {
         return String::new();
     }
     if v >= 1.0 {
-        format!("{} 秒", num(v))
+        format!("{} {}", num(v), t("秒", "s"))
     } else {
-        format!("1/{} 秒", (1.0 / v).round() as u32)
+        format!("1/{} {}", (1.0 / v).round() as u32, t("秒", "s"))
     }
 }
 
@@ -110,45 +111,45 @@ fn ev(v: f64) -> String {
 
 fn metering(v: u32) -> &'static str {
     match v {
-        1 => "平均",
-        2 => "中央重点",
-        3 => "点测光",
-        4 => "多点",
-        5 => "矩阵",
-        6 => "局部",
-        _ => "未知",
+        1 => t("平均", "Average"),
+        2 => t("中央重点", "Center-weighted"),
+        3 => t("点测光", "Spot"),
+        4 => t("多点", "Multi-point"),
+        5 => t("矩阵", "Matrix"),
+        6 => t("局部", "Partial"),
+        _ => t("未知", "Unknown"),
     }
 }
 
 fn white_balance(v: u32) -> &'static str {
     match v {
-        0 => "自动",
-        1 => "手动",
-        _ => "未知",
+        0 => t("自动", "Auto"),
+        1 => t("手动", "Manual"),
+        _ => t("未知", "Unknown"),
     }
 }
 
 fn program(v: u32) -> &'static str {
     match v {
-        1 => "手动",
-        2 => "标准",
-        3 => "光圈优先",
-        4 => "快门优先",
-        5 => "创意",
-        6 => "运动",
-        7 => "人像",
-        8 => "风景",
-        _ => "未定义",
+        1 => t("手动", "Manual"),
+        2 => t("标准", "Normal"),
+        3 => t("光圈优先", "Aperture priority"),
+        4 => t("快门优先", "Shutter priority"),
+        5 => t("创意", "Creative"),
+        6 => t("运动", "Action"),
+        7 => t("人像", "Portrait"),
+        8 => t("风景", "Landscape"),
+        _ => t("未定义", "Undefined"),
     }
 }
 
 fn orientation(v: u32) -> &'static str {
     match v {
-        1 => "正常",
-        3 => "旋转 180°",
-        6 => "顺时针 90°",
-        8 => "逆时针 90°",
-        _ => "未知",
+        1 => t("正常", "Normal"),
+        3 => t("旋转 180°", "Rotated 180°"),
+        6 => t("顺时针 90°", "Rotated 90° CW"),
+        8 => t("逆时针 90°", "Rotated 90° CCW"),
+        _ => t("未知", "Unknown"),
     }
 }
 
@@ -189,13 +190,13 @@ pub fn load(path: &Path, dims: (u32, u32)) -> Details {
 
     let mut sections = Vec::new();
     let mut file_rows = vec![
-        ("大小".to_string(), size_text(bytes)),
-        ("修改时间".to_string(), modified),
-        ("格式".to_string(), if ext.is_empty() { "—".into() } else { ext }),
+        (t("大小", "Size").to_string(), size_text(bytes)),
+        (t("修改时间", "Modified").to_string(), modified),
+        (t("格式", "Format").to_string(), if ext.is_empty() { "—".into() } else { ext }),
         (
-            "尺寸".to_string(),
+            t("尺寸", "Dimensions").to_string(),
             format!(
-                "{} × {}（{:.1} MP）",
+                "{} × {} ({:.1} MP)",
                 dims.0,
                 dims.1,
                 dims.0 as f64 * dims.1 as f64 / 1e6
@@ -204,23 +205,23 @@ pub fn load(path: &Path, dims: (u32, u32)) -> Details {
     ];
     if let Some(store) = &store {
         if let Some(date) = prop_str(store, "System.Photo.DateTaken") {
-            file_rows.push(("拍摄时间".to_string(), date));
+            file_rows.push((t("拍摄时间", "Taken").to_string(), date));
         }
         if let (Some(h), Some(v)) = (
             prop_f64(store, "System.Image.HorizontalResolution"),
             prop_f64(store, "System.Image.VerticalResolution"),
         ) {
             if h > 0.0 || v > 0.0 {
-                file_rows.push(("分辨率".to_string(), format!("{} × {} dpi", num(h), num(v))));
+                file_rows.push((t("分辨率", "Resolution").to_string(), format!("{} × {} dpi", num(h), num(v))));
             }
         }
         if let Some(cs) = prop_str(store, "System.Image.ColorSpace") {
             if !cs.chars().all(|c| c.is_ascii_digit()) {
-                file_rows.push(("色彩空间".to_string(), cs));
+                file_rows.push((t("色彩空间", "Color space").to_string(), cs));
             }
         }
     }
-    sections.push(Section { title: "文件", rows: file_rows });
+    sections.push(Section { title: t("文件", "File"), rows: file_rows });
 
     let mut shoot = Vec::new();
     let mut gps = Vec::new();
@@ -240,30 +241,30 @@ pub fn load(path: &Path, dims: (u32, u32)) -> Details {
             _ => String::new(),
         };
         if !camera.is_empty() {
-            shoot.push(("相机".to_string(), camera));
+            shoot.push((t("相机", "Camera").to_string(), camera));
         }
         if let Some(v) = prop_str(store, "System.Photo.LensModel") {
-            shoot.push(("镜头".to_string(), v));
+            shoot.push((t("镜头", "Lens").to_string(), v));
         }
         if let Some(v) = prop_f64(store, "System.Photo.FocalLength") {
             if v > 0.0 {
-                shoot.push(("焦距".to_string(), format!("{} mm", num(v))));
+                shoot.push((t("焦距", "Focal length").to_string(), format!("{} mm", num(v))));
             }
         }
         if let Some(v) = prop_u32(store, "System.Photo.FocalLengthInFilm") {
             if v > 0 {
-                shoot.push(("等效焦距".to_string(), format!("{v} mm")));
+                shoot.push((t("等效焦距", "35mm equiv.").to_string(), format!("{v} mm")));
             }
         }
         if let Some(v) = prop_f64(store, "System.Photo.FNumber") {
             if v > 0.0 {
-                shoot.push(("光圈".to_string(), aperture(v)));
+                shoot.push((t("光圈", "Aperture").to_string(), aperture(v)));
             }
         }
         if let Some(v) = prop_f64(store, "System.Photo.ExposureTime") {
             let s = shutter(v);
             if !s.is_empty() {
-                shoot.push(("快门".to_string(), s));
+                shoot.push((t("快门", "Shutter").to_string(), s));
             }
         }
         if let Some(v) = prop_u32(store, "System.Photo.ISOSpeed") {
@@ -272,41 +273,41 @@ pub fn load(path: &Path, dims: (u32, u32)) -> Details {
             }
         }
         if let Some(v) = prop_f64(store, "System.Photo.ExposureBias") {
-            shoot.push(("曝光补偿".to_string(), ev(v)));
+            shoot.push((t("曝光补偿", "Exposure comp.").to_string(), ev(v)));
         }
         if let Some(v) = prop_u32(store, "System.Photo.MeteringMode") {
-            shoot.push(("测光".to_string(), metering(v).into()));
+            shoot.push((t("测光", "Metering").to_string(), metering(v).into()));
         }
         if let Some(v) = prop_u32(store, "System.Photo.Flash") {
             let fired = v & 1 != 0;
-            shoot.push(("闪光灯".to_string(), if fired { "已闪光" } else { "未闪光" }.into()));
+            shoot.push((t("闪光灯", "Flash").to_string(), if fired { t("已闪光", "Fired") } else { t("未闪光", "Not fired") }.into()));
         }
         if let Some(v) = prop_u32(store, "System.Photo.WhiteBalance") {
-            shoot.push(("白平衡".to_string(), white_balance(v).into()));
+            shoot.push((t("白平衡", "White balance").to_string(), white_balance(v).into()));
         }
         if let Some(v) = prop_u32(store, "System.Photo.ExposureProgram") {
-            shoot.push(("曝光程序".to_string(), program(v).into()));
+            shoot.push((t("曝光程序", "Program").to_string(), program(v).into()));
         }
         if let Some(v) = prop_u32(store, "System.Photo.Orientation") {
-            shoot.push(("方向".to_string(), orientation(v).into()));
+            shoot.push((t("方向", "Orientation").to_string(), orientation(v).into()));
         }
 
         let lat = prop_f64(store, "System.GPS.Latitude");
         let lon = prop_f64(store, "System.GPS.Longitude");
         if let (Some(lat), Some(lon)) = (lat, lon) {
-            gps.push(("坐标".to_string(), format!("{lat:.6}, {lon:.6}")));
+            gps.push((t("坐标", "Coordinates").to_string(), format!("{lat:.6}, {lon:.6}")));
             if let Some(alt) = prop_f64(store, "System.GPS.Altitude") {
-                gps.push(("海拔".to_string(), format!("{} m", num(alt))));
+                gps.push((t("海拔", "Altitude").to_string(), format!("{} m", num(alt))));
             }
             if let Some(dir) = prop_f64(store, "System.GPS.ImgDirection") {
-                gps.push(("方向".to_string(), format!("{}°", num(dir))));
+                gps.push((t("方向", "Direction").to_string(), format!("{}°", num(dir))));
             }
         }
     }
     if shoot.is_empty() {
-        shoot.push(("拍摄信息".to_string(), "无（或格式不支持 EXIF）".into()));
+        shoot.push((t("拍摄信息", "Capture info").to_string(), t("无（或格式不支持 EXIF）", "None (or EXIF unsupported)").into()));
     }
-    sections.push(Section { title: "拍摄", rows: shoot });
+    sections.push(Section { title: t("拍摄", "Camera"), rows: shoot });
 
     Details { sections, gps }
 }

@@ -58,30 +58,30 @@ pub enum FullscreenBg {
 
 pub struct FormatGroup {
     pub key: &'static str,
-    pub label: &'static str,
     pub exts: &'static [&'static str],
 }
 
 /// 顺序必须和 Settings::formats 的下标一致。
 pub const FORMAT_GROUPS: &[FormatGroup] = &[
-    FormatGroup { key: "jpeg", label: "JPEG", exts: &["jpg", "jpeg", "jpe", "jfif"] },
-    FormatGroup { key: "png", label: "PNG", exts: &["png", "apng"] },
-    FormatGroup { key: "gif", label: "GIF", exts: &["gif"] },
-    FormatGroup { key: "bmp", label: "BMP", exts: &["bmp"] },
-    FormatGroup { key: "tiff", label: "TIFF", exts: &["tif", "tiff"] },
-    FormatGroup { key: "webp", label: "WebP", exts: &["webp"] },
+    FormatGroup { key: "jpeg", exts: &["jpg", "jpeg", "jpe", "jfif"] },
+    FormatGroup { key: "png", exts: &["png", "apng"] },
+    FormatGroup { key: "gif", exts: &["gif"] },
+    FormatGroup { key: "bmp", exts: &["bmp"] },
+    FormatGroup { key: "tiff", exts: &["tif", "tiff"] },
+    FormatGroup { key: "webp", exts: &["webp"] },
     // WebP 动画和静态 WebP 共用 .webp 扩展名，靠文件头区分；不参与 allows_ext
-    FormatGroup { key: "webp_anim", label: "WebP 动画", exts: &[] },
-    FormatGroup { key: "heic", label: "HEIC", exts: &["heic", "heif"] },
-    FormatGroup { key: "avif", label: "AVIF", exts: &["avif"] },
-    FormatGroup { key: "ico", label: "ICO", exts: &["ico"] },
-    FormatGroup { key: "jxr", label: "JPEG XR", exts: &["jxr", "wdp", "hdp"] },
-    FormatGroup { key: "dds", label: "DDS", exts: &["dds"] },
-    FormatGroup { key: "svg", label: "SVG", exts: &["svg", "svgz"] },
+    FormatGroup { key: "webp_anim", exts: &[] },
+    FormatGroup { key: "heic", exts: &["heic", "heif"] },
+    FormatGroup { key: "avif", exts: &["avif"] },
+    FormatGroup { key: "ico", exts: &["ico"] },
+    FormatGroup { key: "jxr", exts: &["jxr", "wdp", "hdp"] },
+    FormatGroup { key: "dds", exts: &["dds"] },
+    FormatGroup { key: "svg", exts: &["svg", "svgz"] },
 ];
 
 #[derive(Clone)]
 pub struct Settings {
+    pub lang: crate::i18n::Lang,
     pub alpha_bg: AlphaBg,
     pub image_anim: ImageAnim,
     pub formats: [bool; FORMAT_GROUPS.len()],
@@ -97,6 +97,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            lang: crate::i18n::Lang::Zh,
             alpha_bg: AlphaBg::None,
             image_anim: ImageAnim::System,
             formats: default_formats(),
@@ -116,7 +117,7 @@ impl Default for Settings {
 fn default_formats() -> [bool; FORMAT_GROUPS.len()] {
     let mut formats = [true; FORMAT_GROUPS.len()];
     for (i, group) in FORMAT_GROUPS.iter().enumerate() {
-        if matches!(group.key, "webp" | "webp_anim" | "heic" | "avif") {
+        if matches!(group.key, "webp_anim" | "heic" | "avif") {
             formats[i] = false;
         }
     }
@@ -137,6 +138,7 @@ impl Settings {
     pub fn load() -> Self {
         let mut s = Self::default();
         let Ok(text) = std::fs::read_to_string(config_path()) else {
+            crate::i18n::set(s.lang);
             return s;
         };
         let mut version = 0u32;
@@ -152,6 +154,13 @@ impl Settings {
             match key.trim() {
                 "version" => {
                     version = value.parse().unwrap_or(0);
+                }
+                "lang" => {
+                    s.lang = if value.eq_ignore_ascii_case("en") {
+                        crate::i18n::Lang::En
+                    } else {
+                        crate::i18n::Lang::Zh
+                    };
                 }
                 "alpha_bg" => {
                     s.alpha_bg = match value {
@@ -226,9 +235,9 @@ impl Settings {
             migrated = true;
         }
         if version < 4 {
-            // 依赖扩展的格式改成默认关闭
+            // 依赖扩展的格式里，动画/HEIC/AVIF 默认关闭；静态 WebP 保留
             for (i, group) in FORMAT_GROUPS.iter().enumerate() {
-                if matches!(group.key, "webp" | "webp_anim" | "heic" | "avif") {
+                if matches!(group.key, "webp_anim" | "heic" | "avif") {
                     s.formats[i] = false;
                 }
             }
@@ -240,6 +249,14 @@ impl Settings {
             crate::log::line("settings migrate: disable extension formats");
             migrated = true;
         }
+        if version < 5 {
+            // WebP 扩展免费，静态 WebP 默认打开
+            if let Some(i) = FORMAT_GROUPS.iter().position(|g| g.key == "webp") {
+                s.formats[i] = true;
+            }
+            migrated = true;
+        }
+        crate::i18n::set(s.lang);
         if migrated {
             s.save();
         }
@@ -248,10 +265,15 @@ impl Settings {
 
     pub fn save(&self) {
         let path = config_path();
+        crate::i18n::set(self.lang);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=4\n");
+        let mut out = String::from("# micasa settings\nversion=5\n");
+        out.push_str(&format!("lang={}\n", match self.lang {
+            crate::i18n::Lang::Zh => "zh",
+            crate::i18n::Lang::En => "en",
+        }));
         out.push_str(&format!("alpha_bg={}\n", match self.alpha_bg {
             AlphaBg::None => "none",
             AlphaBg::CheckerLight => "checker_light",

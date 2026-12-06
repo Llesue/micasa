@@ -48,21 +48,21 @@ You can also drag and drop an image onto `micasa.exe`.
 | 0 / 1 | Fit / 100% |
 | I | Toggle the details panel |
 | F11 | Window / fullscreen |
-| Esc | Close details, then settings, then the app |
+| Esc | Close menus / panels layer by layer, then the app |
 
 ## Settings
 
-Click the gear in the top-right corner. Changes apply immediately:
+Click the three-dot menu in the top-right: **Settings / Language (中文 / English) / About**. Changes in Settings apply immediately:
 
 | Setting | Options |
 |---|---|
 | Transparent background | None / light checker / dark checker / solid black / solid white |
 | Image animations | Follow system / on / off (only open, close and paging; preview→main and refine crossfades stay) |
-| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG (WebP / WebP animation / HEIC / AVIF need system extensions and are off by default) |
+| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP (WebP animation / HEIC / AVIF need system extensions and are off by default; hover the i icon after a format for Store install links) |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
 | Wheel action | Zoom / paging |
 | Wrap navigation | On / off |
-| Navigation bar | On / off (bottom filmstrip, reveals near the bottom) |
+| Always show navigation bar | On / off (off by default; the bottom filmstrip still reveals when the mouse approaches the bottom) |
 | Details open by default | Open the panel on launch; manual close only affects the current session |
 | Zoom on open | Smart / fit / 100% |
 | Fullscreen background | Blurred desktop / solid black |

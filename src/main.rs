@@ -7,6 +7,7 @@ mod decode;
 mod details;
 mod files;
 mod gif;
+mod i18n;
 mod log;
 mod render;
 mod rotate;

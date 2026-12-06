@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
+use crate::i18n::t;
 use crate::files;
 
 pub const WM_FRAME_READY: u32 = WM_APP + 1;
@@ -113,7 +114,7 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
     } {
         Ok(f) => f,
         Err(e) => {
-            let _ = tx.send(Event::Error { gen: 0, message: format!("WIC 初始化失败: {e}") });
+            let _ = tx.send(Event::Error { gen: 0, message: format!("{}: {e}", t("WIC 初始化失败", "WIC init failed")) });
             return;
         }
     };
@@ -304,20 +305,20 @@ pub(crate) fn open_decoder(
 
     unsafe {
         if weird {
-            let mut bytes = std::fs::read(path).map_err(|e| format!("读取失败: {e}"))?;
+            let mut bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", t("读取失败", "Read failed")))?;
             patch_component_ids(&mut bytes);
             crate::log::line("jpeg component ids patched");
             let stream = factory.CreateStream().map_err(|e| e.to_string())?;
             stream
                 .InitializeFromMemory(&bytes)
-                .map_err(|e| format!("流初始化失败: {e}"))?;
+                .map_err(|e| format!("{}: {e}", t("流初始化失败", "Stream init failed")))?;
             let decoder = factory
                 .CreateDecoderFromStream(
                     &stream,
                     std::ptr::null(),
                     WICDecodeMetadataCacheOnDemand,
                 )
-                .map_err(|e| codec_hint(path, format!("打开失败: {e}")))?;
+                .map_err(|e| codec_hint(path, format!("{}: {e}", t("打开失败", "Open failed"))))?;
             Ok((decoder, Some(stream)))
         } else {
             let decoder = factory
@@ -327,7 +328,7 @@ pub(crate) fn open_decoder(
                     windows::Win32::Foundation::GENERIC_READ,
                     WICDecodeMetadataCacheOnDemand,
                 )
-                .map_err(|e| codec_hint(path, format!("打开失败: {e}")))?;
+                .map_err(|e| codec_hint(path, format!("{}: {e}", t("打开失败", "Open failed"))))?;
             Ok((decoder, None))
         }
     }
@@ -669,14 +670,14 @@ fn decode_one(
         let page_count = decoder.GetFrameCount().unwrap_or(1).max(1);
         let page = page.min(page_count - 1);
 
-        let frame = decoder.GetFrame(page).map_err(|e| format!("读取帧失败: {e}"))?;
+        let frame = decoder.GetFrame(page).map_err(|e| format!("{}: {e}", t("读取帧失败", "Frame read failed")))?;
         let t_open = t_all.elapsed();
 
         let mut sw = 0u32;
         let mut sh = 0u32;
         let _ = frame.GetSize(&mut sw, &mut sh);
         if sw == 0 || sh == 0 {
-            return Err("图像尺寸为 0".into());
+            return Err(t("图像尺寸为 0", "Image size is 0").into());
         }
 
         let orientation = files::exif_orientation(path);
@@ -838,11 +839,11 @@ fn decode_one(
             let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
             scaler
                 .Initialize(&frame, tw, th, WICBitmapInterpolationModeHighQualityCubic)
-                .map_err(|e| format!("缩放失败: {e}"))?;
+                .map_err(|e| format!("{}: {e}", t("缩放失败", "Scale failed")))?;
             let stride = tw * 4;
             let mut raw = vec![0u8; (stride * th) as usize];
             if scaler.CopyPixels(std::ptr::null(), stride, &mut raw).is_err() {
-                return Err("读取 CMYK 像素失败".into());
+                return Err(t("读取 CMYK 像素失败", "CMYK pixel read failed").into());
             }
             match cmyk_to_bgra(icc.as_deref(), raw, tw, th) {
                 Ok(v) => buf = v,
@@ -858,10 +859,10 @@ fn decode_one(
                             0.0,
                             Default::default(),
                         )
-                        .map_err(|e| format!("像素格式转换失败: {e}"))?;
+                        .map_err(|e| format!("{}: {e}", t("像素格式转换失败", "Pixel format conversion failed")))?;
                     converter
                         .CopyPixels(std::ptr::null(), stride, &mut buf)
-                        .map_err(|e| format!("读取像素失败: {e}"))?;
+                        .map_err(|e| format!("{}: {e}", t("读取像素失败", "Pixel read failed")))?;
                 }
             }
         } else {
@@ -872,7 +873,7 @@ fn decode_one(
                 let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
                 scaler
                     .Initialize(&frame, tw, th, WICBitmapInterpolationModeHighQualityCubic)
-                    .map_err(|e| format!("缩放失败: {e}"))?;
+                    .map_err(|e| format!("{}: {e}", t("缩放失败", "Scale failed")))?;
                 scaler
                     .cast::<IWICBitmapSource>()
                     .map_err(|e| e.to_string())?
@@ -887,10 +888,10 @@ fn decode_one(
                     0.0,
                     Default::default(),
                 )
-                .map_err(|e| format!("像素格式转换失败: {e}"))?;
+                .map_err(|e| format!("{}: {e}", t("像素格式转换失败", "Pixel format conversion failed")))?;
             converter
                 .CopyPixels(std::ptr::null(), stride, &mut buf)
-                .map_err(|e| format!("读取像素失败: {e}"))?;
+                .map_err(|e| format!("{}: {e}", t("读取像素失败", "Pixel read failed")))?;
         }
         let t_copy = t_all.elapsed();
 

@@ -1,0 +1,86 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; width: 1024px; height: 1024px; background: transparent; overflow: hidden; }
+  svg { display: block; }
+</style>
+</head>
+<body>
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1a1930"/>
+      <stop offset="0.55" stop-color="#241d3a"/>
+      <stop offset="1" stop-color="#15121f"/>
+    </linearGradient>
+    <radialGradient id="tileGlow" cx="0.32" cy="0.18" r="0.9">
+      <stop offset="0" stop-color="#5d4b7a" stop-opacity="0.55"/>
+      <stop offset="0.6" stop-color="#5d4b7a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#14132b"/>
+      <stop offset="0.42" stop-color="#322647"/>
+      <stop offset="0.7" stop-color="#71445e"/>
+      <stop offset="0.86" stop-color="#c96f6c"/>
+      <stop offset="1" stop-color="#f0a06f"/>
+    </linearGradient>
+    <radialGradient id="sun" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#fff3d6"/>
+      <stop offset="0.45" stop-color="#ffd08a"/>
+      <stop offset="0.8" stop-color="#ff8a5c"/>
+      <stop offset="1" stop-color="#ff5d73"/>
+    </radialGradient>
+    <radialGradient id="sunGlow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffb080" stop-opacity="0.55"/>
+      <stop offset="0.55" stop-color="#ff7a6a" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#ff7a6a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="far" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#6a5482"/>
+      <stop offset="1" stop-color="#4a3a60"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b2242"/>
+      <stop offset="1" stop-color="#151120"/>
+    </linearGradient>
+    <linearGradient id="frame" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fff6e8"/>
+      <stop offset="1" stop-color="#e8cbb0"/>
+    </linearGradient>
+    <clipPath id="photoClip">
+      <rect x="136" y="196" width="752" height="632" rx="76"/>
+    </clipPath>
+  </defs>
+
+  <!-- app tile -->
+  <rect x="32" y="32" width="960" height="960" rx="228" fill="url(#tile)"/>
+  <rect x="32" y="32" width="960" height="960" rx="228" fill="url(#tileGlow)"/>
+  <rect x="35" y="35" width="954" height="954" rx="225" fill="none" stroke="#ffffff" stroke-opacity="0.09" stroke-width="4"/>
+
+  <!-- photo -->
+  <g clip-path="url(#photoClip)">
+    <rect x="136" y="196" width="752" height="632" fill="url(#sky)"/>
+    <circle cx="642" cy="420" r="230" fill="url(#sunGlow)"/>
+    <circle cx="642" cy="420" r="142" fill="url(#sun)"/>
+
+    <!-- far ridge -->
+    <path d="M120 690 L318 500 L438 610 L548 512 L704 642 L896 520 L920 900 L120 900 Z" fill="url(#far)" opacity="0.78"/>
+    <!-- front ridge forms an M -->
+    <path d="M96 900 L306 596 L508 812 L704 548 L952 900 Z" fill="url(#front)"/>
+    <path d="M306 596 L508 812 L704 548" fill="none" stroke="#ffc7a8" stroke-opacity="0.30" stroke-width="7" stroke-linejoin="round"/>
+    <!-- foreground haze -->
+    <rect x="136" y="760" width="752" height="120" fill="#151120" opacity="0.22"/>
+  </g>
+
+  <!-- cream photo border -->
+  <rect x="136" y="196" width="752" height="632" rx="76" fill="none" stroke="url(#frame)" stroke-width="9"/>
+  <rect x="141" y="201" width="742" height="622" rx="71" fill="none" stroke="#000000" stroke-opacity="0.16" stroke-width="3"/>
+
+  <!-- little sparkle above the sun -->
+  <circle cx="742" cy="312" r="7" fill="#fff6e8" opacity="0.85"/>
+  <circle cx="790" cy="340" r="4" fill="#fff6e8" opacity="0.55"/>
+</svg>
+</body>
+</html>

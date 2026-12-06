@@ -26,8 +26,10 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
     GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SendMessageTimeoutW, SetWindowPos, ShowWindow, SystemParametersInfoW, SMTO_ABORTIFHUNG,
-    TranslateMessage,
+    GetSystemMetrics, HICON, LoadImageW, SendMessageTimeoutW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_DEFAULTSIZE,
+    LR_SHARED, SMTO_ABORTIFHUNG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, TranslateMessage,
+    WM_SETICON,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK,
     MSG, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOW,
     SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_COPYDATA, WM_DESTROY, WM_ERASEBKGND, WM_NCCALCSIZE,
@@ -53,7 +55,7 @@ pub fn hinstance() -> HINSTANCE {
 }
 
 pub fn register_class() -> Result<()> {
-    let wc = WNDCLASSW {
+    let mut wc = WNDCLASSW {
         style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
         lpfnWndProc: Some(wndproc),
         hInstance: hinstance(),
@@ -64,6 +66,16 @@ pub fn register_class() -> Result<()> {
         ..Default::default()
     };
     unsafe {
+        if let Ok(h) = LoadImageW(
+            Some(hinstance()),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        ) {
+            wc.hIcon = HICON(h.0);
+        }
         RegisterClassW(&wc);
     }
     Ok(())
@@ -97,6 +109,38 @@ pub fn create(fullscreen: bool, rect: RECT) -> Result<HWND> {
             None,
         )
     }?;
+    unsafe {
+        if let Ok(h) = LoadImageW(
+            Some(hinstance()),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_DEFAULTCOLOR | LR_SHARED,
+        ) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(h.0 as isize)),
+            );
+        }
+        if let Ok(h) = LoadImageW(
+            Some(hinstance()),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR | LR_SHARED,
+        ) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(h.0 as isize)),
+            );
+        }
+    }
     Ok(hwnd)
 }
 

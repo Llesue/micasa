@@ -143,41 +143,53 @@ enum LoadMark {
 
 /// 缺系统 codec 时的安装提示。按钮是（文案，Store 产品 ID）。
 struct CodecPrompt {
-    title: &'static str,
-    hint: &'static str,
-    note: &'static str,
-    buttons: &'static [(&'static str, &'static str)],
+    title: (&'static str, &'static str),
+    hint: (&'static str, &'static str),
+    note: (&'static str, &'static str),
+    buttons: &'static [((&'static str, &'static str), &'static str)],
 }
 
 const WEBP_PROMPT: CodecPrompt = CodecPrompt {
-    title: "需要安装 WebP Image Extension",
-    hint: "安装后请重启 micasa，再打开图片",
-    note: "产品 ID 9PG2DK419DRG",
-    buttons: &[("打开 Microsoft Store", "9PG2DK419DRG")],
+    title: ("需要安装 WebP Image Extension", "WebP Image Extension required"),
+    hint: (
+        "安装后请重启 micasa，再打开图片",
+        "Restart micasa after installing, then reopen the image",
+    ),
+    note: ("产品 ID 9PG2DK419DRG", "Product ID 9PG2DK419DRG"),
+    buttons: &[(("打开 Microsoft Store", "Open Microsoft Store"), "9PG2DK419DRG")],
 };
 
 const HEIC_PROMPT: CodecPrompt = CodecPrompt {
-    title: "需要 HEIF 图像扩展",
-    hint: "HEVC 解码器可能也要装，装完重启 micasa",
-    note: "HEIF 9PMMSR1CGPWG · HEVC 9NMZLZ57R3T7",
+    title: ("需要 HEIF 图像扩展", "HEIF Image Extension required"),
+    hint: (
+        "HEVC 解码器可能也要装，装完重启 micasa",
+        "The HEVC decoder may also be needed; restart micasa after installing",
+    ),
+    note: ("HEIF 9PMMSR1CGPWG · HEVC 9NMZLZ57R3T7", "HEIF 9PMMSR1CGPWG · HEVC 9NMZLZ57R3T7"),
     buttons: &[
-        ("安装 HEIF 扩展", "9PMMSR1CGPWG"),
-        ("安装 HEVC 扩展", "9NMZLZ57R3T7"),
+        (("安装 HEIF 扩展", "Install HEIF extension"), "9PMMSR1CGPWG"),
+        (("安装 HEVC 扩展", "Install HEVC extension"), "9NMZLZ57R3T7"),
     ],
 };
 
 const HEVC_PROMPT: CodecPrompt = CodecPrompt {
-    title: "需要 HEVC 视频扩展",
-    hint: "HEIF 扩展已装好，还缺 HEVC 解码器",
-    note: "产品 ID 9NMZLZ57R3T7",
-    buttons: &[("安装 HEVC 扩展", "9NMZLZ57R3T7")],
+    title: ("需要 HEVC 视频扩展", "HEVC Video Extension required"),
+    hint: (
+        "HEIF 扩展已装好，还缺 HEVC 解码器",
+        "HEIF is installed; the HEVC decoder is still missing",
+    ),
+    note: ("产品 ID 9NMZLZ57R3T7", "Product ID 9NMZLZ57R3T7"),
+    buttons: &[(("安装 HEVC 扩展", "Install HEVC extension"), "9NMZLZ57R3T7")],
 };
 
 const AVIF_PROMPT: CodecPrompt = CodecPrompt {
-    title: "需要 AV1 Video Extension",
-    hint: "安装后请重启 micasa，再打开图片",
-    note: "产品 ID 9MVZQVXJBQ9V",
-    buttons: &[("打开 Microsoft Store", "9MVZQVXJBQ9V")],
+    title: ("需要 AV1 Video Extension", "AV1 Video Extension required"),
+    hint: (
+        "安装后请重启 micasa，再打开图片",
+        "Restart micasa after installing, then reopen the image",
+    ),
+    note: ("产品 ID 9MVZQVXJBQ9V", "Product ID 9MVZQVXJBQ9V"),
+    buttons: &[(("打开 Microsoft Store", "Open Microsoft Store"), "9MVZQVXJBQ9V")],
 };
 
 fn codec_prompt_for(
@@ -275,6 +287,14 @@ struct App {
     toggle_at: Option<Instant>,
     flow: Option<(Instant, u8)>,
     last_capsule: (f32, f32, f32, f32),
+    menu_open: bool,
+    menu_hover: Option<u8>,
+    menu_rects: Vec<(windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, u8)>,
+    menu_panel: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+    about_open: bool,
+    about_panel: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+    about_link: Option<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F>,
+    about_close: Option<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F>,
     load_mark: LoadMark,
     animations: bool,
     image_anim: bool,
@@ -404,6 +424,14 @@ pub fn run(path: PathBuf) -> Result<()> {
         toggle_at: None,
         flow: std::env::var_os("MICASA_FLOW").map(|_| (Instant::now(), 0)),
         last_capsule: (0.0, 0.0, 0.0, 0.0),
+        menu_open: false,
+        menu_hover: None,
+        menu_rects: Vec::new(),
+        menu_panel: rect(0.0, 0.0, 0.0, 0.0),
+        about_open: false,
+        about_panel: rect(0.0, 0.0, 0.0, 0.0),
+        about_link: None,
+        about_close: None,
         load_mark: LoadMark::Idle,
         animations,
         image_anim,
@@ -1123,7 +1151,7 @@ impl App {
                 }
             }
             if self.details_show_gps && !details.gps.is_empty() {
-                text.push_str("\n位置\n");
+                text.push_str(&format!("\n{}\n", crate::i18n::t("位置", "Location")));
                 for (label, value) in &details.gps {
                     text.push_str(&format!("{label}: {value}\n"));
                 }
@@ -1457,7 +1485,18 @@ impl App {
                 1.0,
             );
 
-            let icons = ["⇱", "↺", "↻", "ⓘ", "⚙", "✕"];
+            let icons = [
+                if self.mode == Mode::Fullscreen {
+                    '\u{E73F}'
+                } else {
+                    '\u{E740}'
+                },
+                '\u{E7A7}',
+                '\u{E7A6}',
+                '\u{E946}',
+                '\0',
+                '\u{E711}',
+            ];
             for (i, glyph) in icons.iter().enumerate() {
                 let slot = layout.capsule.left + (i as f32) * 26.0 * self.dpi;
                 if self.pressed_button == Some(i) || self.hover_button == Some(i) {
@@ -1472,15 +1511,28 @@ impl App {
                         Color::rgba(255, 255, 255, 0.20 * a),
                     );
                 }
-                self.renderer
-                    .text(
-                        glyph,
-                        rect(slot, layout.capsule.top + 3.0 * self.dpi, 26.0 * self.dpi, 22.0 * self.dpi),
-                        15.0,
-                        Color::rgba(255, 255, 255, 0.85 * a),
-                        Align::Center,
-                    )
-                    .ok();
+                if i == 4 {
+                    // 三个竖点
+                    let cx = slot + 13.0 * self.dpi;
+                    let cy = layout.capsule.top + 13.0 * self.dpi;
+                    let r = 1.5 * self.dpi;
+                    for k in -1..=1 {
+                        let yy = cy + k as f32 * 5.0 * self.dpi;
+                        self.renderer.fill_round(
+                            rect(cx - r, yy - r, r * 2.0, r * 2.0),
+                            r,
+                            Color::rgba(255, 255, 255, 0.85 * a),
+                        );
+                    }
+                } else {
+                    self.renderer
+                        .icon(
+                            *glyph,
+                            rect(slot, layout.capsule.top + 3.0 * self.dpi, 26.0 * self.dpi, 22.0 * self.dpi),
+                            Color::rgba(255, 255, 255, 0.85 * a),
+                        )
+                        .ok();
+                }
             }
 
             if self.folder.len() > 1 {
@@ -1565,7 +1617,7 @@ impl App {
                 self.renderer.stroke_round(card, 12.0, Color::rgba(255, 255, 255, 0.10), 1.0);
                 self.renderer
                     .text(
-                        prompt.title,
+                        crate::i18n::t(prompt.title.0, prompt.title.1),
                         rect(card.left, card.top + 18.0, card_w, 22.0),
                         14.0,
                         Color::rgba(255, 255, 255, 0.92),
@@ -1574,7 +1626,7 @@ impl App {
                     .ok();
                 self.renderer
                     .text(
-                        prompt.hint,
+                        crate::i18n::t(prompt.hint.0, prompt.hint.1),
                         rect(card.left, card.top + 44.0, card_w, 18.0),
                         11.5,
                         Color::rgba(255, 255, 255, 0.52),
@@ -1586,13 +1638,13 @@ impl App {
                 let total = prompt.buttons.len() as f32 * btn_w
                     + (prompt.buttons.len() as f32 - 1.0).max(0.0) * gap;
                 let mut bx = card.left + (card_w - total) * 0.5;
-                for &(label, id) in prompt.buttons {
+                for &((label_zh, label_en), id) in prompt.buttons {
                     let btn = rect(bx, card.top + 70.0, btn_w, 32.0);
                     self.renderer
                         .fill_round(btn, 8.0, Color::rgba(255, 255, 255, 0.92));
                     self.renderer
                         .text(
-                            label,
+                            crate::i18n::t(label_zh, label_en),
                             rect(btn.left, btn.top, btn.right - btn.left, btn.bottom - btn.top),
                             12.0,
                             Color::rgba(20, 20, 23, 0.92),
@@ -1604,7 +1656,7 @@ impl App {
                 }
                 self.renderer
                     .text(
-                        prompt.note,
+                        crate::i18n::t(prompt.note.0, prompt.note.1),
                         rect(card.left, card.top + 108.0, card_w, 16.0),
                         9.5,
                         Color::rgba(255, 255, 255, 0.40),
@@ -1613,7 +1665,7 @@ impl App {
                     .ok();
                 self.renderer
                     .text(
-                        "按 Esc 关闭",
+                        crate::i18n::t("按 Esc 关闭", "Press Esc to close"),
                         rect(card.left, card.top + 134.0, card_w, 18.0),
                         11.0,
                         Color::rgba(255, 255, 255, 0.42),
@@ -1638,7 +1690,7 @@ impl App {
                     .ok();
                 self.renderer
                     .text(
-                        "按 Esc 关闭",
+                        crate::i18n::t("按 Esc 关闭", "Press Esc to close"),
                         rect(card.left, card.top + 54.0, card_w, 18.0),
                         12.0,
                         Color::rgba(255, 255, 255, 0.45),
@@ -1656,6 +1708,8 @@ impl App {
             cw,
             ch,
         );
+        self.draw_menu(cw, ch);
+        self.draw_about(cw, ch);
 
         if !self.shot_done {
             if let Some(path) = &self.shot_path {
@@ -1668,6 +1722,261 @@ impl App {
         let _ = self.renderer.end();
     }
 
+    fn draw_menu(&mut self, _cw: f32, ch: f32) {
+        if !self.menu_open {
+            self.menu_rects.clear();
+            return;
+        }
+        let d = self.dpi;
+        let a = self.overlay_alpha.max(0.55);
+        let layout = self.layout();
+        let w = 220.0 * d;
+        let rows_h = 42.0 * d;
+        let h = rows_h * 3.0 + 12.0 * d;
+        let x = (layout.capsule.right - w).max(8.0 * d);
+        let y = (layout.capsule.bottom + 8.0 * d).min(ch - h - 8.0 * d);
+        let panel = rect(x, y, w, h);
+        self.menu_panel = panel;
+        self.renderer
+            .fill_round(panel, 10.0 * d, Color::rgba(22, 22, 26, 0.98 * a));
+        self.renderer
+            .stroke_round(panel, 10.0 * d, Color::rgba(255, 255, 255, 0.13 * a), 1.0);
+
+        self.menu_rects.clear();
+        let labels = [crate::i18n::t("设置", "Settings"), crate::i18n::t("语言", "Language"), crate::i18n::t("关于", "About")];
+        for (i, label) in labels.iter().enumerate() {
+            let row = rect(panel.left + 6.0 * d, panel.top + 6.0 * d + i as f32 * rows_h, w - 12.0 * d, rows_h);
+            let hovered = self.menu_hover == Some(match i { 0 => 0, 1 => 1, _ => 3 });
+            if hovered {
+                self.renderer
+                    .fill_round(row, 7.0 * d, Color::rgba(255, 255, 255, 0.08 * a));
+            }
+            self.renderer
+                .text(
+                    label,
+                    rect(
+                        row.left + 12.0 * d,
+                        row.top + (rows_h - 20.0 * d) * 0.5,
+                        row.right - row.left - 12.0 * d,
+                        20.0 * d,
+                    ),
+                    12.5 * d,
+                    Color::rgba(255, 255, 255, 0.86 * a),
+                    Align::Left,
+                )
+                .ok();
+            if i == 1 {
+                let sw = 46.0 * d;
+                let sh = 24.0 * d;
+                let gap = 4.0 * d;
+                let sx = row.right - sw * 2.0 - gap - 10.0 * d;
+                let sy = row.top + (row.bottom - row.top - sh) * 0.5;
+                for (k, (text, id)) in [
+                    ("中文", 1u8),
+                    ("EN", 2u8),
+                ]
+                .iter()
+                .enumerate() {
+                    let sr = rect(sx + k as f32 * (sw + gap), sy, sw, sh);
+                    let on = (self.settings.lang == crate::i18n::Lang::Zh) == (*id == 1);
+                    if on {
+                        self.renderer.fill_round(sr, 6.0 * d, Color::rgba(255, 255, 255, 0.90 * a));
+                    } else if self.menu_hover == Some(*id) {
+                        self.renderer.fill_round(sr, 6.0 * d, Color::rgba(255, 255, 255, 0.08 * a));
+                    }
+                    self.renderer
+                        .text(
+                            text,
+                            rect(sr.left, sr.top, sr.right - sr.left, sr.bottom - sr.top),
+                            11.0 * d,
+                            Color::rgba(20, 20, 23, if on { 0.92 * a } else { 0.0 }),
+                            Align::Center,
+                        )
+                        .ok();
+                    if !on {
+                        self.renderer
+                            .text(
+                                text,
+                                rect(sr.left, sr.top, sr.right - sr.left, sr.bottom - sr.top),
+                                11.0 * d,
+                                Color::rgba(255, 255, 255, 0.60 * a),
+                                Align::Center,
+                            )
+                            .ok();
+                    }
+                    self.menu_rects.push((sr, *id));
+                }
+            }
+            let id = match i {
+                0 => 0,
+                2 => 3,
+                _ => continue,
+            };
+            self.menu_rects.push((row, id));
+        }
+    }
+
+    fn draw_about(&mut self, cw: f32, ch: f32) {
+        if !self.about_open {
+            return;
+        }
+        let d = self.dpi;
+        let a = self.overlay_alpha.max(0.6);
+        self.renderer
+            .fill(rect(0.0, 0.0, cw, ch), Color::rgba(0, 0, 0, 0.55 * a));
+        let w = 480.0 * d;
+        let h = 280.0 * d;
+        let x = (cw - w) * 0.5;
+        let y = (ch - h) * 0.5;
+        let panel = rect(x, y, w, h);
+        self.about_panel = panel;
+        self.renderer
+            .fill_round(panel, 14.0 * d, Color::rgba(20, 20, 23, 0.98 * a));
+        self.renderer
+            .stroke_round(panel, 14.0 * d, Color::rgba(255, 255, 255, 0.12 * a), 1.0);
+
+        let pad = 28.0 * d;
+        self.renderer
+            .text(
+                "Micasa image viewer",
+                rect(x + pad, y + 28.0 * d, w - pad * 2.0, 30.0 * d),
+                19.0 * d,
+                Color::rgba(255, 255, 255, 0.94 * a),
+                Align::Left,
+            )
+            .ok();
+        self.renderer
+            .text(
+                crate::i18n::t("轻量 Windows 看图工具", "A lightweight Windows image viewer"),
+                rect(x + pad, y + 62.0 * d, w - pad * 2.0, 20.0 * d),
+                12.0 * d,
+                Color::rgba(255, 255, 255, 0.55 * a),
+                Align::Left,
+            )
+            .ok();
+        self.renderer
+            .text(
+                &format!(
+                    "{} {}   ·   MIT License",
+                    crate::i18n::t("版本", "Version"),
+                    env!("CARGO_PKG_VERSION")
+                ),
+                rect(x + pad, y + 96.0 * d, w - pad * 2.0, 18.0 * d),
+                11.0 * d,
+                Color::rgba(255, 255, 255, 0.42 * a),
+                Align::Left,
+            )
+            .ok();
+        self.renderer
+            .text(
+                "https://github.com/Llesue/micasa",
+                rect(x + pad, y + 120.0 * d, w - pad * 2.0, 18.0 * d),
+                10.5 * d,
+                Color::rgba(255, 255, 255, 0.36 * a),
+                Align::Left,
+            )
+            .ok();
+
+        let btn_y = y + h - 60.0 * d;
+        let link = rect(x + pad, btn_y, 160.0 * d, 32.0 * d);
+        self.renderer
+            .fill_round(link, 8.0 * d, Color::rgba(255, 255, 255, 0.10 * a));
+        self.renderer
+            .text(
+                crate::i18n::t("打开项目主页", "Open project page"),
+                rect(link.left, link.top, link.right - link.left, link.bottom - link.top),
+                11.0 * d,
+                Color::rgba(255, 255, 255, 0.80 * a),
+                Align::Center,
+            )
+            .ok();
+        self.about_link = Some(link);
+
+        let close = rect(x + w - pad - 76.0 * d, btn_y, 76.0 * d, 32.0 * d);
+        self.renderer
+            .fill_round(close, 8.0 * d, Color::rgba(255, 255, 255, 0.92 * a));
+        self.renderer
+            .text(
+                crate::i18n::t("关闭", "Close"),
+                rect(close.left, close.top, close.right - close.left, close.bottom - close.top),
+                11.5 * d,
+                Color::rgba(20, 20, 23, 0.92 * a),
+                Align::Center,
+            )
+            .ok();
+        self.about_close = Some(close);
+        self.renderer
+            .text(
+                crate::i18n::t(crate::i18n::t("按 Esc 关闭", "Press Esc to close"), "Press Esc to close"),
+                rect(x + pad, y + h - 24.0 * d, w - pad * 2.0, 16.0 * d),
+                10.0 * d,
+                Color::rgba(255, 255, 255, 0.32 * a),
+                Align::Left,
+            )
+            .ok();
+    }
+
+    fn menu_click(&mut self, x: f32, y: f32) {
+        let hit = self
+            .menu_rects
+            .iter()
+            .find(|(r, _)| rect_contains(*r, x, y))
+            .map(|(_, id)| *id);
+        match hit {
+            Some(0) => {
+                self.menu_open = false;
+                self.settings_ui.show();
+            }
+            Some(1) => self.set_lang(crate::i18n::Lang::Zh),
+            Some(2) => self.set_lang(crate::i18n::Lang::En),
+            Some(3) => {
+                self.menu_open = false;
+                self.about_open = true;
+            }
+            _ => {
+                if !rect_contains(self.menu_panel, x, y) {
+                    self.menu_open = false;
+                }
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn about_click(&mut self, x: f32, y: f32) {
+        if let Some(r) = self.about_link {
+            if rect_contains(r, x, y) {
+                let _ = shell_open("https://github.com/Llesue/micasa");
+                return;
+            }
+        }
+        if let Some(r) = self.about_close {
+            if rect_contains(r, x, y) {
+                self.about_open = false;
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+                return;
+            }
+        }
+        if !rect_contains(self.about_panel, x, y) {
+            self.about_open = false;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    fn set_lang(&mut self, lang: crate::i18n::Lang) {
+        self.settings.lang = lang;
+        crate::i18n::set(lang);
+        self.settings.save();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
     fn apply_settings_action(&mut self, action: SettingsAction) {
         match action {
             SettingsAction::None => return,
@@ -1675,6 +1984,10 @@ impl App {
                 unsafe {
                     let _ = InvalidateRect(Some(self.hwnd), None, false);
                 }
+                return;
+            }
+            SettingsAction::OpenStore(id) => {
+                self.open_store(id);
                 return;
             }
             SettingsAction::Changed | SettingsAction::Reset => {}
@@ -1784,7 +2097,11 @@ impl App {
             .unwrap_or(false);
         self.renderer
             .text(
-                if copied { "已复制" } else { "复制信息" },
+                if copied {
+                    crate::i18n::t("已复制", "Copied")
+                } else {
+                    crate::i18n::t("复制信息", "Copy info")
+                },
                 rect(copy.left, copy.top, copy.right - copy.left, copy.bottom - copy.top),
                 9.0 * d,
                 Color::rgba(255, 255, 255, if copied { 0.90 } else { 0.52 }),
@@ -1893,7 +2210,7 @@ impl App {
             if !details.gps.is_empty() {
                 self.renderer
                     .text(
-                        "位置",
+                        crate::i18n::t("位置", "Location"),
                         rect(px + pad, y + 4.0 * d, pw - pad * 2.0, 16.0 * d),
                         10.5 * d,
                         Color::rgba(255, 255, 255, 0.40),
@@ -1926,7 +2243,7 @@ impl App {
                     let hit = rect(px + pad, y, pw - pad * 2.0, 24.0 * d);
                     self.renderer
                         .text(
-                            "点击隐藏位置",
+                            crate::i18n::t("点击隐藏位置", "Hide location"),
                             rect(hit.left, hit.top, hit.right - hit.left, hit.bottom - hit.top),
                             9.5 * d,
                             Color::rgba(255, 255, 255, 0.38),
@@ -1940,7 +2257,7 @@ impl App {
                         .fill_round(hit, 6.0 * d, Color::rgba(255, 255, 255, 0.06));
                     self.renderer
                         .text(
-                            "位置信息已隐藏 · 点击显示",
+                            crate::i18n::t("位置信息已隐藏 · 点击显示", "Location hidden · click to show"),
                             rect(hit.left + 8.0 * d, hit.top, hit.right - hit.left - 16.0 * d, hit.bottom - hit.top),
                             9.5 * d,
                             Color::rgba(255, 255, 255, 0.48),
@@ -2008,7 +2325,7 @@ impl App {
     }
 
     fn film_visible(&self) -> bool {
-        self.settings.nav_bar && self.folder.len() > 1 && !self.pinned_hidden
+        self.folder.len() > 1 && !self.pinned_hidden
     }
 
     fn film_metrics(&self, cw: f32, ch: f32) -> (windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, f32, f32, f32, f32) {
@@ -2532,7 +2849,11 @@ impl App {
             }
         }
 
-        let film_target = if self.film_visible() && self.film.near { 1.0 } else { 0.0 };
+        let film_target = if self.film_visible() && (self.settings.nav_bar || self.film.near) {
+            1.0
+        } else {
+            0.0
+        };
         if (self.film.reveal - film_target).abs() > 0.002 {
             let k = 1.0 - (-dt * 18.0).exp();
             self.film.reveal += (film_target - self.film.reveal) * k;
@@ -2558,7 +2879,8 @@ impl App {
             Some(t) => self.last_input.elapsed() > t,
             None => false,
         };
-        let target = if self.settings_ui.is_active() {
+        let modal = self.settings_ui.is_active() || self.menu_open || self.about_open;
+        let target = if modal {
             1.0
         } else if self.pinned_hidden || idle {
             0.0
@@ -2574,7 +2896,12 @@ impl App {
         }
 
         // 界面全隐时把光标也藏起来
-        if self.overlay_alpha < 0.05 && !self.cursor_hidden && !self.settings_ui.is_active() {
+        if self.overlay_alpha < 0.05
+            && !self.cursor_hidden
+            && !self.settings_ui.is_active()
+            && !self.menu_open
+            && !self.about_open
+        {
             unsafe {
                 ShowCursor(false);
             }
@@ -2634,6 +2961,45 @@ impl App {
             if self.settings_ui.on_move(x, y) {
                 unsafe {
                     let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+            return;
+        }
+        if self.about_open {
+            let hand = self.about_link.map(|r| rect_contains(r, x, y)).unwrap_or(false)
+                || self.about_close.map(|r| rect_contains(r, x, y)).unwrap_or(false);
+            let cur = if hand {
+                windows::Win32::UI::WindowsAndMessaging::IDC_HAND
+            } else {
+                windows::Win32::UI::WindowsAndMessaging::IDC_ARROW
+            };
+            unsafe {
+                if let Ok(h) = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, cur) {
+                    SetCursor(Some(h));
+                }
+            }
+            return;
+        }
+        if self.menu_open {
+            let hover = self
+                .menu_rects
+                .iter()
+                .find(|(r, _)| rect_contains(*r, x, y))
+                .map(|(_, id)| *id);
+            if hover != self.menu_hover {
+                self.menu_hover = hover;
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+            let cur = if hover.is_some() || rect_contains(self.menu_panel, x, y) {
+                windows::Win32::UI::WindowsAndMessaging::IDC_HAND
+            } else {
+                windows::Win32::UI::WindowsAndMessaging::IDC_ARROW
+            };
+            unsafe {
+                if let Ok(h) = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, cur) {
+                    SetCursor(Some(h));
                 }
             }
             return;
@@ -2760,6 +3126,7 @@ impl App {
         }
         if let Some((sx, sy)) = self.title_drag {
             if (x - sx).abs() > 4.0 || (y - sy).abs() > 4.0 {
+                crate::log::line("title drag -> native move");
                 self.title_drag = None;
                 unsafe {
                     let _ = ReleaseCapture();
@@ -2854,13 +3221,24 @@ impl App {
         if self.mode != Mode::Window {
             return false;
         }
-        let (cw, _) = self.content();
+        // 用窗口客户区宽度，而不是图片区：详情面板顶部也要能拖动窗口
+        let (cw, _) = self.client();
         let d = self.dpi;
         y >= 0.0 && y < TITLE_H * d && x > 8.0 * d && x < cw - 8.0 * d
     }
 
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
+        if self.about_open {
+            self.about_click(x, y);
+            self.modal_click_swallow = true;
+            return;
+        }
+        if self.menu_open {
+            self.menu_click(x, y);
+            self.modal_click_swallow = true;
+            return;
+        }
         if self.settings_ui.open {
             let action = self.settings_ui.on_down(x, y, &mut self.settings);
             self.modal_click_swallow = true;
@@ -2878,6 +3256,15 @@ impl App {
         if let Some(id) = store_id {
             self.open_store(id);
             self.modal_click_swallow = true;
+            return;
+        }
+        // 标题条优先于详情面板：窗口模式下顶部整条都能拖动窗口
+        if self.in_title_strip(x, y) && self.hit_button(x, y).is_none() {
+            crate::log::line(&format!("title drag start {x:.0},{y:.0}"));
+            self.title_drag = Some((x, y));
+            unsafe {
+                let _ = SetCapture(self.hwnd);
+            }
             return;
         }
         if self.details_open {
@@ -2968,7 +3355,7 @@ impl App {
         if self.settings_ui.open {
             return;
         }
-        if self.details_open {
+        if self.details_open && self.title_drag.is_none() {
             let (cw, _) = self.client();
             if x >= cw - self.details_width_for(cw) && self.hit_button(x, y).is_none() {
                 return;
@@ -3046,8 +3433,12 @@ impl App {
                     2 => self.rotate(true),
                     3 => self.toggle_details(),
                     4 => {
-                        self.settings_ui.show();
+                        self.menu_open = !self.menu_open;
+                        self.about_open = false;
                         self.last_input = Instant::now();
+                        unsafe {
+                            let _ = InvalidateRect(Some(self.hwnd), None, false);
+                        }
                     }
                     5 => self.begin_close(),
                     _ => {}
@@ -3062,7 +3453,7 @@ impl App {
         if self.settings_ui.open {
             return;
         }
-        if self.details_open {
+        if self.details_open && self.title_drag.is_none() {
             let (cw, _) = self.client();
             if x >= cw - self.details_width_for(cw) && self.hit_button(x, y).is_none() {
                 return;
@@ -3359,8 +3750,8 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                             if gen == app.gen {
                                 if let Some(prompt) = codec_prompt_for(&app.path, &message) {
                                     app.codec_prompt = Some(prompt);
-                                    app.error = Some(prompt.title.into());
-                                    log::line(&format!("codec prompt: {}", prompt.title));
+                                    app.error = Some(prompt.title.0.into());
+                                    log::line(&format!("codec prompt: {}", prompt.title.0));
                                 } else {
                                     app.error = Some(message);
                                 }
@@ -3517,6 +3908,24 @@ fn on_key(app: &mut App, vk: u16) {
     if app.settings_ui.open {
         if vk == VK_ESCAPE.0 {
             app.settings_ui.hide();
+            unsafe {
+                let _ = InvalidateRect(Some(app.hwnd), None, false);
+            }
+        }
+        return;
+    }
+    if app.about_open {
+        if vk == VK_ESCAPE.0 {
+            app.about_open = false;
+            unsafe {
+                let _ = InvalidateRect(Some(app.hwnd), None, false);
+            }
+        }
+        return;
+    }
+    if app.menu_open {
+        if vk == VK_ESCAPE.0 {
+            app.menu_open = false;
             unsafe {
                 let _ = InvalidateRect(Some(app.hwnd), None, false);
             }

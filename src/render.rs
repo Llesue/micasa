@@ -79,6 +79,7 @@ pub struct Renderer {
     d2d: ID2D1DeviceContext,
     dwrite: IDWriteFactory,
     text_small: IDWriteTextFormat,
+    icon_format: IDWriteTextFormat,
     brushes: Vec<(D2D1_COLOR_F, ID2D1SolidColorBrush)>,
     wic: IWICImagingFactory,
     dcomp: IDCompositionDevice,
@@ -155,6 +156,7 @@ impl Renderer {
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let text_small = make_format(&dwrite, 13.0)?;
+            let icon_format = make_icon_format(&dwrite)?;
 
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -167,6 +169,7 @@ impl Renderer {
                 d2d,
                 dwrite,
                 text_small,
+                icon_format,
                 brushes: Vec::new(),
                 wic,
                 dcomp,
@@ -498,6 +501,28 @@ impl Renderer {
         }
     }
 
+    /// 用 Segoe MDL2 Assets 画一个图标字形，整体尺寸统一。
+    pub fn icon(&mut self, glyph: char, r: D2D_RECT_F, color: Color) -> Result<()> {
+        let mut buf = [0u16; 2];
+        let wide = glyph.encode_utf16(&mut buf);
+        unsafe {
+            let layout = self.dwrite.CreateTextLayout(
+                wide,
+                &self.icon_format,
+                (r.right - r.left).max(1.0),
+                (r.bottom - r.top).max(1.0),
+            )?;
+            let b = self.brush(color)?;
+            self.d2d.DrawTextLayout(
+                Vector2 { x: r.left, y: r.top },
+                &layout,
+                &b,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+        Ok(())
+    }
+
     pub fn text(
         &mut self,
         text: &str,
@@ -570,6 +595,24 @@ impl Renderer {
 pub enum Align {
     Left,
     Center,
+}
+
+fn make_icon_format(dwrite: &IDWriteFactory) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let fmt = dwrite.CreateTextFormat(
+            windows::core::w!("Segoe MDL2 Assets"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            16.0,
+            windows::core::w!("en-US"),
+        )?;
+        fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        Ok(fmt)
+    }
 }
 
 fn make_format(dwrite: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
