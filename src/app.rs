@@ -292,7 +292,6 @@ struct App {
     prev_refine: bool,
     prev_dir: f32,
     pending_dir: f32,
-    settle: Option<(f64, f64, f64, f64, Instant)>,
     zoom_anim: Option<ZoomAnim>,
     appear: f32,
     closing: Option<Instant>,
@@ -435,7 +434,6 @@ pub fn run(path: PathBuf) -> Result<()> {
         prev_refine: false,
         prev_dir: 1.0,
         pending_dir: 1.0,
-        settle: None,
         zoom_anim: None,
         appear: 0.0,
         closing: None,
@@ -906,7 +904,7 @@ impl App {
                     match self.settings.open_zoom {
                         OpenZoom::Smart => {
                             let z = View::smart_zoom(iw, ih, vwf, vhf);
-                            self.view.set_zoom_centered(z, iw, ih, vwf, vhf);
+                            self.view.set_zoom_centered(z, iw, ih);
                             self.zoom_target = z;
                             self.zoom_anchor = (vwf * 0.5, vhf * 0.5);
                             log::line(&format!(
@@ -922,7 +920,7 @@ impl App {
                             if self.image_anim {
                                 self.view.reset_fit(iw, ih, vwf, vhf);
                             } else {
-                                self.view.set_zoom_centered(1.0, iw, ih, vwf, vhf);
+                                self.view.set_zoom_centered(1.0, iw, ih);
                             }
                             self.zoom_target = 1.0;
                             self.zoom_anchor = (vwf * 0.5, vhf * 0.5);
@@ -953,7 +951,6 @@ impl App {
                         self.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
                     }
                 } else {
-                    self.view.clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
                 }
                 if settles_load {
                     self.settle_load(Instant::now());
@@ -1146,8 +1143,6 @@ impl App {
                     // 窗口正好包住图片：居中
                     self.view.cx = self.image_dims.0 * 0.5;
                     self.view.cy = self.image_dims.1 * 0.5;
-                    self.view
-                        .clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
                 }
             }
             Mode::Window => {
@@ -1206,8 +1201,8 @@ impl App {
         if iw <= 0.0 || ih <= 0.0 {
             return;
         }
-        let mut cx1 = iw * 0.5;
-        let mut cy1 = ih * 0.5;
+        let mut cx1 = self.view.cx;
+        let mut cy1 = self.view.cy;
         let mut anchor_path = None;
         if let Some((ax, ay)) = anchor {
             let dx = ax - vw as f64 * 0.5;
@@ -1220,8 +1215,7 @@ impl App {
             cx1 = ix - dx / z1;
             cy1 = iy - dy / z1;
         }
-        let mut target = View { zoom: z1, cx: cx1, cy: cy1 };
-        target.snap(iw, ih, vw as f64, vh as f64);
+        let target = View { zoom: z1, cx: cx1, cy: cy1 };
 
         log::line(&format!(
             "zoom anim {:.4}->{:.4}  c ({:.0},{:.0})->({:.0},{:.0})",
@@ -1440,8 +1434,6 @@ impl App {
                     self.zoom_target = self.view.zoom;
                 }
             } else {
-                self.view
-                    .clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
             }
         }
         if open {
@@ -1594,8 +1586,7 @@ impl App {
         // 动画期间用线性采样，稳定后用高质量
         let moving = self.appear < 0.999
             || self.prev.is_some()
-            || (self.zoom_target - self.view.zoom).abs() > 0.002
-            || self.settle.is_some();
+            || (self.zoom_target - self.view.zoom).abs() > 0.002;
 
         if let Some(prev) = &self.prev {
             let t = self.transition;
@@ -2530,7 +2521,6 @@ impl App {
             && (self.view.zoom - self.view.zoom.round()).abs() < 0.01
             && self.appear >= 0.999
             && (self.zoom_target - self.view.zoom).abs() < 0.002
-            && self.settle.is_none()
             && self.prev.is_none()
     }
 
@@ -3072,8 +3062,6 @@ impl App {
             self.view.zoom = next;
             self.view.cx = ix - dx / next;
             self.view.cy = iy - dy / next;
-            self.view
-                .clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
             if std::env::var_os("MICASA_ANIMLOG").is_some() {
                 log::line(&format!(
                     "zoomanim z={:.4}->{:.4} cx={:.1} cy={:.1}",
@@ -3086,22 +3074,6 @@ impl App {
         } else if (self.zoom_target - self.view.zoom).abs() > 0.0 {
             // 收敛后精确吸附，避免 is_fit 判定失败导致双击失灵
             self.view.zoom = self.zoom_target;
-            let (vw, vh) = self.content();
-            self.view
-                .clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
-        }
-
-        if let Some((fx, fy, tx, ty, start)) = self.settle {
-            let p = (now.duration_since(start).as_secs_f32() / 0.18).min(1.0);
-            let e = ease_out_cubic(p) as f64;
-            self.view.cx = fx + (tx - fx) * e;
-            self.view.cy = fy + (ty - fy) * e;
-            if p >= 1.0 {
-                self.settle = None;
-            }
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
         }
 
         if self.settings_ui.is_active() && self.settings_ui.tick(dt) {
@@ -3406,7 +3378,6 @@ impl App {
             }
         }
 
-        let (vw, vh) = self.content();
         if let Some(drag) = &mut self.drag {
             let dx = (x - drag.start.0) as f64;
             let dy = (y - drag.start.1) as f64;
@@ -3414,28 +3385,8 @@ impl App {
                 drag.moved = true;
             }
             let zoom = self.view.zoom;
-            let (iw, ih) = (self.image_dims.0, self.image_dims.1);
-            let slack = 90.0 / zoom;
-            let mut cx = drag.cx - dx / zoom;
-            let mut cy = drag.cy - dy / zoom;
-            if iw * zoom > vw as f64 {
-                let (lo, hi) = (vw as f64 * 0.5 / zoom, iw - vw as f64 * 0.5 / zoom);
-                if cx < lo {
-                    cx = lo - ((lo - cx).min(slack) * 0.35);
-                } else if cx > hi {
-                    cx = hi + ((cx - hi).min(slack) * 0.35);
-                }
-            }
-            if ih * zoom > vh as f64 {
-                let (lo, hi) = (vh as f64 * 0.5 / zoom, ih - vh as f64 * 0.5 / zoom);
-                if cy < lo {
-                    cy = lo - ((lo - cy).min(slack) * 0.35);
-                } else if cy > hi {
-                    cy = hi + ((cy - hi).min(slack) * 0.35);
-                }
-            }
-            self.view.cx = cx;
-            self.view.cy = cy;
+            self.view.cx = drag.cx - dx / zoom;
+            self.view.cy = drag.cy - dy / zoom;
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
@@ -3615,22 +3566,6 @@ impl App {
         if self.drag.take().is_some() {
             unsafe {
                 let _ = ReleaseCapture();
-            }
-            let (vw, vh) = self.content();
-            let mut target = View {
-                zoom: self.view.zoom,
-                cx: self.view.cx,
-                cy: self.view.cy,
-            };
-            target.clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
-            if (target.cx - self.view.cx).abs() > 0.5 || (target.cy - self.view.cy).abs() > 0.5 {
-                self.settle = Some((
-                    self.view.cx,
-                    self.view.cy,
-                    target.cx,
-                    target.cy,
-                    Instant::now(),
-                ));
             }
             if std::env::var_os("MICASA_ANIMLOG").is_some() {
                 let (sx, sy) = drag_start.unwrap_or((0.0, 0.0));
@@ -3986,8 +3921,6 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
             with_app(|app| {
                 let (w, h) = app.client();
                 let _ = app.renderer.resize(w as u32, h as u32);
-                let (vw, vh) = app.content();
-                app.view.clamp(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
                 app.film.center_pending = true;
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -4263,8 +4196,7 @@ fn on_key(app: &mut App, vk: u16) {
             app.show_zoom_hint();
         }
         0x31 => {
-            let (vw, vh) = app.content();
-            app.view.set_zoom_centered(1.0, app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
+            app.view.set_zoom_centered(1.0, app.image_dims.0, app.image_dims.1);
             app.zoom_target = 1.0;
             app.show_zoom_hint();
         }

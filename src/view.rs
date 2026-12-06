@@ -4,8 +4,8 @@
 //! - `zoom`  屏幕 DIP / 图像像素
 //! - `cx,cy` 视口中心对应的图像坐标
 //!
-//! 用"中心点"而不是"左上角偏移"来表示位置，夹紧逻辑会简单很多：
-//! 图片比视口大时限制中心点范围；比视口小时保持当前位置，不强制居中。
+//! 用"中心点"而不是"左上角偏移"来表示位置。位置完全由缩放锚点和拖动决定，
+//! 不做自动夹紧或归中；只有打开、fit（0）和模式切换会显式居中。
 
 #[derive(Clone, Copy, Debug)]
 pub struct View {
@@ -69,39 +69,10 @@ impl View {
         self.cy = ih * 0.5;
     }
 
-    pub fn set_zoom_centered(&mut self, zoom: f64, iw: f64, ih: f64, vw: f64, vh: f64) {
+    pub fn set_zoom_centered(&mut self, zoom: f64, iw: f64, ih: f64) {
         self.zoom = zoom;
         self.cx = iw * 0.5;
         self.cy = ih * 0.5;
-        self.clamp(iw, ih, vw, vh);
-    }
-
-    /// 图片大于视口时不留空白；小于视口时保持当前位置，不强制归中。
-    ///
-    /// 归中只在打开、fit（0）和模式切换时明确执行。缩放过程中把图往中心拉
-    /// 会让缩小手感变成“被吸回去”，所以这里只夹紧需要留白的轴。
-    pub fn clamp(&mut self, iw: f64, ih: f64, vw: f64, vh: f64) {
-        let half_w = vw * 0.5 / self.zoom;
-        let half_h = vh * 0.5 / self.zoom;
-
-        if iw * self.zoom > vw {
-            self.cx = self.cx.clamp(half_w, iw - half_w);
-        }
-        if ih * self.zoom > vh {
-            self.cy = self.cy.clamp(half_h, ih - half_h);
-        }
-    }
-
-    /// 硬夹紧：只处理大图边界，不改变小图位置。用于动画终点的目标计算。
-    pub fn snap(&mut self, iw: f64, ih: f64, vw: f64, vh: f64) {
-        let half_w = vw * 0.5 / self.zoom;
-        let half_h = vh * 0.5 / self.zoom;
-        if iw * self.zoom > vw {
-            self.cx = self.cx.clamp(half_w, iw - half_w);
-        }
-        if ih * self.zoom > vh {
-            self.cy = self.cy.clamp(half_h, ih - half_h);
-        }
     }
 
     /// 图片在视口里的矩形（左上角 + 宽高），屏幕坐标，相对视口
