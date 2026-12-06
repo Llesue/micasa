@@ -493,8 +493,8 @@ fn decode_preview(
             preview: true,
             width: tw,
             height: th,
-            disp_w: dw,
-            disp_h: dh,
+            disp_w: if orientation >= 5 { sh } else { sw },
+            disp_h: if orientation >= 5 { sw } else { sh },
             full_side: sw.max(sh),
             pixels: buf,
         })
@@ -540,7 +540,7 @@ fn decode_one(
                 if t.GetClosestSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
                     // 如果返回的尺寸比请求大很多（JPEG 只会给 1/1、1/2、1/4、1/8），
                     // 往下问一档，避免为了接近 2880 而解全尺寸
-                    if w > tw + tw / 2 {
+                    if !refine && w > tw + tw / 2 {
                         let (mut w2, mut h2) = (tw * 3 / 4, th * 3 / 4);
                         if t.GetClosestSize(&mut w2, &mut h2).is_ok()
                             && w2 > 0
@@ -580,8 +580,8 @@ fn decode_one(
                             preview: false,
                             width: dw,
                             height: dh,
-                            disp_w: dw,
-                            disp_h: dh,
+                            disp_w: if orientation >= 5 { sh } else { sw },
+                            disp_h: if orientation >= 5 { sw } else { sh },
                             full_side: sw.max(sh),
                             pixels: buf,
                         });
@@ -597,7 +597,7 @@ fn decode_one(
                 let mut fmt = GUID_WICPixelFormat32bppCMYK;
                 if t.GetClosestSize(&mut w, &mut h).is_ok()
                     && {
-                        if w > tw + tw / 2 {
+                        if !refine && w > tw + tw / 2 {
                             let (mut w2, mut h2) = (tw * 3 / 4, th * 3 / 4);
                             if t.GetClosestSize(&mut w2, &mut h2).is_ok() && w2 > 0 && w2 < w {
                                 w = w2;
@@ -642,8 +642,8 @@ fn decode_one(
                                     preview: false,
                                     width: dw,
                                     height: dh,
-                                    disp_w: dw,
-                                    disp_h: dh,
+                                    disp_w: if orientation >= 5 { sh } else { sw },
+                                    disp_h: if orientation >= 5 { sw } else { sh },
                                     full_side: sw.max(sh),
                                     pixels: buf,
                                 });
@@ -729,8 +729,8 @@ fn decode_one(
             preview: false,
             width: dw,
             height: dh,
-            disp_w: dw,
-            disp_h: dh,
+            disp_w: if orientation >= 5 { sh } else { sw },
+            disp_h: if orientation >= 5 { sw } else { sh },
             full_side: sw.max(sh),
             pixels: buf,
         })

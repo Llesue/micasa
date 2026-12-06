@@ -381,25 +381,8 @@ impl App {
         let first = self.frame.is_none();
         let was_preview = self.frame.as_ref().map(|f| f.is_preview).unwrap_or(false);
 
-        let disp = if frame.preview {
-            (frame.disp_w as f64, frame.disp_h as f64)
-        } else {
-            (frame.width as f64, frame.height as f64)
-        };
-
-        // 同一张图换了分辨率（缩略图 -> 主图，或精修）：显示尺寸要守恒
-        if !first && (frame.refine || was_preview) {
-            let old = self.image_dims;
-            if old.0 > 0.0 && old.1 > 0.0 {
-                let k = disp.0 / old.0;
-                if k.is_finite() && k > 0.0 {
-                    self.view.zoom /= k;
-                    self.zoom_target /= k;
-                    self.view.cx *= k;
-                    self.view.cy *= k;
-                }
-            }
-        }
+        // 布局永远按原图尺寸，位图只是这个矩形里的内容
+        let disp = (frame.disp_w as f64, frame.disp_h as f64);
 
         if !first {
             if frame.refine {
@@ -456,6 +439,10 @@ impl App {
                     }
                     if std::env::var_os("MICASA_TOGGLE_DELAY").is_some() && self.toggle_at.is_none() {
                         self.toggle_at = Some(Instant::now() + Duration::from_millis(1500));
+                    }
+                    if std::env::var_os("MICASA_ZOOM100").is_some() {
+                        self.zoom_target = 1.0;
+                        self.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
                     }
                     if self.zoom_test {
                         // 调试：自动放大到 4 倍，触发精修
@@ -1070,8 +1057,12 @@ impl App {
                 // 预览帧只是占位，不要为它触发精修，否则会和主图解码打架
                 if !loaded.is_preview {
                     let (vw, vh) = self.client();
-                    let want =
+                    let mut want =
                         ((vw.max(vh) as f64) * self.view.zoom * 1.2).min(8192.0) as u32;
+                    // 100% 及以上必须是原图，否则用户看到的是放大后的低清位图
+                    if self.view.zoom >= 1.0 {
+                        want = loaded.full_side.min(8192);
+                    }
                     let decoded = loaded.width.max(loaded.height);
                     // 已经解到原图尺寸就不再请求，否则小图会被反复重解
                     if want <= loaded.full_side
