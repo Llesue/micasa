@@ -67,7 +67,20 @@ micasa.exe "D:\Photos\example.jpg"
 
 配置保存在 `%APPDATA%\micasa\settings.ini`。如果 exe 同目录存在 `micasa.ini`，会优先使用它（便携模式）。
 
-WebP / HEIC / AVIF 需要系统扩展（WebP Image Extension、HEIF Image Extensions）。缺少扩展时程序会给出提示。
+WebP / HEIC / AVIF 需要系统扩展。缺少扩展时程序会给出安装提示和按钮。
+
+**WebP**
+
+- 打开 Microsoft Store 搜索 **WebP Image Extension**（发布者 Microsoft）
+- 或直接访问 <https://apps.microsoft.com/detail/9PG2DK419DRG>
+- 命令行：`winget install --id 9PG2DK419DRG --source msstore`
+- 安装后重启 micasa，再打开 WebP
+
+**HEIC / AVIF**
+
+- HEIC：安装 **HEIF Image Extensions**（通常还需要 HEVC 扩展）
+- AVIF：安装 **AV1 Video Extension** / 相关图像扩展
+- 同样需要重启 micasa
 
 ## 构建
 

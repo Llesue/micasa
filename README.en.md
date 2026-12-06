@@ -67,7 +67,20 @@ Click the gear in the top-right corner. Changes apply immediately:
 
 Settings are stored in `%APPDATA%\micasa\settings.ini`. A `micasa.ini` next to the exe takes priority (portable mode).
 
-WebP / HEIC / AVIF require the system extensions (WebP Image Extension, HEIF Image Extensions). The app shows a hint when a codec is missing.
+WebP / HEIC / AVIF require system extensions. The app shows an install prompt with a Store button when a codec is missing.
+
+**WebP**
+
+- Search for **WebP Image Extension** (Microsoft) in the Microsoft Store
+- Or open <https://apps.microsoft.com/detail/9PG2DK419DRG>
+- Or run `winget install --id 9PG2DK419DRG --source msstore`
+- Restart micasa after installing
+
+**HEIC / AVIF**
+
+- HEIC: install **HEIF Image Extensions** (and usually the HEVC extension)
+- AVIF: install **AV1 Video Extension** or the relevant image extension
+- Restart micasa afterwards
 
 ## Build
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use windows::core::Result;
+use windows::core::{w, PCWSTR, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -13,10 +13,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_F11, VK_LEFT, VK_RIGHT, VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetForegroundWindow, IsIconic, PostQuitMessage, SendMessageW, SetCursor,
-    SetTimer, SetWindowPos, ShowCursor,
+    SetTimer, SetWindowPos, ShowCursor, SW_SHOWNORMAL,
     HTCAPTION, HTCLIENT, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
     HTTOPLEFT, HTTOPRIGHT,
     HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
@@ -222,6 +222,8 @@ struct App {
     details_show_gps: bool,
     hist_bmp: Option<Bitmap>,
     gif: Option<GifPlayback>,
+    webp_missing: bool,
+    codec_btn: Option<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F>,
     last_title_click: Option<(Instant, f32, f32)>,
     dbl_test: Option<(Instant, u8)>,
     anim_logged: u8,
@@ -340,6 +342,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         details_show_gps: false,
         hist_bmp: None,
         gif: None,
+        webp_missing: false,
+        codec_btn: None,
         last_title_click: None,
         dbl_test: std::env::var_os("MICASA_DBLTEST").map(|_| (Instant::now(), 0)),
         anim_logged: 0,
@@ -522,6 +526,8 @@ impl App {
         self.details_gps_hit = None;
         self.hist_bmp = None;
         self.gif = None;
+        self.webp_missing = false;
+        self.codec_btn = None;
         self.appear = 0.0;
         self.last_input = Instant::now();
         self.overlay_alpha = 1.0;
@@ -685,6 +691,8 @@ impl App {
                     self.ensure_details();
                 }
                 self.error = None;
+                self.webp_missing = false;
+                self.codec_btn = None;
                 crate::log::line("uploaded");
                 if self.start_in_window && !self.toggled_once {
                     self.toggled_once = true;
@@ -929,6 +937,18 @@ impl App {
         }
     }
 
+    fn open_webp_store(&mut self) {
+        let store = "ms-windows-store://pdp/?ProductId=9PG2DK419DRG";
+        let ok = shell_open(store);
+        if !ok {
+            let web = "https://apps.microsoft.com/detail/9PG2DK419DRG";
+            let _ = shell_open(web);
+            log::line("store link fallback to web");
+        } else {
+            log::line("store link opened");
+        }
+    }
+
     fn toggle_details(&mut self) {
         self.set_details(!self.details_open);
     }
@@ -951,6 +971,8 @@ impl App {
         self.details_gps_hit = None;
         self.hist_bmp = None;
         self.gif = None;
+        self.webp_missing = false;
+        self.codec_btn = None;
         let (vw, vh) = self.content();
         if self.frame.is_some() {
             if was_fit {
@@ -1286,30 +1308,88 @@ impl App {
             );
         }
 
+        self.codec_btn = None;
         if let Some(err) = &self.error {
-            let card_w = 420.0_f32.min(cw - 80.0);
-            let card_h = 92.0;
-            let card = rect((cw - card_w) * 0.5, (ch - card_h) * 0.5, card_w, card_h);
-            self.renderer.fill_round(card, 12.0, Color::rgba(28, 28, 32, 0.92));
-            self.renderer.stroke_round(card, 12.0, Color::rgba(255, 255, 255, 0.10), 1.0);
-            self.renderer
-                .text(
-                    err,
-                    rect(card.left, card.top + 24.0, card_w, 20.0),
-                    13.0,
-                    Color::rgba(255, 255, 255, 0.88),
-                    Align::Center,
-                )
-                .ok();
-            self.renderer
-                .text(
-                    "按 Esc 关闭",
-                    rect(card.left, card.top + 54.0, card_w, 18.0),
-                    12.0,
-                    Color::rgba(255, 255, 255, 0.45),
-                    Align::Center,
-                )
-                .ok();
+            if self.webp_missing {
+                let card_w = 560.0_f32.min(cw - 80.0);
+                let card_h = 164.0;
+                let card = rect((cw - card_w) * 0.5, (ch - card_h) * 0.5, card_w, card_h);
+                self.renderer.fill_round(card, 12.0, Color::rgba(28, 28, 32, 0.94));
+                self.renderer.stroke_round(card, 12.0, Color::rgba(255, 255, 255, 0.10), 1.0);
+                self.renderer
+                    .text(
+                        "需要安装 WebP Image Extension",
+                        rect(card.left, card.top + 18.0, card_w, 22.0),
+                        14.0,
+                        Color::rgba(255, 255, 255, 0.92),
+                        Align::Center,
+                    )
+                    .ok();
+                self.renderer
+                    .text(
+                        "安装后请重启 micasa，再打开图片",
+                        rect(card.left, card.top + 44.0, card_w, 18.0),
+                        11.5,
+                        Color::rgba(255, 255, 255, 0.52),
+                        Align::Center,
+                    )
+                    .ok();
+                let btn = rect(card.left + (card_w - 236.0) * 0.5, card.top + 70.0, 236.0, 32.0);
+                self.renderer.fill_round(btn, 8.0, Color::rgba(255, 255, 255, 0.92));
+                self.renderer
+                    .text(
+                        "打开 Microsoft Store",
+                        rect(btn.left, btn.top, btn.right - btn.left, btn.bottom - btn.top),
+                        12.0,
+                        Color::rgba(20, 20, 23, 0.92),
+                        Align::Center,
+                    )
+                    .ok();
+                self.renderer
+                    .text(
+                        "ms-windows-store://pdp/?ProductId=9PG2DK419DRG",
+                        rect(card.left, card.top + 108.0, card_w, 16.0),
+                        9.5,
+                        Color::rgba(255, 255, 255, 0.40),
+                        Align::Center,
+                    )
+                    .ok();
+                self.renderer
+                    .text(
+                        "按 Esc 关闭",
+                        rect(card.left, card.top + 134.0, card_w, 18.0),
+                        11.0,
+                        Color::rgba(255, 255, 255, 0.42),
+                        Align::Center,
+                    )
+                    .ok();
+                self.codec_btn = Some(btn);
+                let _ = err;
+            } else {
+                let card_w = 420.0_f32.min(cw - 80.0);
+                let card_h = 92.0;
+                let card = rect((cw - card_w) * 0.5, (ch - card_h) * 0.5, card_w, card_h);
+                self.renderer.fill_round(card, 12.0, Color::rgba(28, 28, 32, 0.92));
+                self.renderer.stroke_round(card, 12.0, Color::rgba(255, 255, 255, 0.10), 1.0);
+                self.renderer
+                    .text(
+                        err,
+                        rect(card.left, card.top + 24.0, card_w, 20.0),
+                        13.0,
+                        Color::rgba(255, 255, 255, 0.88),
+                        Align::Center,
+                    )
+                    .ok();
+                self.renderer
+                    .text(
+                        "按 Esc 关闭",
+                        rect(card.left, card.top + 54.0, card_w, 18.0),
+                        12.0,
+                        Color::rgba(255, 255, 255, 0.45),
+                        Align::Center,
+                    )
+                    .ok();
+            }
         }
 
         let ui_settings = &self.settings;
@@ -2248,6 +2328,21 @@ impl App {
             }
             return;
         }
+        if let Some(btn) = self.codec_btn {
+            if rect_contains(btn, x, y) {
+                unsafe {
+                    if let Ok(h) =
+                        windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                            None,
+                            windows::Win32::UI::WindowsAndMessaging::IDC_HAND,
+                        )
+                    {
+                        SetCursor(Some(h));
+                    }
+                }
+                return;
+            }
+        }
         if self.details_open {
             let (cw, _) = self.client();
             let px = cw - self.details_width_for(cw);
@@ -2458,6 +2553,13 @@ impl App {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
             return;
+        }
+        if let Some(btn) = self.codec_btn {
+            if rect_contains(btn, x, y) {
+                self.open_webp_store();
+                self.modal_click_swallow = true;
+                return;
+            }
         }
         if self.details_open {
             let (cw, _) = self.client();
@@ -2750,6 +2852,21 @@ fn histogram(pixels: &[u8]) -> Vec<u32> {
     h
 }
 
+fn shell_open(uri: &str) -> bool {
+    let wide: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
+    let r = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    (r.0 as isize) > 32
+}
+
 fn truncate(s: &str, max: usize) -> String {
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -2914,7 +3031,21 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                         Event::Error { gen, message } => {
                             crate::log::line(&format!("decode error gen={gen}: {message}"));
                             if gen == app.gen {
-                                app.error = Some(message);
+                                let webp = app
+                                    .path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| e.eq_ignore_ascii_case("webp"))
+                                    .unwrap_or(false)
+                                    && (message.contains("0x88982F50")
+                                        || message.contains("0x88982F8B"));
+                                if webp {
+                                    app.webp_missing = true;
+                                    app.error =
+                                        Some("需要安装 WebP Image Extension".into());
+                                } else {
+                                    app.error = Some(message);
+                                }
                                 app.load_mark = LoadMark::Failed;
                                 unsafe {
                                     let _ = InvalidateRect(Some(app.hwnd), None, false);
@@ -3076,6 +3207,10 @@ fn on_key(app: &mut App, vk: u16) {
     }
     if vk == 0x49 {
         app.toggle_details();
+        return;
+    }
+    if vk == VK_ESCAPE.0 && app.webp_missing {
+        app.begin_close();
         return;
     }
     if vk == VK_ESCAPE.0 && app.details_open {
