@@ -1,0 +1,6 @@
+/target
+*.pdb
+*.ilk
+*.exe
+.DS_Store
+/notes

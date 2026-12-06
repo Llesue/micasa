@@ -1,0 +1,470 @@
+//! D3D11 + DXGI + Direct2D + DirectWrite 的最小渲染器。
+//!
+//! 只做三件事：画一张位图、画矩形/圆角矩形/线、画文字。
+//! 不追求通用，够这个程序用就行。
+
+use windows::core::Result;
+use windows::Foundation::Numerics::{Matrix3x2, Vector2};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1DeviceContext, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1Factory1, ID2D1SolidColorBrush,
+    D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
+    D2D1_COLOR_SPACE_SRGB,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,     D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
+    DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, DXGI_PRESENT, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+use windows::Win32::Graphics::Imaging::{
+    IWICImagingFactory, CLSID_WICImagingFactory, GUID_ContainerFormatPng,
+    GUID_WICPixelFormat32bppBGRA, WICBitmapEncoderNoCache,
+};
+use windows::Win32::Foundation::GENERIC_WRITE;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+
+
+#[derive(Clone, Copy)]
+pub struct Color(pub f32, pub f32, pub f32, pub f32);
+
+impl Color {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
+    }
+    pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Self {
+        Self(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a)
+    }
+    const fn d2d(self) -> D2D1_COLOR_F {
+        D2D1_COLOR_F { r: self.0, g: self.1, b: self.2, a: self.3 }
+    }
+}
+
+pub const BG: Color = Color::rgb(20, 20, 22);
+pub const WHITE: Color = Color::rgb(255, 255, 255);
+
+pub struct Renderer {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    swap: IDXGISwapChain1,
+    d2d: ID2D1DeviceContext,
+    d2d_factory: ID2D1Factory1,
+    dwrite: IDWriteFactory,
+    text_small: IDWriteTextFormat,
+    brushes: Vec<(D2D1_COLOR_F, ID2D1SolidColorBrush)>,
+    wic: IWICImagingFactory,
+    width: u32,
+    height: u32,
+    pub snapshot: Option<String>,
+}
+
+pub struct Bitmap(pub windows::Win32::Graphics::Direct2D::ID2D1Bitmap1);
+
+impl Renderer {
+    pub fn new(hwnd: HWND, width: u32, height: u32) -> Result<Self> {
+        unsafe {
+            let mut device = None;
+            let mut context = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+            crate::log::line("d3d11 device ok");
+            let device = device.unwrap();
+            let context = context.unwrap();
+
+            let dxgi_device: IDXGIDevice = windows::core::Interface::cast(&device)?;
+            let adapter = dxgi_device.GetAdapter()?;
+            let factory: IDXGIFactory2 = adapter.GetParent()?;
+
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: 0,
+            };
+            let swap = factory
+                .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
+                .map_err(|e| {
+                    crate::log::line(&format!("swapchain FAIL {e}"));
+                    e
+                })?;
+            crate::log::line("swapchain ok");
+
+            let d2d_factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
+            let d2d = d2d_device.CreateDeviceContext(Default::default())?;
+            crate::log::line("d2d ok");
+            d2d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let text_small = make_format(&dwrite, 13.0)?;
+
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            crate::log::line("wic ok");
+
+            Ok(Self {
+                device,
+                context,
+                swap,
+                d2d,
+                d2d_factory,
+                dwrite,
+                text_small,
+                brushes: Vec::new(),
+                wic,
+                width,
+                height,
+                snapshot: None,
+            })
+        }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        if width == 0 || height == 0 || (width == self.width && height == self.height) {
+            return Ok(());
+        }
+        unsafe {
+            self.d2d.SetTarget(None);
+            self.swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+        }
+        self.width = width;
+        self.height = height;
+        Ok(())
+    }
+
+    pub fn begin(&mut self) -> Result<()> {
+        unsafe {
+            let surface: IDXGISurface = self.swap.GetBuffer(0)?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let target = self.d2d.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+            self.d2d.SetTarget(&target);
+            self.d2d.BeginDraw();
+            self.d2d.Clear(Some(&BG.d2d()));
+            let ident = Matrix3x2::identity();
+            self.d2d.SetTransform(&ident);
+        }
+        Ok(())
+    }
+
+    pub fn end(&mut self) -> Result<()> {
+        unsafe {
+            self.d2d.EndDraw(None, None)?;
+            if let Some(path) = self.snapshot.take() {
+                if let Err(e) = self.save_png(&path) {
+                    crate::log::line(&format!("snapshot FAIL {e}"));
+                } else {
+                    crate::log::line(&format!("snapshot ok {path}"));
+                }
+            }
+            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+        }
+        Ok(())
+    }
+
+    fn save_png(&mut self, path: &str) -> Result<()> {
+        unsafe {
+            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            back.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            desc.MiscFlags = 0;
+            let mut staging = None;
+            self.device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+            let staging = staging.unwrap();
+            self.context.CopyResource(&staging, &back);
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+
+            let w = desc.Width;
+            let h = desc.Height;
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            let src = mapped.pData as *const u8;
+            for y in 0..h as usize {
+                std::ptr::copy_nonoverlapping(
+                    src.add(y * mapped.RowPitch as usize),
+                    buf.as_mut_ptr().add(y * w as usize * 4),
+                    w as usize * 4,
+                );
+            }
+            self.context.Unmap(&staging, 0);
+
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let stream = self.wic.CreateStream()?;
+            stream.InitializeFromFilename(
+                windows::core::PCWSTR(wide.as_ptr()),
+                GENERIC_WRITE.0,
+            )?;
+            let encoder = self
+                .wic
+                .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let mut frame = None;
+            encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+            let frame = frame.unwrap();
+            frame.Initialize(None)?;
+            frame.SetSize(w, h)?;
+            let mut fmt = GUID_WICPixelFormat32bppBGRA;
+            frame.SetPixelFormat(&mut fmt)?;
+            frame.WritePixels(h, w * 4, &buf)?;
+            frame.Commit()?;
+            encoder.Commit()?;
+        }
+        Ok(())
+    }
+
+    fn brush(&mut self, color: Color) -> Result<ID2D1SolidColorBrush> {
+        let c = color.d2d();
+        if let Some((_, b)) = self
+            .brushes
+            .iter()
+            .find(|(k, _)| k.r == c.r && k.g == c.g && k.b == c.b && k.a == c.a)
+        {
+            return Ok(b.clone());
+        }
+        unsafe {
+            let b = self.d2d.CreateSolidColorBrush(&c, None)?;
+            self.brushes.push((c, b.clone()));
+            Ok(b)
+        }
+    }
+
+    pub fn fill(&mut self, rect: D2D_RECT_F, color: Color) {
+        let Ok(b) = self.brush(color) else { return };
+        unsafe {
+            self.d2d.FillRectangle(&rect, &b);
+        }
+    }
+
+    pub fn fill_round(&mut self, rect: D2D_RECT_F, radius: f32, color: Color) {
+        let Ok(b) = self.brush(color) else { return };
+        let rr = D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius };
+        unsafe {
+            self.d2d.FillRoundedRectangle(&rr, &b);
+        }
+    }
+
+    pub fn stroke_round(&mut self, rect: D2D_RECT_F, radius: f32, color: Color, width: f32) {
+        let Ok(b) = self.brush(color) else { return };
+        let rr = D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius };
+        unsafe {
+            self.d2d.DrawRoundedRectangle(&rr, &b, width, None);
+        }
+    }
+
+    /// 纵向渐变填充，用来做顶部的压暗遮罩
+    pub fn fill_vgradient(&mut self, rect: D2D_RECT_F, top: Color, bottom: Color) {
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: top.d2d() },
+                D2D1_GRADIENT_STOP { position: 1.0, color: bottom.d2d() },
+            ];
+            let Ok(collection) = self.d2d.CreateGradientStopCollection(
+                &stops,
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                D2D1_EXTEND_MODE_CLAMP,
+                D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
+            ) else {
+                return;
+            };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { x: rect.left, y: rect.top },
+                endPoint: Vector2 { x: rect.left, y: rect.bottom },
+            };
+            let Ok(brush) = self.d2d.CreateLinearGradientBrush(&props, None, &collection) else {
+                return;
+            };
+            self.d2d.FillRectangle(&rect, &brush);
+        }
+    }
+
+    pub fn line(&mut self, p0: Vector2, p1: Vector2, color: Color, width: f32) {
+        let Ok(b) = self.brush(color) else { return };
+        unsafe {
+            self.d2d.DrawLine(p0, p1, &b, width, None);
+        }
+    }
+
+    pub fn image(&mut self, bmp: &Bitmap, dst: D2D_RECT_F, opacity: f32) {
+        unsafe {
+            self.d2d.DrawBitmap(
+                &bmp.0,
+                Some(&dst),
+                opacity,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            );
+        }
+    }
+
+    pub fn text(
+        &mut self,
+        text: &str,
+        rect: D2D_RECT_F,
+        size: f32,
+        color: Color,
+        align: Align,
+    ) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let format = if (size - 13.0).abs() < 0.01 {
+            self.text_small.clone()
+        } else {
+            unsafe { make_format(&self.dwrite, size)? }
+        };
+        unsafe {
+            format.SetTextAlignment(match align {
+                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let layout = self.dwrite.CreateTextLayout(
+                &wide,
+                &format,
+                (rect.right - rect.left).max(1.0),
+                (rect.bottom - rect.top).max(1.0),
+            )?;
+            let b = self.brush(color)?;
+            self.d2d.DrawTextLayout(
+                Vector2 { x: rect.left, y: rect.top },
+                &layout,
+                &b,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+        Ok(())
+    }
+
+    /// 上传一帧 RGBA（预乘 BGRA）到 GPU
+    pub fn upload(&mut self, width: u32, height: u32, pixels: &[u8]) -> Result<Bitmap> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: Default::default(),
+            ..Default::default()
+        };
+        unsafe {
+            let bmp = self.d2d.CreateBitmap(
+                D2D_SIZE_U { width, height },
+                Some(pixels.as_ptr() as _),
+                width * 4,
+                &props,
+            )?;
+            Ok(Bitmap(bmp))
+        }
+    }
+
+    /// 独立的小位图（背景模糊图），不依赖 app 的纹理生命周期
+    pub fn upload_backdrop(&mut self, width: u32, height: u32, pixels: &[u8]) -> Result<Bitmap> {
+        self.upload(width, height, pixels)
+    }
+
+    pub fn wic(&self) -> &IWICImagingFactory {
+        &self.wic
+    }
+
+    pub fn d2d_factory(&self) -> &ID2D1Factory1 {
+        &self.d2d_factory
+    }
+
+}
+
+#[derive(Clone, Copy)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+fn make_format(dwrite: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let fmt = dwrite.CreateTextFormat(
+            windows::core::w!("Segoe UI"),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            windows::core::w!("zh-CN"),
+        )?;
+        let _ = DWRITE_MEASURING_MODE_NATURAL;
+        Ok(fmt)
+    }
+}
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+pub fn client_rect(hwnd: HWND) -> RECT {
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+    }
+    rc
+}

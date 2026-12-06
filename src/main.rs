@@ -1,0 +1,38 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod backdrop;
+mod decode;
+mod files;
+mod log;
+mod render;
+mod rotate;
+mod view;
+mod window;
+
+use std::path::PathBuf;
+
+fn main() {
+    // 每个显示器独立 DPI，避免系统位图拉伸导致的模糊
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
+
+    log::init();
+    let path = std::env::args_os().nth(1).map(PathBuf::from);
+    if path.is_none() {
+        // 没有参数就退出：这个程序没有主界面
+        std::process::exit(0);
+    }
+
+    if let Err(err) = app::run(path.unwrap()) {
+        log::line(&format!("FATAL: {err}"));
+        if std::env::var_os("MICASA_QUIET").is_none() {
+            let text = format!("micasa 启动失败\n\n{err}");
+            window::message_box(&text);
+        }
+        std::process::exit(1);
+    }
+}
