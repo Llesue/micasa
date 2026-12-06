@@ -97,7 +97,7 @@ impl Default for Settings {
         Self {
             alpha_bg: AlphaBg::None,
             image_anim: ImageAnim::System,
-            formats: [true; FORMAT_GROUPS.len()],
+            formats: default_formats(),
             overlay_idle: OverlayIdle::S2_5,
             wheel: WheelMode::Zoom,
             wrap: false,
@@ -107,6 +107,18 @@ impl Default for Settings {
             fs_bg: FullscreenBg::Backdrop,
         }
     }
+}
+
+/// WebP / HEIC / AVIF 都依赖系统扩展，默认不勾选；
+/// 用户显式打开这些文件仍然可以查看，只是不参与文件夹浏览。
+fn default_formats() -> [bool; FORMAT_GROUPS.len()] {
+    let mut formats = [true; FORMAT_GROUPS.len()];
+    for (i, group) in FORMAT_GROUPS.iter().enumerate() {
+        if matches!(group.key, "webp" | "heic" | "avif") {
+            formats[i] = false;
+        }
+    }
+    formats
 }
 
 impl ImageAnim {
@@ -211,6 +223,21 @@ impl Settings {
             }
             migrated = true;
         }
+        if version < 4 {
+            // 依赖扩展的格式改成默认关闭
+            for (i, group) in FORMAT_GROUPS.iter().enumerate() {
+                if matches!(group.key, "webp" | "heic" | "avif") {
+                    s.formats[i] = false;
+                }
+            }
+            if !s.formats.iter().any(|v| *v) {
+                if let Some(i) = FORMAT_GROUPS.iter().position(|g| g.key == "jpeg") {
+                    s.formats[i] = true;
+                }
+            }
+            crate::log::line("settings migrate: disable extension formats");
+            migrated = true;
+        }
         if migrated {
             s.save();
         }
@@ -222,7 +249,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=3\n");
+        let mut out = String::from("# micasa settings\nversion=4\n");
         out.push_str(&format!("alpha_bg={}\n", match self.alpha_bg {
             AlphaBg::None => "none",
             AlphaBg::CheckerLight => "checker_light",

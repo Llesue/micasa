@@ -58,7 +58,7 @@ Click the gear in the top-right corner. Changes apply immediately:
 |---|---|
 | Transparent background | None / light checker / dark checker / solid black / solid white |
 | Image animations | Follow system / on / off (only open, close and paging; preview→main and refine crossfades stay) |
-| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / WebP / HEIC / AVIF / ICO / JPEG XR / DDS / SVG |
+| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG (WebP / HEIC / AVIF need system extensions and are off by default) |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
 | Wheel action | Zoom / paging |
 | Wrap navigation | On / off |

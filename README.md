@@ -58,7 +58,7 @@ micasa.exe "D:\Photos\example.jpg"
 |---|---|
 | 透明图片背景 | 无 / 白色棋盘 / 黑色棋盘 / 纯黑 / 纯白 |
 | 图像动画 | 跟随系统 / 开启 / 关闭（只影响打开、关闭、翻页；预览帧→主图和精修淡入保留） |
-| 默认浏览格式 | JPEG / PNG / GIF / BMP / TIFF / WebP / HEIC / AVIF / ICO / JPEG XR / DDS / SVG |
+| 默认浏览格式 | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG（WebP / HEIC / AVIF 需要系统扩展，默认关闭） |
 | 工具栏自动隐藏 | 1 秒 / 2.5 秒 / 5 秒 / 从不 |
 | 滚轮行为 | 缩放 / 翻页 |
 | 首尾循环 | 开 / 关 |
