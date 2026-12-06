@@ -337,6 +337,8 @@ fn codec_hint(path: &std::path::Path, message: String) -> String {
         "webp" => format!("{message}（需要 WebP Image Extension）"),
         "heic" | "heif" => format!("{message}（需要 HEIF Image Extensions）"),
         "avif" => format!("{message}（需要 AVIF / AV1 扩展）"),
+        "psd" | "psb" => format!("{message}（PSD 暂不支持，请导出为 PNG 或 TIFF）"),
+        "jxl" => format!("{message}（需要 JPEG XL 扩展）"),
         _ => message,
     }
 }

@@ -72,10 +72,8 @@ pub const FORMAT_GROUPS: &[FormatGroup] = &[
     FormatGroup { key: "webp", label: "WebP", exts: &["webp"] },
     FormatGroup { key: "heic", label: "HEIC", exts: &["heic", "heif"] },
     FormatGroup { key: "avif", label: "AVIF", exts: &["avif"] },
-    FormatGroup { key: "jxl", label: "JPEG XL", exts: &["jxl"] },
     FormatGroup { key: "ico", label: "ICO", exts: &["ico"] },
     FormatGroup { key: "jxr", label: "JPEG XR", exts: &["jxr", "wdp", "hdp"] },
-    FormatGroup { key: "psd", label: "PSD", exts: &["psd", "psb"] },
     FormatGroup { key: "dds", label: "DDS", exts: &["dds"] },
 ];
 
