@@ -68,6 +68,16 @@ struct Loaded {
     height: u32,
 }
 
+struct ZoomAnim {
+    z0: f64,
+    z1: f64,
+    cx0: f64,
+    cy0: f64,
+    cx1: f64,
+    cy1: f64,
+    start: Instant,
+}
+
 struct Drag {
     start: (f32, f32),
     cx: f64,
@@ -107,6 +117,7 @@ struct App {
     prev_dir: f32,
     pending_dir: f32,
     settle: Option<(f64, f64, f64, f64, Instant)>,
+    zoom_anim: Option<ZoomAnim>,
     appear: f32,
     closing: Option<Instant>,
     zoom_target: f64,
@@ -199,6 +210,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         prev_dir: 1.0,
         pending_dir: 1.0,
         settle: None,
+        zoom_anim: None,
         appear: 0.0,
         closing: None,
         zoom_target: 1.0,
@@ -573,6 +585,49 @@ impl App {
         }
     }
 
+    /// 整体插值到目标缩放：起点和终点都算好，避免中途被夹紧拉扯出现方向反转。
+    fn animate_to_zoom(&mut self, z1: f64, anchor: Option<(f64, f64)>) {
+        let (vw, vh) = self.client();
+        let (iw, ih) = self.image_dims;
+        if iw <= 0.0 || ih <= 0.0 {
+            return;
+        }
+        let fit = View::fit_zoom(iw, ih, vw as f64, vh as f64);
+        let mut cx1 = iw * 0.5;
+        let mut cy1 = ih * 0.5;
+        if let Some((ax, ay)) = anchor {
+            if (z1 - fit).abs() > 1e-4 {
+                let dx = ax - vw as f64 * 0.5;
+                let dy = ay - vh as f64 * 0.5;
+                let ix = self.view.cx + dx / self.view.zoom;
+                let iy = self.view.cy + dy / self.view.zoom;
+                cx1 = ix - dx / z1;
+                cy1 = iy - dy / z1;
+            }
+        }
+        let mut target = View { zoom: z1, cx: cx1, cy: cy1 };
+        target.snap(iw, ih, vw as f64, vh as f64);
+
+        log::line(&format!(
+            "zoom anim {:.4}->{:.4}  c ({:.0},{:.0})->({:.0},{:.0})",
+            self.view.zoom, target.zoom, self.view.cx, self.view.cy, target.cx, target.cy
+        ));
+
+        self.zoom_anim = Some(ZoomAnim {
+            z0: self.view.zoom,
+            z1: target.zoom,
+            cx0: self.view.cx,
+            cy0: self.view.cy,
+            cx1: target.cx,
+            cy1: target.cy,
+            start: Instant::now(),
+        });
+        self.zoom_target = target.zoom;
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
     fn navigate(&mut self, delta: isize) {
         if self.folder.len() < 2 {
             return;
@@ -919,8 +974,29 @@ impl App {
             }
         }
 
-        // 平滑缩放：保持锚点下的图像点不动
-        if (self.zoom_target - self.view.zoom).abs() > 0.0005 {
+        // 双击/快捷键：整体插值
+        if let Some(a) = self.zoom_anim.as_ref() {
+            let p = (now.duration_since(a.start).as_secs_f32() / 0.26).min(1.0);
+            let e = ease_out_cubic(p) as f64;
+            self.view.zoom = a.z0 + (a.z1 - a.z0) * e;
+            self.view.cx = a.cx0 + (a.cx1 - a.cx0) * e;
+            self.view.cy = a.cy0 + (a.cy1 - a.cy0) * e;
+            if p >= 1.0 {
+                self.view.zoom = a.z1;
+                self.view.cx = a.cx1;
+                self.view.cy = a.cy1;
+                self.zoom_anim = None;
+            }
+            if std::env::var_os("MICASA_ANIMLOG").is_some() {
+                log::line(&format!(
+                    "zanim {:.4} cx={:.1} cy={:.1}",
+                    self.view.zoom, self.view.cx, self.view.cy
+                ));
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        } else if (self.zoom_target - self.view.zoom).abs() > 0.0005 {
             let (vw, vh) = self.client();
             let dx = self.zoom_anchor.0 - vw as f64 * 0.5;
             let dy = self.zoom_anchor.1 - vh as f64 * 0.5;
@@ -935,8 +1011,8 @@ impl App {
                 .clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
             if std::env::var_os("MICASA_ANIMLOG").is_some() {
                 log::line(&format!(
-                    "zoomanim {:.4} -> {:.4}",
-                    self.view.zoom, self.zoom_target
+                    "zoomanim z={:.4}->{:.4} cx={:.1} cy={:.1}",
+                    self.view.zoom, self.zoom_target, self.view.cx, self.view.cy
                 ));
             }
             unsafe {
@@ -1284,16 +1360,7 @@ impl App {
         // 否则动画没结束就再双击，会被判成还在中途，又设一次 fit。
         let target_is_fit = (self.zoom_target - fit).abs() < 1e-4;
         let target = if target_is_fit { 1.0 } else { fit };
-        log::line(&format!(
-            "dblclick zoom {:.4} -> {:.4} (fit={:.4})",
-            self.view.zoom, target, fit
-        ));
-        // 交给 tick 缓动，以双击位置为锚点
-        self.zoom_target = target;
-        self.zoom_anchor = (x as f64, y as f64);
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
+        self.animate_to_zoom(target, Some((x as f64, y as f64)));
     }
 
     fn on_wheel(&mut self, screen: (i32, i32), delta: f32) {
@@ -1305,6 +1372,7 @@ impl App {
         let (vw, vh) = self.client();
         let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
         let factor = 1.1_f64.powf(delta as f64);
+        self.zoom_anim = None;
         self.zoom_target = (self.zoom_target * factor).clamp(fit * 0.5, fit * 8.0);
         self.zoom_anchor = (pt.x as f64, pt.y as f64);
         unsafe {

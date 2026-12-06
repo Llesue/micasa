@@ -42,16 +42,41 @@ impl View {
         self.clamp(iw, ih, vw, vh);
     }
 
+    /// 图片小于视口时连续归中，大于视口时不留空白。
+    ///
+    /// 不能直接 `cx = iw/2`：缩小动画跨越“等于视口”的那一刻时，
+    /// 位置会从锚点定位瞬间跳到正中，看起来就是抖一下。改成按尺寸比例
+    /// 连续地向中心靠拢。
     pub fn clamp(&mut self, iw: f64, ih: f64, vw: f64, vh: f64) {
         let half_w = vw * 0.5 / self.zoom;
         let half_h = vh * 0.5 / self.zoom;
 
+        let w_ratio = iw * self.zoom / vw;
+        if w_ratio <= 1.0 {
+            let blend = (1.0 - w_ratio).clamp(0.0, 1.0).sqrt();
+            self.cx += (iw * 0.5 - self.cx) * blend;
+        } else {
+            self.cx = self.cx.clamp(half_w, iw - half_w);
+        }
+
+        let h_ratio = ih * self.zoom / vh;
+        if h_ratio <= 1.0 {
+            let blend = (1.0 - h_ratio).clamp(0.0, 1.0).sqrt();
+            self.cy += (ih * 0.5 - self.cy) * blend;
+        } else {
+            self.cy = self.cy.clamp(half_h, ih - half_h);
+        }
+    }
+
+    /// 硬夹紧：图片小于视口时精确居中。用于动画终点的目标计算。
+    pub fn snap(&mut self, iw: f64, ih: f64, vw: f64, vh: f64) {
+        let half_w = vw * 0.5 / self.zoom;
+        let half_h = vh * 0.5 / self.zoom;
         if iw * self.zoom <= vw {
             self.cx = iw * 0.5;
         } else {
             self.cx = self.cx.clamp(half_w, iw - half_w);
         }
-
         if ih * self.zoom <= vh {
             self.cy = ih * 0.5;
         } else {
@@ -68,7 +93,4 @@ impl View {
         (x, y, w, h)
     }
 
-    pub fn is_fit(&self, iw: f64, ih: f64, vw: f64, vh: f64) -> bool {
-        (self.zoom - Self::fit_zoom(iw, ih, vw, vh)).abs() < 1e-4
-    }
 }
