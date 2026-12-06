@@ -32,13 +32,17 @@ fn main() {
     std::panic::set_hook(Box::new(|info| {
         crate::log::line(&format!("PANIC {info}"));
     }));
-    let path = std::env::args_os().nth(1).map(PathBuf::from);
-    if path.is_none() {
-        // 没有参数就退出：这个程序没有主界面
-        std::process::exit(0);
-    }
-
-    let path = path.unwrap();
+    let path = match std::env::args_os().nth(1).map(PathBuf::from) {
+        Some(path) => path,
+        None => {
+            // 没有参数时弹系统文件选择器；用设置里的语言显示对话框。
+            let _ = settings::Settings::load();
+            match window::pick_image() {
+                Some(path) => path,
+                None => return,
+            }
+        }
+    };
     let lock = window::acquire_instance_lock();
     if matches!(lock, window::LockState::Secondary) {
         // 主实例可能还在初始化，等它的窗口

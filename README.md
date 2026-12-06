@@ -12,7 +12,7 @@
 
 ## 特点
 
-- **一个 exe，约 750 KB**，无第三方 DLL、无安装包、无运行时依赖
+- **一个 exe，约 1 MB**，无第三方 DLL、无运行时依赖；另提供可选安装包（开始菜单 / 文件关联 / 卸载）
 - **打开即看**：全屏显示，桌面做模糊背景，图片居中且不铺满屏幕
 - **支持系统能解的格式**：JPEG / PNG / TIFF / BMP / GIF / WebP / HEIC 等（取决于系统解码器），自动应用 EXIF 方向
 - **SVG / SVGZ**：内置简单矢量渲染，支持 path / rect / circle / ellipse / line / polyline / polygon、viewBox、transform 和透明度；文本、渐变、滤镜不显示
@@ -26,7 +26,17 @@
 - **详情面板**：停靠右侧并挤压画面，显示 RGB 直方图、文件信息、相机/镜头/曝光参数；位置信息默认隐藏。点 ⓘ 或按 `I` 临时打开
 - **单实例**：再次打开图片会复用已有窗口
 
+## 安装
+
+运行 `MicasaSetup-0.1.0.exe`，默认安装到 `C:\Program Files\Micasa`，创建开始菜单快捷方式，可选择创建桌面快捷方式。
+
+安装包会把 Micasa 注册到“打开方式”和“默认应用”。Windows 10/11 不允许安装包静默修改默认程序；安装完成后可在“默认应用”中把 Micasa 设为默认（安装向导最后一页有入口）。
+
+卸载：Windows 设置 → 应用 → 已安装的应用 → Micasa，或开始菜单里的“卸载 Micasa”。卸载时可以选择保留 `%APPDATA%\micasa\settings.ini`。
+
 ## 使用
+
+直接双击 `micasa.exe`（不带参数）会弹出系统“打开图片”对话框。
 
 ```cmd
 micasa.exe "D:\Photos\example.jpg"
@@ -101,6 +111,14 @@ cargo build --release --target x86_64-pc-windows-msvc
 ```bash
 cargo xwin build --release --target x86_64-pc-windows-msvc
 ```
+
+安装包（可选，需要 NSIS）：
+
+```bash
+./scripts/build-installer.sh
+```
+
+产物是 `dist/MicasaSetup-<version>.exe`。
 
 ## 技术
 

@@ -12,7 +12,7 @@ The name comes from **mi casa** ("my home" in Spanish). Photos should live in yo
 
 ## Features
 
-- **One exe, ~750 KB.** No third-party DLLs, no installer, no runtime.
+- **One exe, ~1 MB.** No third-party DLLs, no runtime. An optional installer adds Start Menu shortcuts, file associations and an uninstaller.
 - **Opens instantly.** Fullscreen, blurred desktop behind the photo, image centred and not stretched to the edges.
 - **Everything the OS can decode:** JPEG / PNG / TIFF / BMP / GIF / WebP / HEIC and more, with EXIF orientation applied.
 - **SVG / SVGZ:** built-in renderer for simple vector files: path / rect / circle / ellipse / line / polyline / polygon, viewBox, transforms and opacity. Text, gradients and filters are ignored.
@@ -26,7 +26,17 @@ The name comes from **mi casa** ("my home" in Spanish). Photos should live in yo
 - **Details panel:** docks on the right and shrinks the image; shows an RGB histogram, file info, camera/lens/exposure metadata, with GPS hidden by default. Click ⓘ or press `I` to toggle.
 - **Single instance.** Opening another photo reuses the existing window.
 
+## Install
+
+Run `MicasaSetup-0.1.0.exe`. It installs to `C:\Program Files\Micasa` by default, creates a Start Menu shortcut, and optionally a desktop shortcut.
+
+The installer registers Micasa in Open with and Default Apps. Windows 10/11 does not allow an installer to change the default silently; after installation, set Micasa as the default in Default Apps (there is a shortcut on the last wizard page).
+
+Uninstall from Settings → Apps → Installed apps → Micasa, or the Uninstall Micasa shortcut in the Start Menu. You can keep `%APPDATA%\micasa\settings.ini` when uninstalling.
+
 ## Usage
+
+Double-clicking `micasa.exe` without arguments opens the system Open Image dialog.
 
 ```cmd
 micasa.exe "D:\Photos\example.jpg"
@@ -101,6 +111,14 @@ Cross-compiling from Linux works with [`cargo-xwin`](https://github.com/rust-cro
 ```bash
 cargo xwin build --release --target x86_64-pc-windows-msvc
 ```
+
+Optional installer (requires NSIS):
+
+```bash
+./scripts/build-installer.sh
+```
+
+The output is `dist/MicasaSetup-<version>.exe`.
 
 ## Under the hood
 

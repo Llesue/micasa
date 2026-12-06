@@ -20,9 +20,19 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_TEMPORARY, FILE_SHARE_MODE, OPEN_ALWAYS,
 };
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+    SHGetKnownFolderPath, FOLDERID_Pictures, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
     GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
@@ -52,6 +62,76 @@ pub fn class_name() -> PCWSTR {
 /// 进程实例句柄
 pub fn hinstance() -> HINSTANCE {
     unsafe { HINSTANCE(GetModuleHandleW(None).map(|m| m.0).unwrap_or(std::ptr::null_mut())) }
+}
+
+/// 无参数启动时弹系统文件选择器。返回 None 表示用户取消。
+pub fn pick_image() -> Option<std::path::PathBuf> {
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let initialized = hr.is_ok();
+    let picked = unsafe { pick_image_inner() };
+    if initialized {
+        unsafe { CoUninitialize() };
+    }
+    picked
+}
+
+unsafe fn pick_image_inner() -> Option<std::path::PathBuf> {
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
+
+    let mut patterns = Vec::new();
+    for group in crate::settings::FORMAT_GROUPS {
+        for ext in group.exts {
+            patterns.push(format!("*.{ext}"));
+        }
+    }
+    let pattern = patterns.join(";");
+    let title = crate::i18n::t("打开图片", "Open image");
+    let images = crate::i18n::t("图片", "Images");
+    let all = crate::i18n::t("所有文件", "All files");
+
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let images_w: Vec<u16> = images.encode_utf16().chain(std::iter::once(0)).collect();
+    let pattern_w: Vec<u16> = pattern.encode_utf16().chain(std::iter::once(0)).collect();
+    let all_w: Vec<u16> = all.encode_utf16().chain(std::iter::once(0)).collect();
+    let all_pattern_w: Vec<u16> = "*.*".encode_utf16().chain(std::iter::once(0)).collect();
+    let filters = [
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR(images_w.as_ptr()),
+            pszSpec: PCWSTR(pattern_w.as_ptr()),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR(all_w.as_ptr()),
+            pszSpec: PCWSTR(all_pattern_w.as_ptr()),
+        },
+    ];
+
+    unsafe {
+        dialog.SetFileTypes(&filters).ok()?;
+        dialog.SetFileTypeIndex(1).ok()?;
+        dialog
+            .SetOptions(
+                FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
+            )
+            .ok()?;
+        if let Ok(pictures) = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None) {
+            let item: windows::core::Result<IShellItem> =
+                SHCreateItemFromParsingName(PCWSTR(pictures.0), None);
+            if let Ok(item) = item {
+                let _ = dialog.SetFolder(&item);
+            }
+            CoTaskMemFree(Some(pictures.0 as *const _));
+        }
+        dialog.SetTitle(PCWSTR(title_w.as_ptr())).ok()?;
+        if dialog.Show(None).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as *const _));
+        path.map(std::path::PathBuf::from)
+    }
 }
 
 pub fn register_class() -> Result<()> {
