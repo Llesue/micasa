@@ -1,0 +1,352 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+
+  <!--
+    Micasa MSI. Built with WiX 3.14 on Windows:
+      candle.exe -arch x64 -ext WixUIExtension -ext WixUtilExtension ...
+      light.exe  -ext WixUIExtension -ext WixUtilExtension -cultures:en-us ...
+
+    Paths and version are passed by scripts/build-msi.ps1:
+      AppVersion, AppExe, AppIcon, LicenseRtf,
+      Readme, ReadmeEn, LicenseTxt, Notices, ReleaseNotes
+  -->
+
+  <Product Id="*"
+           Name="Micasa"
+           Language="1033"
+           Version="$(var.AppVersion)"
+           Manufacturer="Micasa"
+           UpgradeCode="5E9BFBB8-B6F9-47A3-8555-096080B389A5">
+
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Platform="x64" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Micasa is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="MicasaIcon" SourceFile="$(var.AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="MicasaIcon" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/Llesue/micasa" />
+    <Property Id="ARPCOMMENTS" Value="Micasa image viewer" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+              Value="After installation, set Micasa as the default viewer in Settings &gt; Apps &gt; Default apps." />
+
+    <!-- Windows 10/11 report VersionNT=603 for compatibility, so read the
+         real major version from the registry instead. -->
+    <Property Id="MICASA_OS_MAJOR">
+      <RegistrySearch Id="MicasaOsMajor"
+                      Root="HKLM"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="CurrentMajorVersionNumber"
+                      Type="raw"
+                      Win64="yes" />
+    </Property>
+
+    <Condition Message="Micasa requires Windows 10 or later.">
+      Installed OR MICASA_OS_MAJOR &gt;= &quot;#10&quot;
+    </Condition>
+    <Condition Message="Micasa requires 64-bit Windows.">
+      Installed OR VersionNT64
+    </Condition>
+
+    <util:CloseApplication Id="CloseMicasa"
+                           Target="micasa.exe"
+                           CloseMessage="yes"
+                           RebootPrompt="no" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="Micasa">
+          <Component Id="MainExe" Guid="*" Win64="yes">
+            <File Id="MicasaExe" Source="$(var.AppExe)" KeyPath="yes" />
+          </Component>
+
+          <Component Id="AppPaths" Guid="*" Win64="yes">
+            <RegistryValue Root="HKLM"
+                           Key="SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\micasa.exe"
+                           Type="string"
+                           Value="[INSTALLFOLDER]micasa.exe"
+                           KeyPath="yes" />
+            <RegistryValue Root="HKLM"
+                           Key="SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\micasa.exe"
+                           Name="Path"
+                           Type="string"
+                           Value="[INSTALLFOLDER]" />
+          </Component>
+
+          <Component Id="DocReadme" Guid="*" Win64="yes">
+            <File Id="ReadmeMd" Source="$(var.Readme)" KeyPath="yes" />
+          </Component>
+          <Component Id="DocReadmeEn" Guid="*" Win64="yes">
+            <File Id="ReadmeEnMd" Source="$(var.ReadmeEn)" KeyPath="yes" />
+          </Component>
+          <Component Id="DocLicense" Guid="*" Win64="yes">
+            <File Id="LicenseTxt" Source="$(var.LicenseTxt)" KeyPath="yes" />
+          </Component>
+          <Component Id="DocNotices" Guid="*" Win64="yes">
+            <File Id="ThirdPartyNotices" Source="$(var.Notices)" KeyPath="yes" />
+          </Component>
+          <Component Id="DocReleaseNotes" Guid="*" Win64="yes">
+            <File Id="ReleaseNotesMd" Source="$(var.ReleaseNotes)" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="Micasa">
+          <Component Id="StartMenuShortcuts" Guid="*">
+            <Shortcut Id="AppShortcut"
+                      Name="Micasa"
+                      Description="Micasa image viewer"
+                      Target="[INSTALLFOLDER]micasa.exe"
+                      WorkingDirectory="INSTALLFOLDER"
+                      Icon="MicasaIcon" />
+            <RemoveFolder Id="ApplicationProgramsFolder" On="uninstall" />
+            <RegistryValue Root="HKLM"
+                           Key="SOFTWARE\Micasa"
+                           Name="StartMenu"
+                           Type="integer"
+                           Value="1"
+                           KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+
+      <Directory Id="DesktopFolder">
+        <Component Id="DesktopShortcut" Guid="*">
+          <Shortcut Id="DesktopAppShortcut"
+                    Name="Micasa"
+                    Description="Micasa image viewer"
+                    Target="[INSTALLFOLDER]micasa.exe"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="MicasaIcon" />
+          <RegistryValue Root="HKLM"
+                         Key="SOFTWARE\Micasa"
+                         Name="DesktopShortcut"
+                         Type="integer"
+                         Value="1"
+                         KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Main"
+             Title="Micasa application"
+             Description="Micasa image viewer, documentation and Start Menu shortcut."
+             Level="1">
+      <ComponentRef Id="MainExe" />
+      <ComponentRef Id="AppPaths" />
+      <ComponentRef Id="StartMenuShortcuts" />
+      <ComponentRef Id="DocReadme" />
+      <ComponentRef Id="DocReadmeEn" />
+      <ComponentRef Id="DocLicense" />
+      <ComponentRef Id="DocNotices" />
+      <ComponentRef Id="DocReleaseNotes" />
+    </Feature>
+
+    <Feature Id="DesktopShortcut"
+             Title="Desktop shortcut"
+             Description="Create a Micasa shortcut on the desktop."
+             Level="2"
+             Absent="allow">
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+
+    <Feature Id="Associations"
+             Title="Image file associations"
+             Description="Add Micasa to Open with and Default Apps for common image formats. Windows still asks before changing defaults."
+             Level="1"
+             Absent="allow">
+      <ComponentGroupRef Id="Associations" />
+
+      <Feature Id="HEIF"
+               Title="HEIC / AVIF associations"
+               Description="Also register HEIC, HEIF and AVIF. Requires the system HEIF/HEVC/AV1 codecs."
+               Level="2"
+               Absent="allow">
+        <ComponentGroupRef Id="HEIF" />
+      </Feature>
+    </Feature>
+
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.DialogBmp)" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.BannerBmp)" />
+
+    <UIRef Id="WixUI_FeatureTree" />
+    <UIRef Id="WixUI_ErrorProgressText" />
+  </Product>
+
+  <Fragment>
+    <ComponentGroup Id="Associations" Directory="INSTALLFOLDER">
+      <Component Id="ProgId" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM"
+                       Key="SOFTWARE\Classes\Micasa.Image"
+                       Type="string"
+                       Value="Micasa Image"
+                       KeyPath="yes" />
+        <RegistryValue Root="HKLM"
+                       Key="SOFTWARE\Classes\Micasa.Image\DefaultIcon"
+                       Type="string"
+                       Value="[INSTALLFOLDER]micasa.exe,0" />
+        <RegistryValue Root="HKLM"
+                       Key="SOFTWARE\Classes\Micasa.Image\shell\open\command"
+                       Type="string"
+                       Value="&quot;[INSTALLFOLDER]micasa.exe&quot; &quot;%1&quot;" />
+      </Component>
+
+      <Component Id="ApplicationRegistration" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM"
+                       Key="SOFTWARE\Classes\Applications\micasa.exe"
+                       Name="FriendlyAppName"
+                       Type="string"
+                       Value="Micasa"
+                       KeyPath="yes" />
+        <RegistryValue Root="HKLM"
+                       Key="SOFTWARE\Classes\Applications\micasa.exe\DefaultIcon"
+                       Type="string"
+                       Value="[INSTALLFOLDER]micasa.exe,0" />
+        <RegistryValue Root="HKLM"
+                       Key="SOFTWARE\Classes\Applications\micasa.exe\shell\open\command"
+                       Type="string"
+                       Value="&quot;[INSTALLFOLDER]micasa.exe&quot; &quot;%1&quot;" />
+      </Component>
+
+      <Component Id="Capabilities" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM"
+                       Key="SOFTWARE\Micasa\Capabilities"
+                       Name="ApplicationName"
+                       Type="string"
+                       Value="Micasa"
+                       KeyPath="yes" />
+        <RegistryValue Root="HKLM"
+                       Key="SOFTWARE\Micasa\Capabilities"
+                       Name="ApplicationDescription"
+                       Type="string"
+                       Value="Micasa image viewer" />
+        <RegistryValue Root="HKLM"
+                       Key="SOFTWARE\Micasa\Capabilities"
+                       Name="ApplicationIcon"
+                       Type="string"
+                       Value="[INSTALLFOLDER]micasa.exe,0" />
+        <RegistryValue Root="HKLM"
+                       Key="SOFTWARE\RegisteredApplications"
+                       Name="Micasa"
+                       Type="string"
+                       Value="SOFTWARE\Micasa\Capabilities" />
+      </Component>
+
+      <Component Id="Assoc_jpg" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.jpg\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".jpg" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".jpg" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_jpeg" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.jpeg\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".jpeg" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".jpeg" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_jpe" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.jpe\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".jpe" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".jpe" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_jfif" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.jfif\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".jfif" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".jfif" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_png" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.png\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".png" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".png" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_apng" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.apng\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".apng" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".apng" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_gif" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.gif\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".gif" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".gif" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_bmp" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.bmp\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".bmp" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".bmp" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_tif" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.tif\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".tif" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".tif" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_tiff" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.tiff\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".tiff" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".tiff" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_webp" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.webp\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".webp" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".webp" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_ico" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.ico\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".ico" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".ico" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_svg" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.svg\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".svg" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".svg" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_svgz" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.svgz\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".svgz" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".svgz" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_jxr" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.jxr\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".jxr" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".jxr" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_wdp" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.wdp\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".wdp" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".wdp" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_hdp" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.hdp\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".hdp" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".hdp" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_dds" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.dds\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".dds" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".dds" Type="string" Value="Micasa.Image" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="HEIF" Directory="INSTALLFOLDER">
+      <Component Id="Assoc_heic" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.heic\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".heic" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".heic" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_heif" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.heif\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".heif" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".heif" Type="string" Value="Micasa.Image" />
+      </Component>
+      <Component Id="Assoc_avif" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.avif\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".avif" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".avif" Type="string" Value="Micasa.Image" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+</Wix>

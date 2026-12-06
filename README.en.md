@@ -1,100 +1,218 @@
 # Micasa image viewer
 
-> **A lightning-fast, Picasa-like image viewer built with Rust.**
+> A lightweight, native, full-screen image viewer with no toolbar.
 
 English · [简体中文](README.md)
 
-I spent years using the extracted **Picasa Photo Viewer** — double-click, image, done. Almost no interface. But it has problems with image display: wrong colours on CMYK files, slow with huge images, and no extra detail when you zoom in. So I'm building my own in Rust: keep what made it feel light, fix the rest.
+## Why Micasa
 
-The name comes from **mi casa** ("my home" in Spanish). Photos should live in your folders, not in someone's cloud account.
+I used the extracted **Picasa Photo Viewer** for years: double-click an image, look at it, close it. Almost no interface in the way. I always liked that.
 
----
+But Picasa is old: wrong colours on CMYK files, slow with huge images, no real detail when you zoom in, no SVG / APNG / HEIC / AVIF, and plenty of small problems on high-DPI and multi-monitor setups. I tried some Picasa-like open-source viewers too, but most were surprisingly large, surprisingly slow to start, and packed with features I never used.
+
+I wanted something simple: full screen, no toolbar, opens instantly, zoom follows the cursor, modern formats, correct colours, one exe. That became Micasa.
+
+The name is Spanish **mi casa** ("my home"). Photos should live in your folders, not in someone else's cloud account.
 
 ## Features
 
-- **One exe, ~1 MB.** No third-party DLLs, no runtime. An optional installer adds Start Menu shortcuts, file associations and an uninstaller.
-- **Opens instantly.** Fullscreen, blurred desktop behind the photo, image centred and not stretched to the edges.
-- **Everything the OS can decode:** JPEG / PNG / TIFF / BMP / GIF / WebP / HEIC and more, with EXIF orientation applied.
-- **SVG / SVGZ:** built-in renderer for simple vector files: path / rect / circle / ellipse / line / polyline / polygon, viewBox, transforms and opacity. Simple class/id/tag selectors in `<style>` are supported (no pseudo-classes, @media, var() or full cascade). Text, gradients and filters are ignored.
-- **GIF / APNG animation:** plays automatically, pauses when unfocused/minimized, honours the loop count, and keeps playing after zoom.
-- **Multi-page TIFF:** use the arrow keys to turn pages; the current page is shown in the title.
-- **Big images don't blow up memory.** Decoded at display resolution, not at source resolution.
-- **Zoom follows the cursor.** When you stop, a higher-resolution decode fades in.
-- **Two modes:** fullscreen and window. Double-click the title strip to switch; the window supports Aero Snap.
-- **Bottom filmstrip:** optional. Collapses to a thick line at the bottom; slides out when the mouse approaches the bottom edge, wheel scrolls horizontally, click to switch.
-- **Smart opening:** large images fit; small images enlarge by 2×/3×/4× without exceeding fit; very small images get a floor of 20% of the fit long side. Format-agnostic, with integer nearest-neighbour scaling for pixel icons.
-- **Details panel:** docks on the right and shrinks the image; shows an RGB histogram, file info, camera/lens/exposure metadata, with GPS hidden by default. Click ⓘ or press `I` to toggle.
-- **Single instance.** Opening another photo reuses the existing window.
+- **One exe, ~1 MB.** No third-party DLLs, no runtime. Static CRT, so no Visual C++ redistributable.
+- **Full screen, no toolbar.** Only a floating capsule and a bottom filmstrip; they fade away when the mouse is idle.
+- **Opens immediately.** A preview frame appears first, then the image is decoded at the size actually displayed.
+- **Modern formats:** JPEG / PNG / APNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / HEIC / AVIF (depends on system codecs).
+- **Correct colours:** CMYK goes through Little CMS with the embedded ICC profile; EXIF orientation is applied.
+- **Bounded memory for huge images:** base + viewport crop. A 100 MP JPEG uses about 90–100 MB at fit and 130–150 MB at 100% (depending on screen size).
+- **Zoom follows the cursor.** Double-click, wheel and keyboard all zoom around the anchor; both large and small images can be dragged freely, with no forced recentring.
+- **GIF / APNG animation:** plays automatically, pauses when unfocused/minimized, honours loop counts, and keeps playing after zoom.
+- **Multi-page TIFF:** use the arrow keys to turn pages.
+- **SVG / SVGZ:** built-in lightweight renderer for path / rect / circle / ellipse / line / polyline / polygon, viewBox, transform, opacity and simple CSS.
+- **Single instance:** opening another image reuses the existing window.
+- **Chinese / English UI**, **portable mode**, **fully local**, **MIT licensed**.
 
 ## Install
 
-Run `MicasaSetup-0.1.0.exe`. It installs to `C:\Program Files\Micasa` by default, creates a Start Menu shortcut, and optionally a desktop shortcut.
+### Option 1: MSI installer (recommended)
 
-The installer registers Micasa in Open with and Default Apps. Windows 10/11 does not allow an installer to change the default silently; after installation, set Micasa as the default in Default Apps (there is a shortcut on the last wizard page).
+Download `Micasa-0.1.0-x64.msi` and double-click it. It installs to `C:\Program Files\Micasa` and creates a Start Menu shortcut.
 
-Uninstall from Settings → Apps → Installed apps → Micasa, or the Uninstall Micasa shortcut in the Start Menu. You can keep `%APPDATA%\micasa\settings.ini` when uninstalling.
+The wizard lets you choose:
+
+- **Desktop shortcut:** off by default
+- **Image file associations:** registers Micasa in Open with and Windows Default Apps; on by default
+- **HEIC / AVIF associations:** off by default; requires the HEIF / HEVC / AV1 codecs
+
+Windows 10/11 does **not** let an installer silently change the default viewer. After installation, set Micasa as the default in **Settings → Apps → Default apps**; the finish page reminds you.
+
+Uninstall from **Settings → Apps → Installed apps → Micasa**, or from the Start Menu. Uninstalling keeps `%APPDATA%\micasa\settings.ini`.
+
+> The installer and exe are currently unsigned, so SmartScreen may warn about an unknown publisher. Choose **More info → Run anyway**, or verify the download with `SHA256SUMS.txt`.
+
+### Option 2: Portable ZIP
+
+Download `Micasa-0.1.0-portable-x64.zip` and extract it to a **writable** folder (not `Program Files`).
+
+The ZIP contains an **empty `micasa.ini`**. When Micasa sees that file next to the exe it enters portable mode: all settings are written to `micasa.ini` instead of `%APPDATA%`. Keep that ini next to the exe for a true portable install; delete it to go back to `%APPDATA%\micasa\settings.ini`.
+
+The portable build does not write to the registry and does not register file associations. To use Open with:
+
+1. Right-click an image → **Open with** → **Choose another app**
+2. Choose **More apps** → **Look for another app on this PC**
+3. Select `micasa.exe`
+
+You only need to browse for it the first time; afterwards Micasa appears in the Open with list. You can also drag an image onto `micasa.exe` or the window.
+
+If you want Micasa in Default Apps and Open with with full file associations, use the MSI.
+
+### Requirements
+
+- Windows 10 / 11, x64
+- WebP / HEIC / AVIF require the corresponding Microsoft Store codecs; Micasa does not bundle them
 
 ## Usage
 
-Double-clicking `micasa.exe` without arguments opens the system Open Image dialog.
+Running `micasa.exe` with no arguments opens the system Open Image dialog; cancelling exits.
 
 ```cmd
 micasa.exe "D:\Photos\example.jpg"
 ```
 
-You can also drag and drop an image onto `micasa.exe`.
+You can also drag an image onto the window or the exe.
+
+### Shortcuts
 
 | Input | Action |
 |---|---|
 | Wheel | Zoom at cursor (switchable to paging in Settings; Ctrl+wheel always zooms) |
-| Drag (zoomed) | Pan, with rubber-band edges |
+| Drag | Pan; works for both large and small images, no forced recentring |
 | Double-click image | Toggle the smart/fit base and 100% |
 | Click image | Show / hide the overlay |
 | Click outside image | Toggle window / fullscreen |
 | Double-click title strip | Fullscreen |
-| Drag title strip | Move window |
+| Drag title strip | Move the window |
 | ← / → | Previous / next image |
-| R / Shift+R | Rotate 90° CW / CCW |
+| R / Shift+R | Rotate 90° CW / CCW (writes EXIF orientation) |
 | 0 / 1 | Fit / 100% |
 | I | Toggle the details panel |
 | F11 | Window / fullscreen |
 | Esc | Close menus / panels layer by layer, then the app |
 
-## Settings
+### Settings
 
-Click the three-dot menu in the top-right: **Settings / Language (中文 / English) / About**. Changes in Settings apply immediately:
+Click the three-dot menu in the top-right: **Settings / Language (中文 / English) / About**. Changes apply immediately.
 
 | Setting | Options |
 |---|---|
 | Transparent background | None / light checker / dark checker / solid black / solid white |
-| Image animations | Follow system / on / off (only open, close and paging; preview→main and refine crossfades stay) |
-| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP (WebP animation / HEIC / AVIF need system extensions and are off by default; hover the i icon after a format for Store install links) |
+| Image animations | Follow system / on / off |
+| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP; WebP animation / HEIC / AVIF need system extensions and are controlled separately |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
 | Wheel action | Zoom / paging |
 | Wrap navigation | On / off |
-| Always show navigation bar | On / off (off by default; the bottom filmstrip still reveals when the mouse approaches the bottom) |
-| Details open by default | Open the panel on launch; manual close only affects the current session |
+| Always show navigation bar | On / off |
+| Details open by default | Open the panel on launch |
 | Zoom on open | Smart / fit / 100% |
 | Fullscreen background | Blurred desktop / solid black |
 
-Settings are stored in `%APPDATA%\micasa\settings.ini`. A `micasa.ini` next to the exe takes priority (portable mode).
+Settings are stored in `%APPDATA%\micasa\settings.ini`; portable mode uses `micasa.ini` next to the exe.
 
-WebP / HEIC / AVIF require system extensions. The app shows an install prompt with a Store button when a codec is missing.
+### WebP / HEIC / AVIF
 
-**WebP / WebP animation**
+These formats rely on Microsoft Store codecs; Micasa does not bundle them:
 
-- Search for **WebP Image Extension** (Microsoft) in the Microsoft Store
-- Static and animated WebP are separate toggles; animated WebP currently shows its first frame
-- Or open <https://apps.microsoft.com/detail/9PG2DK419DRG>
-- Or run `winget install --id 9PG2DK419DRG --source msstore`
-- Restart micasa after installing
+- **WebP:** search for **WebP Image Extension** in the Microsoft Store, or <https://apps.microsoft.com/detail/9PG2DK419DRG>
+- **HEIC:** requires **HEIF Image Extension**, usually plus **HEVC Video Extension**
+- **AVIF:** requires **AV1 Video Extension**
 
-**HEIC / AVIF**
+When a codec is missing, the app shows an install prompt with a Store button. Restart Micasa after installing.
 
-- HEIC: **HEIF Image Extension**, usually plus **HEVC Video Extension**; the prompt offers both buttons
-- AVIF: **AV1 Video Extension**; the prompt opens its Store page
-- Restart micasa after installing
-- Restart micasa afterwards
+## Format support
+
+### Supported
+
+| Format | Notes |
+|---|---|
+| JPEG / JPG / JPE / JFIF | DCT scaled decoding; at fit only a small image near the viewport is decoded; CMYK + ICC through lcms2 |
+| PNG | Through WIC; common 8-bit / 16-bit input (converted by WIC) |
+| APNG | Built-in decoder; 8-bit grayscale / RGB / palette / RGBA, non-interlaced; falls back to static PNG when unsupported |
+| GIF | Static and animated; animation frames are cached in memory |
+| BMP | Through WIC; uncompressed, so large files cost I/O and memory |
+| TIFF / TIF | Multi-page TIFF supported; 100% crop falls back to base for rotated / multi-page files |
+| ICO | Supported; pixel icons use integer nearest-neighbour scaling |
+| JPEG XR / JXR / WDP / HDP | Depends on the system WIC codec |
+| DDS | Depends on the system WIC codec |
+| SVG / SVGZ | Built-in lightweight renderer; see limitations |
+| WebP | Static through the system extension; animation shows only the first frame |
+| HEIC / HEIF | Through the system extension; requires HEIF + HEVC |
+| AVIF | Through the system extension; requires AV1 |
+
+### Unsupported or likely to struggle
+
+- **RAW** (CR2 / NEF / ARW / DNG / RAF etc.): **not supported and not planned.** LibRaw would add size, dependencies and maintenance for a feature that does not fit a lightweight viewer.
+- **Video** (MP4 / MOV / WebM etc.): not supported. Video playback is a different product.
+- **PSD / AI / EPS / PDF:** not supported. These are editing/document formats, not image viewing formats.
+- **Animated WebP:** only the first frame. A full animation decoder would add code for a rarely used case.
+- **SVG text, gradients, filters, @media, pseudo-classes, var(), full CSS cascade:** not supported. The built-in renderer covers the common icon/illustration subset; a full SVG/CSS engine would be larger than the viewer itself.
+- **10-bit / HDR / wide-gamut output:** currently sRGB 8-bit; CMYK is converted to sRGB. The D2D/DXGI HDR and wide-gamut pipeline is complex and out of scope for 0.1.0.
+- **BigTIFF, tiled TIFF, some professional TIFFs:** support depends on WIC and is not guaranteed; adding libtiff would increase size.
+- **Very large PNG / TIFF / BMP:** WIC usually decodes the full frame, so multi-GB files may be very slow or run out of memory.
+- **Very large GIF / APNG:** all animation frames are read and cached, so multi-GB animations will likely exhaust memory.
+- **Very large JPEG:** fit uses DCT 1/8 decoding and memory is usually bounded, but the compressed bitstream still has to be entropy-decoded; a 1 GB JPEG may take tens of seconds. DCT goes no lower than 1/8, so a 65535 px JPEG still decodes to 8192 px at 1/8.
+- **100% crop on rotated / multi-page TIFF:** falls back to the full base to keep orientation and page handling correct.
+
+### Why these trade-offs
+
+Most of the “no” is about **size and complexity**:
+
+- No bundled HEIF / AVIF / WebP codecs; use Windows Store extensions and keep the exe around 1 MB.
+- No RAW / video / PDF decoders; each adds several MB to tens of MB and new security surface.
+- No full SVG/CSS engine; it would be larger than the whole viewer.
+- No library, database or thumbnail cache; this is a viewer, not a Picasa replacement. INI settings are enough.
+- No HDR / wide-gamut / 10-bit output; get sRGB and CMYK right first.
+
+## Why it is fast and small
+
+### Technical choices
+
+- **Rust + the `windows` crate:** direct Win32, no GUI framework. Release uses `opt-level = "z"`, fat LTO, `codegen-units = 1`, `strip`, `panic = "abort"`.
+- **Static CRT:** no VC++ runtime. lcms2 and flate2 are linked statically too.
+- **D3D11 + DXGI + Direct2D + DirectComposition:** drawing, scaling, alpha, transitions and text are GPU work.
+- **WIC:** system image decoding on a dedicated worker thread; preview frame first, then base, then a viewport crop when zoomed in.
+- **Custom UI:** no HTML/Electron/Qt/.NET. The overlay, filmstrip and settings panel are D2D drawings.
+- **Single instance with a named mutex:** opening another image just wakes the existing window.
+- **INI settings:** no SQLite, no database, no background indexing.
+
+### Huge images: base + viewport crop
+
+A conventional viewer decodes the full image to BGRA; 100 MP is about 400 MB. Micasa does this instead:
+
+1. **Base**: decode only to viewport size. JPEG uses WIC DCT scaled decoding (1/8, 1/4, 1/2).
+2. **Crop**: at 100%, decode only the visible area plus a 15% margin and draw it over the base.
+3. **Release**: when returning to fit, or when the viewport covers most of the image, release the crop.
+4. **Free pan**: dragging is not clamped to the image/screen edges; position comes from the anchor and the drag.
+
+Measured with a 15685×6443 JPEG:
+
+```text
+fit:  about 90–100 MB (base only, no full-image re-decode)
+100%: about 130–150 MB (base + viewport crop, depending on screen size)
+```
+
+### Rendering details
+
+- Per-monitor DPI V2; multi-monitor fullscreen; window position/size/maximized state restored when leaving fullscreen.
+- Fullscreen background: desktop snapshot, downscale to 1/8, three CPU box-blur passes (under 1 ms), then D2D upscaling.
+- Transparent images: checkerboard drawn by a GPU bitmap brush.
+- Closing the window calls `TerminateProcess` directly to avoid hangs in D3D/DComp/DLL detach.
+
+### Known limitations
+
+- Installer and exe are unsigned; SmartScreen may warn.
+- Windows 10/11 x64 only.
+- WebP / HEIC / AVIF depend on system codecs.
+- No RAW, video, PSD/AI/PDF, library management or image editing.
+- SVG supports a common subset only.
+- Very large PNG/TIFF/animations are limited by WIC and memory; very large JPEGs by entropy-decoding time.
+- The installer wizard is in English; the application itself supports Chinese and English.
 
 ## Build
 
@@ -104,34 +222,48 @@ Rust stable with the MSVC toolchain:
 cargo build --release --target x86_64-pc-windows-msvc
 ```
 
-The binary is `target/x86_64-pc-windows-msvc/release/micasa.exe`. It links the CRT statically, so no Visual C++ runtime is required.
+The binary is `target/x86_64-pc-windows-msvc/release/micasa.exe`.
 
 Cross-compiling from Linux works with [`cargo-xwin`](https://github.com/rust-cross/cargo-xwin):
 
 ```bash
-cargo xwin build --release --target x86_64-pc-windows-msvc
+BUILD_HOST=your-build-host ./scripts/build-remote.sh build --release
 ```
 
-Optional installer (requires NSIS):
+### Portable ZIP
+
+Requires Python 3 (used to create the ZIP):
 
 ```bash
-./scripts/build-installer.sh
+./scripts/build-portable.sh
 ```
 
-The output is `dist/MicasaSetup-<version>.exe`.
+Output: `dist/Micasa-<version>-portable-x64.zip` with the exe, empty `micasa.ini`, README, LICENSE, third-party notices and release notes.
 
-## Under the hood
+### MSI
 
-Native Win32 + Direct2D + DirectComposition, with decoding through the Windows Imaging Component (WIC). No Electron, no .NET, no third-party GUI toolkit.
+The MSI is built on Windows with WiX 3.14:
 
-- Rendering: D3D11 + DXGI composition swap chain + Direct2D 1.1
-- Decoding: WIC on a dedicated thread; EXIF orientation applied on the CPU
-- Background: a blurred desktop snapshot in fullscreen; system acrylic in window mode
+```powershell
+# Install WiX 3.14, or set WIX to the WiX directory
+.\scripts\build-msi.ps1
+```
 
-## Status
-
-Early. It works, but features and polish are still landing. Issues are welcome.
+Output: `dist/Micasa-<version>-x64.msi`.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). Third-party components and licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Feedback
+
+Issues are welcome: bugs, format compatibility, performance and UI details.
+
+For an image that will not open or is slow, please include:
+
+- Windows version / screen resolution
+- Format, pixel dimensions and file size
+- Whether the WebP / HEIF / HEVC / AV1 extensions are installed
+- Steps to reproduce; a sample image if possible
+
+Micasa has no telemetry and never uploads files or usage data.
