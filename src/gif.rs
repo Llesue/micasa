@@ -147,7 +147,7 @@ fn lzw(data: &[u8], min: u8, need: usize) -> Vec<u8> {
     out
 }
 
-fn box_down(src: &[u8], w: u32, h: u32, target: u32) -> (Vec<u8>, u32, u32) {
+pub(crate) fn box_down(src: &[u8], w: u32, h: u32, target: u32) -> (Vec<u8>, u32, u32) {
     if w.max(h) <= target || w == 0 || h == 0 {
         return (src.to_vec(), w, h);
     }

@@ -65,7 +65,7 @@ pub struct FormatGroup {
 /// 顺序必须和 Settings::formats 的下标一致。
 pub const FORMAT_GROUPS: &[FormatGroup] = &[
     FormatGroup { key: "jpeg", label: "JPEG", exts: &["jpg", "jpeg", "jpe", "jfif"] },
-    FormatGroup { key: "png", label: "PNG", exts: &["png"] },
+    FormatGroup { key: "png", label: "PNG", exts: &["png", "apng"] },
     FormatGroup { key: "gif", label: "GIF", exts: &["gif"] },
     FormatGroup { key: "bmp", label: "BMP", exts: &["bmp"] },
     FormatGroup { key: "tiff", label: "TIFF", exts: &["tif", "tiff"] },

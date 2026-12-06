@@ -39,6 +39,9 @@ pub struct Frame {
     pub has_alpha: bool,
     /// GIF 动画帧（第一帧同时放在 pixels 里）
     pub anim: Option<crate::gif::Anim>,
+    /// 多页 TIFF 的当前页（0 基）和总页数
+    pub page: u32,
+    pub pages: u32,
     pub pixels: Vec<u8>,
 }
 
@@ -48,8 +51,8 @@ pub enum Event {
 }
 
 pub enum Job {
-    Open { path: PathBuf, gen: u64, max_side: u32 },
-    Refine { path: PathBuf, gen: u64, max_side: u32 },
+    Open { path: PathBuf, gen: u64, max_side: u32, page: u32 },
+    Refine { path: PathBuf, gen: u64, max_side: u32, page: u32 },
     Quit,
 }
 
@@ -78,15 +81,15 @@ impl Decoder {
         Self { tx: job_tx, latest, events: evt_rx }
     }
 
-    pub fn request(&self, path: PathBuf, gen: u64, max_side: u32) {
+    pub fn request(&self, path: PathBuf, gen: u64, max_side: u32, page: u32) {
         self.latest.store(gen, Ordering::SeqCst);
-        let _ = self.tx.send(Job::Open { path, gen, max_side });
+        let _ = self.tx.send(Job::Open { path, gen, max_side, page });
     }
 
     /// 同一个文件换分辨率重新解码（放大后的精修）
-    pub fn refine(&self, path: PathBuf, gen: u64, max_side: u32) {
+    pub fn refine(&self, path: PathBuf, gen: u64, max_side: u32, page: u32) {
         self.latest.store(gen, Ordering::SeqCst);
-        let _ = self.tx.send(Job::Refine { path, gen, max_side });
+        let _ = self.tx.send(Job::Refine { path, gen, max_side, page });
     }
 
     pub fn is_latest(&self, gen: u64) -> bool {
@@ -116,9 +119,9 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
     };
 
     while let Ok(job) = rx.recv() {
-        let (path, gen, max_side, refine) = match job {
-            Job::Open { path, gen, max_side } => (path, gen, max_side, false),
-            Job::Refine { path, gen, max_side } => (path, gen, max_side, true),
+        let (path, gen, max_side, refine, page) = match job {
+            Job::Open { path, gen, max_side, page } => (path, gen, max_side, false, page),
+            Job::Refine { path, gen, max_side, page } => (path, gen, max_side, true, page),
             Job::Quit => break,
         };
 
@@ -126,7 +129,7 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
             continue;
         }
 
-        if !refine {
+        if !refine && page == 0 {
             if let Some(p) = decode_preview(&factory, &path, gen) {
                 if latest.load(Ordering::SeqCst) == gen {
                     let _ = tx.send(Event::Frame(p));
@@ -142,7 +145,7 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
             }
         }
 
-        match decode_one(&factory, &path, gen, max_side, refine) {
+        match decode_one(&factory, &path, gen, max_side, refine, page) {
             Ok(frame) => {
                 if latest.load(Ordering::SeqCst) == gen {
                     let _ = tx.send(Event::Frame(frame));
@@ -506,6 +509,7 @@ fn decode_preview(
             "preview {}x{} (crop {}x{}) blur={} for {}x{}",
             tw, th, ow, oh, radius, dw, dh
         ));
+        let count = decoder.GetFrameCount().unwrap_or(1).max(1);
         Some(Frame {
             gen,
             refine: false,
@@ -517,6 +521,8 @@ fn decode_preview(
             full_side: sw.max(sh),
             has_alpha: false,
             anim: None,
+            page: 0,
+            pages: count,
             pixels: buf,
         })
     }
@@ -540,6 +546,7 @@ fn decode_one(
     gen: u64,
     max_side: u32,
     refine: bool,
+    page: u32,
 ) -> std::result::Result<Frame, String> {
     let t_all = std::time::Instant::now();
 
@@ -566,8 +573,51 @@ fn decode_one(
             full_side: img.disp_w.max(img.disp_h),
             has_alpha: true,
             anim: None,
+            page: 0,
+            pages: 1,
             pixels: img.pixels,
         });
+    }
+
+    // APNG：自己解动画；不支持的特性退回 WIC 静态 PNG
+    if !refine
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "apng"))
+            .unwrap_or(false)
+        && crate::apng::is_apng(path)
+    {
+        match crate::apng::decode(path, max_side) {
+            Ok(a) => {
+                let pixels = a.frames[0].clone();
+                crate::log::line(&format!(
+                    "apng frames={} loops={} {}x{} -> {}x{}",
+                    a.frames.len(),
+                    a.loops,
+                    a.disp_w,
+                    a.disp_h,
+                    a.width,
+                    a.height
+                ));
+                return Ok(Frame {
+                    gen,
+                    refine: false,
+                    preview: false,
+                    width: a.width,
+                    height: a.height,
+                    disp_w: a.disp_w,
+                    disp_h: a.disp_h,
+                    full_side: a.disp_w.max(a.disp_h),
+                    has_alpha: a.has_alpha,
+                    anim: Some(a),
+                    page: 0,
+                    pages: 1,
+                    pixels,
+                });
+            }
+            Err(e) => crate::log::line(&format!("apng failed, static fallback: {e}")),
+        }
     }
 
     // GIF 动画：自己合成帧；失败则退回 WIC 静态首帧
@@ -601,6 +651,8 @@ fn decode_one(
                     full_side: a.disp_w.max(a.disp_h),
                     has_alpha: a.has_alpha,
                     anim: Some(a),
+                    page: 0,
+                    pages: 1,
                     pixels,
                 });
             }
@@ -610,8 +662,10 @@ fn decode_one(
 
     unsafe {
         let (decoder, _stream) = open_decoder(factory, path)?;
+        let page_count = decoder.GetFrameCount().unwrap_or(1).max(1);
+        let page = page.min(page_count - 1);
 
-        let frame = decoder.GetFrame(0).map_err(|e| format!("读取帧失败: {e}"))?;
+        let frame = decoder.GetFrame(page).map_err(|e| format!("读取帧失败: {e}"))?;
         let t_open = t_all.elapsed();
 
         let mut sw = 0u32;
@@ -684,6 +738,8 @@ fn decode_one(
                             full_side: sw.max(sh),
                             has_alpha: alpha_capable(path) && has_alpha_px(&buf),
                             anim: None,
+                            page,
+                            pages: page_count,
                             pixels: buf,
                         });
                     }
@@ -748,6 +804,8 @@ fn decode_one(
                                     full_side: sw.max(sh),
                                     has_alpha: false,
                                     anim: None,
+                                    page,
+                                    pages: page_count,
                                     pixels: buf,
                                 });
                             }
@@ -837,6 +895,8 @@ fn decode_one(
             full_side: sw.max(sh),
             has_alpha: alpha_capable(path) && has_alpha_px(&buf),
             anim: None,
+            page,
+            pages: page_count,
             pixels: buf,
         })
     }

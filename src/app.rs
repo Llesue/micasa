@@ -227,6 +227,8 @@ struct App {
     backdrop: Option<Bitmap>,
     decoder: Decoder,
     gen: u64,
+    page: u32,
+    pages: u32,
     requested_side: u32,
 
     overlay_alpha: f32,
@@ -355,6 +357,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         backdrop,
         decoder,
         gen: 0,
+        page: 0,
+        pages: 1,
         requested_side: 0,
         overlay_alpha: 1.0,
         last_input: Instant::now(),
@@ -595,12 +599,14 @@ impl App {
         self.gif = None;
         self.codec_prompt = None;
         self.codec_buttons.clear();
+        self.page = 0;
+        self.pages = 1;
         self.appear = 0.0;
         self.last_input = Instant::now();
         self.overlay_alpha = 1.0;
         log::line(&format!("folder n={} index={}", self.folder.len(), self.index));
         let side = self.max_side();
-        self.decoder.request(self.path.clone(), self.gen, side);
+        self.decoder.request(self.path.clone(), self.gen, side, 0);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -613,6 +619,8 @@ impl App {
         if !self.decoder.is_latest(frame.gen) {
             return;
         }
+        self.page = frame.page;
+        self.pages = frame.pages.max(1);
         let anim = frame.anim.take();
         // 预览帧只是占位，主图/精修帧才算加载完成
         let settles_load = !frame.preview && !frame.refine;
@@ -742,6 +750,11 @@ impl App {
                         }
                         if frames.len() == a.frames.len() {
                             let first_delay = a.delays[0].max(20);
+                            crate::log::line(&format!(
+                                "anim start frames={} loops={}",
+                                frames.len(),
+                                a.loops
+                            ));
                             self.gif = Some(GifPlayback {
                                 frames,
                                 delays: a.delays,
@@ -982,6 +995,16 @@ impl App {
     }
 
     fn navigate(&mut self, delta: isize) {
+        // 多页 TIFF：先在文件内部翻页，到边界再切文件
+        if self.pages > 1 {
+            let next = self.page as isize + delta;
+            if next >= 0 && next < self.pages as isize {
+                log::line(&format!("page {} -> {} of {}", self.page, next, self.pages));
+                self.pending_dir = delta as f32;
+                self.go_page(next as u32);
+                return;
+            }
+        }
         if self.folder.len() < 2 {
             return;
         }
@@ -1000,6 +1023,24 @@ impl App {
         self.path = self.folder[next].clone();
         self.film.center_pending = true;
         self.open_current();
+    }
+
+    fn go_page(&mut self, page: u32) {
+        if page == self.page || page >= self.pages {
+            return;
+        }
+        self.gen += 1;
+        self.page = page;
+        self.error = None;
+        self.codec_prompt = None;
+        self.codec_buttons.clear();
+        self.load_mark = LoadMark::Pending { since: Instant::now() };
+        self.requested_side = 0;
+        let side = self.max_side();
+        self.decoder.request(self.path.clone(), self.gen, side, page);
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     fn show_zoom_hint(&mut self) {
@@ -1231,7 +1272,7 @@ impl App {
                 self.gif = None;
                 self.load_mark = LoadMark::Pending { since: Instant::now() };
                 let side = self.max_side();
-                self.decoder.request(self.path.clone(), self.gen, side);
+                self.decoder.request(self.path.clone(), self.gen, side, self.page);
             }
             Err(message) => {
                 self.error = Some(message);
@@ -1367,11 +1408,14 @@ impl App {
                 );
             }
 
-            let name = self
+            let mut name = self
                 .path
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
+            if self.pages > 1 {
+                name.push_str(&format!("   {}/{}", self.page + 1, self.pages));
+            }
             self.renderer
                 .text(
                     &name,
@@ -2547,7 +2591,7 @@ impl App {
                             self.view.zoom, self.zoom_target
                         ));
                         self.requested_side = want;
-                        self.decoder.refine(self.path.clone(), self.gen, want);
+                        self.decoder.refine(self.path.clone(), self.gen, want, self.page);
                     }
                 }
             }
