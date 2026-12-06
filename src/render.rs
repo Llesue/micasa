@@ -5,7 +5,7 @@
 
 use windows::core::Result;
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
     D2D_RECT_F, D2D_SIZE_U,
@@ -29,7 +29,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
@@ -64,14 +64,12 @@ impl Color {
 }
 
 pub const BG: Color = Color::rgb(20, 20, 22);
-pub const WHITE: Color = Color::rgb(255, 255, 255);
 
 pub struct Renderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap: IDXGISwapChain1,
     d2d: ID2D1DeviceContext,
-    d2d_factory: ID2D1Factory1,
     dwrite: IDWriteFactory,
     text_small: IDWriteTextFormat,
     brushes: Vec<(D2D1_COLOR_F, ID2D1SolidColorBrush)>,
@@ -147,7 +145,6 @@ impl Renderer {
                 context,
                 swap,
                 d2d,
-                d2d_factory,
                 dwrite,
                 text_small,
                 brushes: Vec::new(),
@@ -157,10 +154,6 @@ impl Renderer {
                 snapshot: None,
             })
         }
-    }
-
-    pub fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
@@ -335,13 +328,6 @@ impl Renderer {
         }
     }
 
-    pub fn line(&mut self, p0: Vector2, p1: Vector2, color: Color, width: f32) {
-        let Ok(b) = self.brush(color) else { return };
-        unsafe {
-            self.d2d.DrawLine(p0, p1, &b, width, None);
-        }
-    }
-
     pub fn image(&mut self, bmp: &Bitmap, dst: D2D_RECT_F, opacity: f32) {
         unsafe {
             self.d2d.DrawBitmap(
@@ -370,13 +356,12 @@ impl Renderer {
         let format = if (size - 13.0).abs() < 0.01 {
             self.text_small.clone()
         } else {
-            unsafe { make_format(&self.dwrite, size)? }
+            make_format(&self.dwrite, size)?
         };
         unsafe {
             format.SetTextAlignment(match align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             let layout = self.dwrite.CreateTextLayout(
@@ -419,26 +404,12 @@ impl Renderer {
         }
     }
 
-    /// 独立的小位图（背景模糊图），不依赖 app 的纹理生命周期
-    pub fn upload_backdrop(&mut self, width: u32, height: u32, pixels: &[u8]) -> Result<Bitmap> {
-        self.upload(width, height, pixels)
-    }
-
-    pub fn wic(&self) -> &IWICImagingFactory {
-        &self.wic
-    }
-
-    pub fn d2d_factory(&self) -> &ID2D1Factory1 {
-        &self.d2d_factory
-    }
-
 }
 
 #[derive(Clone, Copy)]
 pub enum Align {
     Left,
     Center,
-    Right,
 }
 
 fn make_format(dwrite: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
@@ -461,10 +432,3 @@ pub fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
 }
 
-pub fn client_rect(hwnd: HWND) -> RECT {
-    let mut rc = RECT::default();
-    unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
-    }
-    rc
-}

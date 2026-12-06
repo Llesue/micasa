@@ -72,12 +72,6 @@ impl View {
         self.clamp(iw, ih, vw, vh);
     }
 
-    pub fn pan(&mut self, dx: f64, dy: f64, iw: f64, ih: f64, vw: f64, vh: f64) {
-        self.cx -= dx / self.zoom;
-        self.cy -= dy / self.zoom;
-        self.clamp(iw, ih, vw, vh);
-    }
-
     /// 图片小于视口时居中，大于视口时不留空白
     pub fn clamp(&mut self, iw: f64, ih: f64, vw: f64, vh: f64) {
         let half_w = vw * 0.5 / self.zoom;

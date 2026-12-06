@@ -272,8 +272,6 @@ impl App {
         let capsule = rect(cw - 12.0 * d - capsule_w, 6.0 * d, capsule_w, capsule_h);
         let arrows = (40.0 * d, ch * 0.5);
         Layout {
-            width: cw,
-            height: ch,
             title_h: TITLE_H * d,
             capsule,
             left_arrow: (24.0 * d + 20.0 * d, arrows.1),
@@ -677,8 +675,6 @@ impl App {
 }
 
 struct Layout {
-    width: f32,
-    height: f32,
     title_h: f32,
     capsule: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
     left_arrow: (f32, f32),

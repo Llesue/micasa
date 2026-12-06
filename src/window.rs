@@ -7,7 +7,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    IsZoomed, LoadCursorW, MessageBoxW, RegisterClassW, SetForegroundWindow, ShowWindow,
+    LoadCursorW, MessageBoxW, RegisterClassW, SetForegroundWindow, ShowWindow,
     TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MB_ICONERROR, MB_OK, MSG,
     SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_NCCALCSIZE, WNDCLASSW,
     WS_POPUP, WS_THICKFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
@@ -130,10 +130,6 @@ pub fn monitor_rect(hwnd: HWND) -> RECT {
 
 pub fn dpi(hwnd: HWND) -> f32 {
     unsafe { GetDpiForWindow(hwnd) as f32 / 96.0 }
-}
-
-pub fn is_maximized(hwnd: HWND) -> bool {
-    unsafe { IsZoomed(hwnd).as_bool() }
 }
 
 pub fn close(hwnd: HWND) {
