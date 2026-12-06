@@ -642,6 +642,18 @@ impl App {
         (((w.max(h) as f64) * factor) as u32).clamp(1024, 8192)
     }
 
+    fn release_crop(&mut self, reason: &str) {
+        if self.crop.take().is_some() {
+            crate::log::line(reason);
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+        self.crop_pending = false;
+        self.crop_failed = false;
+        self.crop_key = None;
+    }
+
     fn update_crop(&mut self) {
         let (base_w, base_h, preview) = match &self.frame {
             Some(f) => (f.width as f64, f.height as f64, f.is_preview),
@@ -659,16 +671,13 @@ impl App {
         let screen_w = iw * z;
         let screen_h = ih * z;
         if screen_w <= base_w * 1.02 && screen_h <= base_h * 1.02 {
-            // base 已经够清晰，释放 crop
-            if self.crop.take().is_some() {
-                crate::log::line("crop released (base sharp)");
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
-            }
-            self.crop_pending = false;
-            self.crop_failed = false;
-            self.crop_key = None;
+            self.release_crop("crop released (base sharp)");
+            return;
+        }
+        // fit 及以下只显示 base：这时 crop 会是整张图，重解码一遍毫无收益。
+        let fit = View::fit_zoom(iw, ih, vw as f64, vh as f64);
+        if z <= fit * 1.02 {
+            self.release_crop("crop released (fit)");
             return;
         }
         if self.crop_pending || self.crop_failed {
@@ -682,6 +691,11 @@ impl App {
         let vx1 = (self.view.cx + vis_w * 0.5).min(iw);
         let vy1 = (self.view.cy + vis_h * 0.5).min(ih);
         if vx1 <= vx0 || vy1 <= vy0 {
+            return;
+        }
+        // 视口仍然覆盖大部分图像时不动 crop；等真正放大到局部再解。
+        if (vx1 - vx0) / iw > 0.75 && (vy1 - vy0) / ih > 0.75 {
+            self.release_crop("crop released (whole image visible)");
             return;
         }
         if let Some(c) = &self.crop {
@@ -812,6 +826,10 @@ impl App {
             return;
         }
         if let Some(c) = frame.crop {
+            if self.crop_key.is_none() {
+                log::line("ignore stale crop");
+                return;
+            }
             let zoom = frame.width as f64 / c.w.max(1) as f64;
             match self.renderer.upload(frame.width, frame.height, &frame.pixels) {
                 Ok(bitmap) => {
