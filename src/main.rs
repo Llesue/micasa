@@ -31,7 +31,15 @@ fn main() {
     }
 
     let path = path.unwrap();
-    let existing = window::find_existing();
+    // 给已经启动的实例一点时间把窗口建出来，避免同时双击时各开一个
+    let mut existing = window::find_existing();
+    for _ in 0..3 {
+        if existing.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        existing = window::find_existing();
+    }
     log::line(&format!("existing={}", existing.is_some()));
     if let Some(existing) = existing {
         window::send_open(existing, &path);
