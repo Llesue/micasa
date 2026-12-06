@@ -12,7 +12,7 @@ use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Imaging::{
     IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
-    WICBitmapInterpolationModeHighQualityCubic, WICDecodeMetadataCacheOnDemand,
+    WICBitmapInterpolationModeHighQualityCubic, WICDecodeMetadataCacheOnDemand, WICRect,
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat32bppPBGRA,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
@@ -22,6 +22,14 @@ use crate::i18n::t;
 use crate::files;
 
 pub const WM_FRAME_READY: u32 = WM_APP + 1;
+
+#[derive(Clone, Copy, Debug)]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
 
 pub struct Frame {
     pub gen: u64,
@@ -43,17 +51,21 @@ pub struct Frame {
     /// 多页 TIFF 的当前页（0 基）和总页数
     pub page: u32,
     pub pages: u32,
+    /// 静态大图的视口裁剪；None 表示整图
+    pub crop: Option<CropRect>,
     pub pixels: Vec<u8>,
 }
 
 pub enum Event {
     Frame(Frame),
     Error { gen: u64, message: String },
+    CropFailed { gen: u64, message: String },
 }
 
 pub enum Job {
     Open { path: PathBuf, gen: u64, max_side: u32, page: u32 },
     Refine { path: PathBuf, gen: u64, max_side: u32, page: u32 },
+    Crop { path: PathBuf, gen: u64, crop: CropRect, max_side: u32, page: u32 },
     Quit,
 }
 
@@ -93,6 +105,12 @@ impl Decoder {
         let _ = self.tx.send(Job::Refine { path, gen, max_side, page });
     }
 
+    /// 静态大图只解可见区域，max_side 是裁剪位图的长边上限。
+    pub fn crop(&self, path: PathBuf, gen: u64, crop: CropRect, max_side: u32, page: u32) {
+        self.latest.store(gen, Ordering::SeqCst);
+        let _ = self.tx.send(Job::Crop { path, gen, crop, max_side, page });
+    }
+
     pub fn is_latest(&self, gen: u64) -> bool {
         self.latest.load(Ordering::SeqCst) == gen
     }
@@ -120,9 +138,10 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
     };
 
     while let Ok(job) = rx.recv() {
-        let (path, gen, max_side, refine, page) = match job {
-            Job::Open { path, gen, max_side, page } => (path, gen, max_side, false, page),
-            Job::Refine { path, gen, max_side, page } => (path, gen, max_side, true, page),
+        let (path, gen, max_side, refine, page, crop) = match job {
+            Job::Open { path, gen, max_side, page } => (path, gen, max_side, false, page, None),
+            Job::Refine { path, gen, max_side, page } => (path, gen, max_side, true, page, None),
+            Job::Crop { path, gen, crop, max_side, page } => (path, gen, max_side, false, page, Some(crop)),
             Job::Quit => break,
         };
 
@@ -130,7 +149,7 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
             continue;
         }
 
-        if !refine && page == 0 {
+        if crop.is_none() && !refine && page == 0 {
             if let Some(p) = decode_preview(&factory, &path, gen) {
                 if latest.load(Ordering::SeqCst) == gen {
                     let _ = tx.send(Event::Frame(p));
@@ -146,15 +165,20 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
             }
         }
 
-        match decode_one(&factory, &path, gen, max_side, refine, page) {
-            Ok(frame) => {
+        match decode_one(&factory, &path, gen, max_side, refine, page, crop) {
+            Ok(mut frame) => {
                 if latest.load(Ordering::SeqCst) == gen {
+                    frame.crop = crop;
                     let _ = tx.send(Event::Frame(frame));
                 }
             }
             Err(message) => {
                 if latest.load(Ordering::SeqCst) == gen {
-                    let _ = tx.send(Event::Error { gen, message });
+                    if crop.is_some() {
+                        let _ = tx.send(Event::CropFailed { gen, message });
+                    } else {
+                        let _ = tx.send(Event::Error { gen, message });
+                    }
                 }
             }
         }
@@ -528,6 +552,7 @@ fn decode_preview(
             anim: None,
             page: 0,
             pages: count,
+            crop: None,
             pixels: buf,
         })
     }
@@ -552,6 +577,7 @@ fn decode_one(
     max_side: u32,
     refine: bool,
     page: u32,
+    crop: Option<CropRect>,
 ) -> std::result::Result<Frame, String> {
     let t_all = std::time::Instant::now();
 
@@ -561,6 +587,18 @@ fn decode_one(
         .and_then(|e| e.to_str())
         .map(|e| matches!(e.to_ascii_lowercase().as_str(), "svg" | "svgz"))
         .unwrap_or(false);
+    if crop.is_some() {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_anim = ext == "gif"
+            || (matches!(ext.as_str(), "png" | "apng") && crate::apng::is_apng(path));
+        if is_svg || is_anim {
+            return Err(t("该格式不支持视口裁剪", "crop is not supported for this format").into());
+        }
+    }
     if is_svg {
         let img = crate::svg::decode(path, max_side, factory)?;
         crate::log::line(&format!(
@@ -580,6 +618,7 @@ fn decode_one(
             anim: None,
             page: 0,
             pages: 1,
+            crop: None,
             pixels: img.pixels,
         });
     }
@@ -618,6 +657,7 @@ fn decode_one(
                     anim: Some(a),
                     page: 0,
                     pages: 1,
+                    crop: None,
                     pixels,
                 });
             }
@@ -658,6 +698,7 @@ fn decode_one(
                     anim: Some(a),
                     page: 0,
                     pages: 1,
+                    crop: None,
                     pixels,
                 });
             }
@@ -681,14 +722,40 @@ fn decode_one(
         }
 
         let orientation = files::exif_orientation(path);
-        let max_side = max_side.max(256);
-
-        let scale = (max_side as f64 / sw.max(sh) as f64).min(1.0);
-        let tw = ((sw as f64 * scale).round() as u32).max(1);
-        let th = ((sh as f64 * scale).round() as u32).max(1);
+        if crop.is_some() && orientation != 1 {
+            return Err(t("旋转图暂不支持视口裁剪", "crop is not supported for rotated images").into());
+        }
+        let max_side = max_side.max(64);
+        let (tw, th, scale) = if let Some(c) = crop {
+            if c.w == 0
+                || c.h == 0
+                || c.x as u64 + c.w as u64 > sw as u64
+                || c.y as u64 + c.h as u64 > sh as u64
+            {
+                return Err(t("裁剪区域越界", "crop rect is out of bounds").into());
+            }
+            let cw = c.w as f64;
+            let ch = c.h as f64;
+            let s = (max_side as f64 / cw.max(ch)).min(1.0);
+            (
+                ((cw * s).round() as u32).max(1),
+                ((ch * s).round() as u32).max(1),
+                s,
+            )
+        } else {
+            let s = (max_side as f64 / sw.max(sh) as f64).min(1.0);
+            (
+                ((sw as f64 * s).round() as u32).max(1),
+                ((sh as f64 * s).round() as u32).max(1),
+                s,
+            )
+        };
 
         let is_cmyk =
             frame.GetPixelFormat().map(|g| g == GUID_WICPixelFormat32bppCMYK).unwrap_or(false);
+        if crop.is_some() && is_cmyk {
+            return Err(t("CMYK 暂不支持视口裁剪", "crop is not supported for CMYK").into());
+        }
         let icc = if is_cmyk { extract_icc(path) } else { None };
         let is_jpeg = path
             .extension()
@@ -700,7 +767,9 @@ fn decode_one(
         if !is_cmyk && is_jpeg {
             if let Ok(t) = frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>() {
                 let (mut w, mut h) = (tw, th);
-                if t.GetClosestSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
+                let mut closest_ok = crop.is_some();
+                if crop.is_none() && t.GetClosestSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
+                    closest_ok = true;
                     // 如果返回的尺寸比请求大很多（JPEG 只会给 1/1、1/2、1/4、1/8），
                     // 往下问一档，避免为了接近 2880 而解全尺寸
                     if w > tw + tw / 2 {
@@ -713,11 +782,23 @@ fn decode_one(
                             h = h2;
                         }
                     }
+                }
+                if closest_ok {
+                    let wic_rect = crop.map(|c| WICRect {
+                        X: c.x as i32,
+                        Y: c.y as i32,
+                        Width: c.w as i32,
+                        Height: c.h as i32,
+                    });
+                    let prc = wic_rect
+                        .as_ref()
+                        .map(|r| r as *const WICRect)
+                        .unwrap_or(std::ptr::null());
                     let stride = w * 4;
                     let mut buf = vec![0u8; (stride * h) as usize];
                     let fmt = GUID_WICPixelFormat32bppPBGRA;
                     if t.CopyPixels(
-                        std::ptr::null(),
+                        prc,
                         w,
                         h,
                         &fmt,
@@ -728,8 +809,9 @@ fn decode_one(
                     .is_ok()
                     {
                         crate::log::line(&format!(
-                            "decode src={}x{} orient={} dct={}x{} max={}",
-                            sw, sh, orientation, w, h, max_side
+                            "decode src={}x{} orient={} dct={}x{} max={} crop={}",
+                            sw, sh, orientation, w, h, max_side,
+                            crop.map(|c| format!("{},{} {}x{}", c.x, c.y, c.w, c.h)).unwrap_or_default()
                         ));
                         let (buf, dw, dh) = apply_orientation(buf, w, h, orientation);
                         crate::log::line(&format!(
@@ -750,6 +832,7 @@ fn decode_one(
                             anim: None,
                             page,
                             pages: page_count,
+                            crop: None,
                             pixels: buf,
                         });
                     }
@@ -816,6 +899,7 @@ fn decode_one(
                                     anim: None,
                                     page,
                                     pages: page_count,
+                                    crop: None,
                                     pixels: buf,
                                 });
                             }
@@ -866,8 +950,28 @@ fn decode_one(
                 }
             }
         } else {
-            // 尺寸没变就别过 scaler，省一次全图拷贝
-            let source: IWICBitmapSource = if tw == sw && th == sh {
+            // 有裁剪先裁源矩形，再按目标尺寸缩放；尺寸没变就不多拷一次。
+            let source: IWICBitmapSource = if let Some(c) = crop {
+                let clipper = factory.CreateBitmapClipper().map_err(|e| e.to_string())?;
+                let rect = WICRect {
+                    X: c.x as i32,
+                    Y: c.y as i32,
+                    Width: c.w as i32,
+                    Height: c.h as i32,
+                };
+                clipper
+                    .Initialize(&frame, &rect)
+                    .map_err(|e| format!("{}: {e}", t("裁剪失败", "Crop failed")))?;
+                if tw == c.w && th == c.h {
+                    clipper.cast::<IWICBitmapSource>().map_err(|e| e.to_string())?
+                } else {
+                    let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
+                    scaler
+                        .Initialize(&clipper, tw, th, WICBitmapInterpolationModeHighQualityCubic)
+                        .map_err(|e| format!("{}: {e}", t("缩放失败", "Scale failed")))?;
+                    scaler.cast::<IWICBitmapSource>().map_err(|e| e.to_string())?
+                }
+            } else if tw == sw && th == sh {
                 frame.cast::<IWICBitmapSource>().map_err(|e| e.to_string())?
             } else {
                 let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
@@ -918,6 +1022,7 @@ fn decode_one(
             anim: None,
             page,
             pages: page_count,
+            crop: None,
             pixels: buf,
         })
     }

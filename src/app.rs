@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_COPYDATA, WM_DROPFILES, WM_DPICHANGED, WM_SIZE, WM_TIMER,
 };
 
-use crate::decode::{Decoder, Event, Frame, WM_FRAME_READY};
+use crate::decode::{CropRect, Decoder, Event, Frame, WM_FRAME_READY};
 use crate::details::Details;
 use crate::files;
 use crate::log;
@@ -127,6 +127,16 @@ struct Loaded {
     is_preview: bool,
     has_alpha: bool,
     hist: Vec<u32>,
+}
+
+struct CropLoaded {
+    bitmap: Bitmap,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    /// 裁剪位图长边 / 裁剪图长边，<=1；用于判断是否需要重新裁剪
+    zoom: f64,
 }
 
 /// 右上角加载指示的状态机。refine 不参与，避免每次缩放都转圈。
@@ -255,6 +265,11 @@ struct App {
 
     view: View,
     frame: Option<Loaded>,
+    crop: Option<CropLoaded>,
+    crop_pending: bool,
+    crop_failed: bool,
+    crop_key: Option<(u32, u32, u32, u32, u32)>,
+    crop_orientation_ok: bool,
     image_dims: (f64, f64),
 
     renderer: Renderer,
@@ -395,6 +410,11 @@ pub fn run(path: PathBuf) -> Result<()> {
         index,
         view: View::default(),
         frame: None,
+        crop: None,
+        crop_pending: false,
+        crop_failed: false,
+        crop_key: None,
+        crop_orientation_ok: true,
         image_dims: (0.0, 0.0),
         renderer,
         backdrop,
@@ -600,9 +620,116 @@ impl App {
         (cw - self.details_width_for(cw), ch)
     }
 
+    fn static_crop_path(&self) -> bool {
+        let ext = self
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        !matches!(ext.as_str(), "svg" | "svgz" | "gif")
+    }
+
+    fn crop_supported(&self) -> bool {
+        self.crop_orientation_ok
+            && self.gif.is_none()
+            && self.pages <= 1
+            && self.static_crop_path()
+    }
+
     fn max_side(&self) -> u32 {
         let (w, h) = self.content();
-        (((w.max(h) as f64) * 1.5) as u32).clamp(1024, 8192)
+        // 静态图 base 只解到视口大小，细节交给 crop；动画/SVG 仍多留 1.5 倍。
+        let factor = if self.static_crop_path() { 1.0 } else { 1.5 };
+        (((w.max(h) as f64) * factor) as u32).clamp(1024, 8192)
+    }
+
+    fn update_crop(&mut self) {
+        let (base_w, base_h, preview) = match &self.frame {
+            Some(f) => (f.width as f64, f.height as f64, f.is_preview),
+            None => return,
+        };
+        if preview {
+            return;
+        }
+        let (vw, vh) = self.content();
+        let (iw, ih) = self.image_dims;
+        let z = self.view.zoom;
+        if iw <= 0.0 || ih <= 0.0 || vw <= 0.0 || vh <= 0.0 || z <= 0.0 {
+            return;
+        }
+        let screen_w = iw * z;
+        let screen_h = ih * z;
+        if screen_w <= base_w * 1.02 && screen_h <= base_h * 1.02 {
+            // base 已经够清晰，释放 crop
+            if self.crop.take().is_some() {
+                crate::log::line("crop released (base sharp)");
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+            self.crop_pending = false;
+            self.crop_failed = false;
+            self.crop_key = None;
+            return;
+        }
+        if self.crop_pending || self.crop_failed {
+            return;
+        }
+
+        let vis_w = vw as f64 / z;
+        let vis_h = vh as f64 / z;
+        let vx0 = (self.view.cx - vis_w * 0.5).max(0.0);
+        let vy0 = (self.view.cy - vis_h * 0.5).max(0.0);
+        let vx1 = (self.view.cx + vis_w * 0.5).min(iw);
+        let vy1 = (self.view.cy + vis_h * 0.5).min(ih);
+        if vx1 <= vx0 || vy1 <= vy0 {
+            return;
+        }
+        if let Some(c) = &self.crop {
+            let density_ok = c.zoom >= 0.999 || z <= c.zoom * 1.1;
+            let covers = c.x <= vx0 + 0.5
+                && c.y <= vy0 + 0.5
+                && c.x + c.w >= vx1 - 0.5
+                && c.y + c.h >= vy1 - 0.5;
+            if density_ok && covers {
+                return;
+            }
+        }
+
+        let margin = (vis_w.max(vis_h) * 0.15).clamp(64.0, 512.0);
+        let cx0 = (vx0 - margin).max(0.0).floor();
+        let cy0 = (vy0 - margin).max(0.0).floor();
+        let cx1 = (vx1 + margin).min(iw).ceil();
+        let cy1 = (vy1 + margin).min(ih).ceil();
+        let cw = ((cx1 - cx0).round() as u32).max(2);
+        let ch = ((cy1 - cy0).round() as u32).max(2);
+        let source_long = cw.max(ch) as f64;
+        let target_long = ((source_long * z).round() as u32)
+            .min(source_long as u32)
+            .clamp(64, 4096);
+        let key = (cx0 as u32, cy0 as u32, cw, ch, target_long);
+        if self.crop_key == Some(key) {
+            return;
+        }
+        self.crop_key = Some(key);
+        self.crop_pending = true;
+        crate::log::line(&format!(
+            "crop request at {},{} {}x{} target={} zoom={:.3}",
+            cx0 as u32, cy0 as u32, cw, ch, target_long, z
+        ));
+        self.decoder.crop(
+            self.path.clone(),
+            self.gen,
+            CropRect {
+                x: cx0 as u32,
+                y: cy0 as u32,
+                w: cw,
+                h: ch,
+            },
+            target_long,
+            self.page,
+        );
     }
 
     fn begin_close(&mut self) {
@@ -648,6 +775,11 @@ impl App {
     fn open_current(&mut self) {
         self.gen += 1;
         self.frame = None;
+        self.crop = None;
+        self.crop_pending = false;
+        self.crop_failed = false;
+        self.crop_key = None;
+        self.crop_orientation_ok = crate::files::exif_orientation(&self.path) == 1;
         self.error = None;
         self.load_mark = LoadMark::Pending { since: Instant::now() };
         self.requested_side = 0;
@@ -679,6 +811,36 @@ impl App {
             return;
         }
         if !self.decoder.is_latest(frame.gen) {
+            return;
+        }
+        if let Some(c) = frame.crop {
+            let zoom = frame.width as f64 / c.w.max(1) as f64;
+            match self.renderer.upload(frame.width, frame.height, &frame.pixels) {
+                Ok(bitmap) => {
+                    self.crop = Some(CropLoaded {
+                        bitmap,
+                        x: c.x as f64,
+                        y: c.y as f64,
+                        w: c.w as f64,
+                        h: c.h as f64,
+                        zoom,
+                    });
+                    self.crop_pending = false;
+                    self.crop_failed = false;
+                    log::line(&format!(
+                        "crop {}x{} at {},{} {}x{} zoom={:.3}",
+                        frame.width, frame.height, c.x, c.y, c.w, c.h, zoom
+                    ));
+                    unsafe {
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                }
+                Err(message) => {
+                    self.crop_pending = false;
+                    self.crop_failed = true;
+                    log::line(&format!("crop upload failed: {message}"));
+                }
+            }
             return;
         }
         self.page = frame.page;
@@ -1121,6 +1283,10 @@ impl App {
         }
         self.gen += 1;
         self.page = page;
+        self.crop = None;
+        self.crop_pending = false;
+        self.crop_failed = false;
+        self.crop_key = None;
         self.error = None;
         self.codec_prompt = None;
         self.codec_buttons.clear();
@@ -1355,6 +1521,11 @@ impl App {
                 self.last_input = Instant::now();
                 // 方向和尺寸都变了，重新解一次
                 self.gen += 1;
+                self.crop = None;
+                self.crop_pending = false;
+                self.crop_failed = false;
+                self.crop_key = None;
+                self.crop_orientation_ok = crate::files::exif_orientation(&self.path) == 1;
                 // 文件内容变了，所有缩略图都作废（队列里的旧任务也会因 gen 被丢弃）
                 self.strip_gen += 1;
                 self.thumb_worker.set_gen(self.strip_gen);
@@ -1464,6 +1635,23 @@ impl App {
                 self.renderer.image_pixelated(bmp, dst, a);
             } else {
                 self.renderer.image(bmp, dst, a, hq);
+            }
+        }
+        if let Some(c) = &self.crop {
+            let img_w = self.image_dims.0.max(1.0);
+            let img_h = self.image_dims.1.max(1.0);
+            let cdst = rect(
+                (ix2 + c.x / img_w * iw2) as f32,
+                (iy2 + c.y / img_h * ih2) as f32,
+                (c.w / img_w * iw2) as f32,
+                (c.h / img_h * ih2) as f32,
+            );
+            let a = if self.prev.is_some() { self.transition } else { 1.0 } * e;
+            let hq = !moving;
+            if self.pixelated() {
+                self.renderer.image_pixelated(&c.bitmap, cdst, a);
+            } else {
+                self.renderer.image(&c.bitmap, cdst, a, hq);
             }
         }
 
@@ -2982,9 +3170,11 @@ impl App {
             }
             self.cursor_hidden = true;
         }
-        // 放大后请求更高分辨率的解码
+        // 放大后请求视口裁剪；不支持裁剪的格式保留整图精修
         if (self.zoom_target - self.view.zoom).abs() < 0.01 {
-            if let Some(loaded) = &self.frame {
+            if self.crop_supported() {
+                self.update_crop();
+            } else if let Some(loaded) = &self.frame {
                 // 预览帧只是占位，不要为它触发精修，否则会和主图解码打架
                 // GIF 动画也不精修，否则会退回静态帧
                 if !loaded.is_preview && self.gif.is_none() {
@@ -3840,6 +4030,13 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 while let Ok(ev) = app.decoder.events.try_recv() {
                     match ev {
                         Event::Frame(frame) => app.apply_frame(frame),
+                        Event::CropFailed { gen, message } => {
+                            crate::log::line(&format!("crop failed gen={gen}: {message}"));
+                            if gen == app.gen {
+                                app.crop_pending = false;
+                                app.crop_failed = true;
+                            }
+                        }
                         Event::Error { gen, message } => {
                             crate::log::line(&format!("decode error gen={gen}: {message}"));
                             if gen == app.gen {
