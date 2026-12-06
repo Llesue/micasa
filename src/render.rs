@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_COLOR_SPACE_SRGB,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,     D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
@@ -349,16 +350,14 @@ impl Renderer {
         }
     }
 
-    pub fn image(&mut self, bmp: &Bitmap, dst: D2D_RECT_F, opacity: f32) {
+    pub fn image(&mut self, bmp: &Bitmap, dst: D2D_RECT_F, opacity: f32, high_quality: bool) {
+        let mode = if high_quality {
+            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+        } else {
+            D2D1_INTERPOLATION_MODE_LINEAR
+        };
         unsafe {
-            self.d2d.DrawBitmap(
-                &bmp.0,
-                Some(&dst),
-                opacity,
-                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                None,
-                None,
-            );
+            self.d2d.DrawBitmap(&bmp.0, Some(&dst), opacity, mode, None, None);
         }
     }
 

@@ -33,8 +33,23 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
+// WM_TIMER 默认精度是 15.6ms，不抬高的话 144Hz 屏也只能跑到 60fps
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn ease_in_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * t
+}
+
 const TIMER_TICK: usize = 1;
-const TICK_MS: u32 = 16;
 const OVERLAY_IDLE: Duration = Duration::from_millis(2500);
 const TITLE_H: f32 = 36.0;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
@@ -87,6 +102,11 @@ struct App {
     acrylic: bool,
     prev: Option<Loaded>,
     transition: f32,
+    transition_dur: f32,
+    prev_refine: bool,
+    prev_dir: f32,
+    pending_dir: f32,
+    settle: Option<(f64, f64, f64, f64, Instant)>,
     appear: f32,
     closing: Option<Instant>,
     zoom_target: f64,
@@ -173,6 +193,11 @@ pub fn run(path: PathBuf) -> Result<()> {
         acrylic: false,
         prev: None,
         transition: 1.0,
+        transition_dur: 0.18,
+        prev_refine: false,
+        prev_dir: 1.0,
+        pending_dir: 1.0,
+        settle: None,
         appear: 0.0,
         closing: None,
         zoom_target: 1.0,
@@ -216,7 +241,21 @@ pub fn run(path: PathBuf) -> Result<()> {
     });
     crate::window::show(hwnd);
     unsafe {
-        SetTimer(Some(hwnd), TIMER_TICK, TICK_MS, None);
+        timeBeginPeriod(1);
+    }
+    let hz = unsafe {
+        let dc = windows::Win32::Graphics::Gdi::GetDC(None);
+        let hz = windows::Win32::Graphics::Gdi::GetDeviceCaps(
+            Some(dc),
+            windows::Win32::Graphics::Gdi::VREFRESH,
+        );
+        windows::Win32::Graphics::Gdi::ReleaseDC(None, dc);
+        hz.clamp(60, 240) as u32
+    };
+    log::line(&format!("refresh {hz}Hz"));
+    let tick_ms = (1000 / hz).max(4);
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_TICK, tick_ms, None);
     }
 
     APP.with(|slot| {
@@ -344,9 +383,21 @@ impl App {
             }
         }
         if !first && !frame.refine {
-            // 旧帧留到过渡结束
+            // 翻页：旧图淡出 + 轻微位移
             self.prev = self.frame.take();
+            self.prev_refine = false;
+            self.prev_dir = self.pending_dir;
             self.transition = 0.0;
+            self.transition_dur = 0.18;
+        }
+        if frame.refine && !first {
+            // 精修：旧图留着做交叉淡入
+            if self.prev.is_none() {
+                self.prev = self.frame.take();
+            }
+            self.prev_refine = true;
+            self.transition = 0.0;
+            self.transition_dur = 0.14;
         }
         crate::log::line(&format!(
             "apply {}x{} refine={} zoom={:.4} display_h={:.0}",
@@ -529,6 +580,7 @@ impl App {
         if next == self.index {
             return;
         }
+        self.pending_dir = delta as f32;
         self.index = next;
         self.path = self.folder[next].clone();
         self.open_current();
@@ -566,7 +618,7 @@ impl App {
         }
         if self.mode == Mode::Fullscreen {
             if let Some(bd) = &self.backdrop {
-                self.renderer.image(bd, rect(0.0, 0.0, cw, ch), 1.0);
+                self.renderer.image(bd, rect(0.0, 0.0, cw, ch), 1.0, true);
             }
         }
         // 两种形态统一压暗，避免全屏和窗口的底色不一致
@@ -576,8 +628,13 @@ impl App {
         let (ix, iy, iw, ih) =
             self.view
                 .image_rect(self.image_dims.0, self.image_dims.1, cw as f64, ch as f64);
-        // 打开/关闭时围绕中心缩放
-        let s = (0.94 + 0.06 * self.appear) as f64;
+        // 打开/关闭：0.86 -> 1.0，ease-out（关闭时 ease-in）
+        let e = if self.closing.is_some() {
+            ease_in_cubic(self.appear)
+        } else {
+            ease_out_cubic(self.appear)
+        };
+        let s = (0.86 + 0.14 * e) as f64;
         let cx0 = cw as f64 * 0.5;
         let cy0 = ch as f64 * 0.5;
         let ix2 = cx0 + (ix - cx0) * s;
@@ -585,22 +642,36 @@ impl App {
         let iw2 = iw * s;
         let ih2 = ih * s;
         let dst = rect(ix2 as f32, iy2 as f32, iw2 as f32, ih2 as f32);
+
+        // 动画期间用线性采样，稳定后用高质量
+        let moving = self.appear < 0.999
+            || self.prev.is_some()
+            || (self.zoom_target - self.view.zoom).abs() > 0.002
+            || self.settle.is_some();
+
         if let Some(prev) = &self.prev {
-            // 旧图按自己的宽高比居中，避免过渡时被拉伸
-            let pw = prev.width as f64 * self.view.zoom;
-            let ph = prev.height as f64 * self.view.zoom;
-            let p_dst = rect(
-                (cw as f64 * 0.5 - pw * 0.5) as f32,
-                (ch as f64 * 0.5 - ph * 0.5) as f32,
-                pw as f32,
-                ph as f32,
-            );
-            let a = (1.0 - self.transition).max(0.0);
-            self.renderer.image(&prev.bitmap, p_dst, a);
+            let t = self.transition;
+            let a = (1.0 - t).max(0.0) * e;
+            let p_dst = if self.prev_refine {
+                // 精修：同一矩形，交叉淡入
+                dst
+            } else {
+                // 翻页：旧图按自身比例居中，并沿翻页方向偏移
+                let pw = prev.width as f64 * self.view.zoom;
+                let ph = prev.height as f64 * self.view.zoom;
+                let dx = self.prev_dir * 14.0 * (1.0 - t) * self.dpi;
+                rect(
+                    (cw as f64 * 0.5 - pw * 0.5) as f32 + dx,
+                    (ch as f64 * 0.5 - ph * 0.5) as f32,
+                    pw as f32,
+                    ph as f32,
+                )
+            };
+            self.renderer.image(&prev.bitmap, p_dst, a, !moving);
         }
         if let Some(loaded) = &self.frame {
-            let a = if self.prev.is_some() { self.transition } else { 1.0 } * self.appear;
-            self.renderer.image(&loaded.bitmap, dst, a);
+            let a = if self.prev.is_some() { self.transition } else { 1.0 } * e;
+            self.renderer.image(&loaded.bitmap, dst, a, !moving);
         }
 
         let layout = self.layout();
@@ -762,7 +833,7 @@ impl App {
         self.last_tick = now;
 
         if self.prev.is_some() {
-            self.transition = (self.transition + dt / 0.16).min(1.0);
+            self.transition = (self.transition + dt / self.transition_dur).min(1.0);
             if self.transition >= 1.0 {
                 self.prev = None;
             }
@@ -819,13 +890,13 @@ impl App {
         }
 
         if self.appear < 1.0 && self.closing.is_none() {
-            self.appear = (self.appear + dt / 0.18).min(1.0);
+            self.appear = (self.appear + dt / 0.22).min(1.0);
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
         if self.closing.is_some() {
-            self.appear -= dt / 0.14;
+            self.appear -= dt / 0.16;
             if self.appear <= 0.0 {
                 crate::window::close(self.hwnd);
                 return;
@@ -842,7 +913,8 @@ impl App {
             let dy = self.zoom_anchor.1 - vh as f64 * 0.5;
             let ix = self.view.cx + dx / self.view.zoom;
             let iy = self.view.cy + dy / self.view.zoom;
-            let next = self.view.zoom + (self.zoom_target - self.view.zoom) * 0.30;
+            let k = 1.0 - (-dt as f64 * 14.0).exp();
+            let next = self.view.zoom + (self.zoom_target - self.view.zoom) * k;
             self.view.zoom = next;
             self.view.cx = ix - dx / next;
             self.view.cy = iy - dy / next;
@@ -853,10 +925,24 @@ impl App {
             }
         }
 
+        if let Some((fx, fy, tx, ty, start)) = self.settle {
+            let p = (now.duration_since(start).as_secs_f32() / 0.18).min(1.0);
+            let e = ease_out_cubic(p) as f64;
+            self.view.cx = fx + (tx - fx) * e;
+            self.view.cy = fy + (ty - fy) * e;
+            if p >= 1.0 {
+                self.settle = None;
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+
         let idle = self.last_input.elapsed() > OVERLAY_IDLE;
         let target = if self.pinned_hidden || idle { 0.0 } else { 1.0 };
         if (self.overlay_alpha - target).abs() > 0.01 {
-            self.overlay_alpha += (target - self.overlay_alpha) * 0.25;
+            let k = 1.0 - (-dt * 16.0).exp();
+            self.overlay_alpha += (target - self.overlay_alpha) * k;
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
@@ -876,6 +962,10 @@ impl App {
             let want = ((vw.max(vh) as f64) * self.view.zoom * 1.2).min(8192.0) as u32;
             let decoded = loaded.width.max(loaded.height);
             if want > decoded * 5 / 4 && want > self.requested_side + 256 {
+                log::line(&format!(
+                    "refine request want={want} zoom={:.4} target={:.4} decoded={decoded}",
+                    self.view.zoom, self.zoom_target
+                ));
                 self.requested_side = want;
                 self.decoder.refine(self.path.clone(), self.gen, want);
             }
@@ -906,7 +996,20 @@ impl App {
             }
         }
         unsafe {
-            let cursor = if hover.is_some() {
+            let (vw, vh) = self.client();
+            let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+            let (ix, iy, iw, ih) = self.view.image_rect(
+                self.image_dims.0,
+                self.image_dims.1,
+                vw as f64,
+                vh as f64,
+            );
+            let inside = (x as f64) >= ix
+                && (x as f64) <= ix + iw
+                && (y as f64) >= iy
+                && (y as f64) <= iy + ih;
+            let pannable = inside && self.view.zoom > fit + 1e-6;
+            let cursor = if hover.is_some() || pannable {
                 windows::Win32::UI::WindowsAndMessaging::IDC_HAND
             } else {
                 windows::Win32::UI::WindowsAndMessaging::IDC_ARROW
@@ -949,9 +1052,33 @@ impl App {
             if dx.abs() > 2.0 || dy.abs() > 2.0 {
                 drag.moved = true;
             }
-            self.view.cx = drag.cx - dx / self.view.zoom;
-            self.view.cy = drag.cy - dy / self.view.zoom;
-            self.view.clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+            let zoom = self.view.zoom;
+            let (iw, ih) = (self.image_dims.0, self.image_dims.1);
+            let slack = 90.0 / zoom;
+            let mut cx = drag.cx - dx / zoom;
+            let mut cy = drag.cy - dy / zoom;
+            if iw * zoom > vw as f64 {
+                let (lo, hi) = (vw as f64 * 0.5 / zoom, iw - vw as f64 * 0.5 / zoom);
+                if cx < lo {
+                    cx = lo - ((lo - cx).min(slack) * 0.35);
+                } else if cx > hi {
+                    cx = hi + ((cx - hi).min(slack) * 0.35);
+                }
+            } else {
+                cx = iw * 0.5;
+            }
+            if ih * zoom > vh as f64 {
+                let (lo, hi) = (vh as f64 * 0.5 / zoom, ih - vh as f64 * 0.5 / zoom);
+                if cy < lo {
+                    cy = lo - ((lo - cy).min(slack) * 0.35);
+                } else if cy > hi {
+                    cy = hi + ((cy - hi).min(slack) * 0.35);
+                }
+            } else {
+                cy = ih * 0.5;
+            }
+            self.view.cx = cx;
+            self.view.cy = cy;
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
@@ -1082,6 +1209,24 @@ impl App {
             self.navigate(delta);
             return;
         }
+        if self.drag.take().is_some() {
+            let (vw, vh) = self.client();
+            let mut target = View {
+                zoom: self.view.zoom,
+                cx: self.view.cx,
+                cy: self.view.cy,
+            };
+            target.clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+            if (target.cx - self.view.cx).abs() > 0.5 || (target.cy - self.view.cy).abs() > 0.5 {
+                self.settle = Some((
+                    self.view.cx,
+                    self.view.cy,
+                    target.cx,
+                    target.cy,
+                    Instant::now(),
+                ));
+            }
+        }
         if let Some(b) = self.pressed_button.take() {
             if self.hit_button(x, y) == Some(b) {
                 match b {
@@ -1110,14 +1255,14 @@ impl App {
         }
         let (vw, vh) = self.client();
         let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
-        if self.view.is_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64) {
-            self.view
-                .set_zoom_centered(1.0, self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
-            self.zoom_target = 1.0;
+        let target = if self.view.is_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64) {
+            1.0
         } else {
-            self.view.set_zoom_centered(fit, self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
-            self.zoom_target = fit;
-        }
+            fit
+        };
+        // 交给 tick 缓动，以双击位置为锚点
+        self.zoom_target = target;
+        self.zoom_anchor = (x as f64, y as f64);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
