@@ -12,7 +12,7 @@ The name comes from **mi casa** ("my home" in Spanish). Photos should live in yo
 
 ## Features
 
-- **One exe, ~380 KB.** No third-party DLLs, no installer, no runtime.
+- **One exe, ~700 KB.** No third-party DLLs, no installer, no runtime.
 - **Opens instantly.** Fullscreen, blurred desktop behind the photo, image centred and not stretched to the edges.
 - **Everything the OS can decode:** JPEG / PNG / TIFF / BMP / GIF / WebP / HEIC and more, with EXIF orientation applied.
 - **Big images don't blow up memory.** Decoded at display resolution, not at source resolution.
@@ -30,7 +30,7 @@ You can also drag and drop an image onto `micasa.exe`.
 
 | Input | Action |
 |---|---|
-| Wheel | Zoom at cursor |
+| Wheel | Zoom at cursor (switchable to paging in Settings; Ctrl+wheel always zooms) |
 | Drag (zoomed) | Pan, with rubber-band edges |
 | Double-click image | Toggle fit / 100% |
 | Click image | Show / hide the overlay |
@@ -42,6 +42,23 @@ You can also drag and drop an image onto `micasa.exe`.
 | 0 / 1 | Fit / 100% |
 | F11 | Window / fullscreen |
 | Esc | Close |
+
+## Settings
+
+Click the gear in the top-right corner. Changes apply immediately:
+
+| Setting | Options |
+|---|---|
+| Transparent background | None / light checker / dark checker / solid black / solid white |
+| Image animations | Follow system / on / off (only open, close and paging; preview→main and refine crossfades stay) |
+| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / WebP / HEIC / AVIF / JPEG XL / ICO / JPEG XR / PSD / DDS |
+| Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
+| Wheel action | Zoom / paging |
+| Wrap navigation | On / off |
+| Zoom on open | Fit / 100% |
+| Fullscreen background | Blurred desktop / solid black |
+
+Settings are stored in `%APPDATA%\micasa\settings.ini`. A `micasa.ini` next to the exe takes priority (portable mode).
 
 ## Build
 

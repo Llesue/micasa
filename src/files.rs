@@ -4,23 +4,10 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-const IMAGE_EXTS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "jfif", "png", "bmp", "gif", "tif", "tiff", "webp", "heic", "heif",
-    "avif", "jxl", "ico", "jxr", "wdp", "hdp", "dds", "psd", "psb",
-];
-
-pub fn is_image(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| {
-            let e = e.to_ascii_lowercase();
-            IMAGE_EXTS.contains(&e.as_str())
-        })
-        .unwrap_or(false)
-}
+use crate::settings::Settings;
 
 /// 同一文件夹里的图片，按自然顺序排列，并返回当前文件的下标。
-pub fn siblings(path: &Path) -> (Vec<PathBuf>, usize) {
+pub fn siblings(path: &Path, settings: &Settings) -> (Vec<PathBuf>, usize) {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
@@ -30,7 +17,13 @@ pub fn siblings(path: &Path) -> (Vec<PathBuf>, usize) {
         Ok(rd) => rd
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
-            .filter(|p| p.is_file() && is_image(p))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| settings.allows_ext(e))
+                        .unwrap_or(false)
+            })
             .collect(),
         Err(_) => Vec::new(),
     };
@@ -45,12 +38,19 @@ pub fn siblings(path: &Path) -> (Vec<PathBuf>, usize) {
         natural_cmp(an, bn)
     });
 
-    let index = list
-        .iter()
-        .position(|p| same_file(p, path))
-        .unwrap_or(0);
+    // 当前文件可能属于被关闭的格式：显式打开的文件仍然留在列表里
+    let mut index = list.iter().position(|p| same_file(p, path));
+    if index.is_none() {
+        list.push(path.to_path_buf());
+        list.sort_by(|a, b| {
+            let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            natural_cmp(an, bn)
+        });
+        index = list.iter().position(|p| same_file(p, path));
+    }
 
-    (list, index)
+    (list, index.unwrap_or(0))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {

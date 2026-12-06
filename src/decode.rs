@@ -36,6 +36,8 @@ pub struct Frame {
     pub disp_h: u32,
     /// 原图最长边，用于判断是否已经解到极限，避免小图反复精修
     pub full_side: u32,
+    /// 是否真的含有半透明像素（决定要不要画棋盘格底）
+    pub has_alpha: bool,
     pub pixels: Vec<u8>,
 }
 
@@ -496,9 +498,22 @@ fn decode_preview(
             disp_w: if orientation >= 5 { sh } else { sw },
             disp_h: if orientation >= 5 { sw } else { sh },
             full_side: sw.max(sh),
+            has_alpha: false,
             pixels: buf,
         })
     }
+}
+
+/// JPEG 没有 alpha 通道；其他格式扫一遍，避免给不透明图白画背景。
+fn alpha_capable(path: &std::path::Path) -> bool {
+    match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()) {
+        Some(e) => !matches!(e.as_str(), "jpg" | "jpeg" | "jpe" | "jfif"),
+        None => true,
+    }
+}
+
+fn has_alpha_px(buf: &[u8]) -> bool {
+    buf.chunks_exact(4).any(|p| p[3] != 255)
 }
 
 fn decode_one(
@@ -583,6 +598,7 @@ fn decode_one(
                             disp_w: if orientation >= 5 { sh } else { sw },
                             disp_h: if orientation >= 5 { sw } else { sh },
                             full_side: sw.max(sh),
+                            has_alpha: alpha_capable(path) && has_alpha_px(&buf),
                             pixels: buf,
                         });
                     }
@@ -645,6 +661,7 @@ fn decode_one(
                                     disp_w: if orientation >= 5 { sh } else { sw },
                                     disp_h: if orientation >= 5 { sw } else { sh },
                                     full_side: sw.max(sh),
+                                    has_alpha: false,
                                     pixels: buf,
                                 });
                             }
@@ -732,6 +749,7 @@ fn decode_one(
             disp_w: if orientation >= 5 { sh } else { sw },
             disp_h: if orientation >= 5 { sw } else { sh },
             full_side: sw.max(sh),
+            has_alpha: alpha_capable(path) && has_alpha_px(&buf),
             pixels: buf,
         })
     }

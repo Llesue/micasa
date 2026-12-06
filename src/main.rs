@@ -7,6 +7,8 @@ mod files;
 mod log;
 mod render;
 mod rotate;
+mod settings;
+mod settings_ui;
 mod view;
 mod window;
 

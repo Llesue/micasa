@@ -1,0 +1,261 @@
+//! 用户设置的读写。纯文本 INI，便携模式优先。
+
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AlphaBg {
+    None,
+    CheckerLight,
+    CheckerDark,
+    Black,
+    White,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImageAnim {
+    System,
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OverlayIdle {
+    S1,
+    S2_5,
+    S5,
+    Never,
+}
+
+impl OverlayIdle {
+    pub fn duration(self) -> Option<std::time::Duration> {
+        match self {
+            OverlayIdle::S1 => Some(std::time::Duration::from_secs(1)),
+            OverlayIdle::S2_5 => Some(std::time::Duration::from_millis(2500)),
+            OverlayIdle::S5 => Some(std::time::Duration::from_secs(5)),
+            OverlayIdle::Never => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WheelMode {
+    Zoom,
+    Page,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OpenZoom {
+    Fit,
+    Actual,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FullscreenBg {
+    Backdrop,
+    Black,
+}
+
+pub struct FormatGroup {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub exts: &'static [&'static str],
+}
+
+/// 顺序必须和 Settings::formats 的下标一致。
+pub const FORMAT_GROUPS: &[FormatGroup] = &[
+    FormatGroup { key: "jpeg", label: "JPEG", exts: &["jpg", "jpeg", "jpe", "jfif"] },
+    FormatGroup { key: "png", label: "PNG", exts: &["png"] },
+    FormatGroup { key: "gif", label: "GIF", exts: &["gif"] },
+    FormatGroup { key: "bmp", label: "BMP", exts: &["bmp"] },
+    FormatGroup { key: "tiff", label: "TIFF", exts: &["tif", "tiff"] },
+    FormatGroup { key: "webp", label: "WebP", exts: &["webp"] },
+    FormatGroup { key: "heic", label: "HEIC", exts: &["heic", "heif"] },
+    FormatGroup { key: "avif", label: "AVIF", exts: &["avif"] },
+    FormatGroup { key: "jxl", label: "JPEG XL", exts: &["jxl"] },
+    FormatGroup { key: "ico", label: "ICO", exts: &["ico"] },
+    FormatGroup { key: "jxr", label: "JPEG XR", exts: &["jxr", "wdp", "hdp"] },
+    FormatGroup { key: "psd", label: "PSD", exts: &["psd", "psb"] },
+    FormatGroup { key: "dds", label: "DDS", exts: &["dds"] },
+];
+
+#[derive(Clone)]
+pub struct Settings {
+    pub alpha_bg: AlphaBg,
+    pub image_anim: ImageAnim,
+    pub formats: [bool; FORMAT_GROUPS.len()],
+    pub overlay_idle: OverlayIdle,
+    pub wheel: WheelMode,
+    pub wrap: bool,
+    pub open_zoom: OpenZoom,
+    pub fs_bg: FullscreenBg,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            alpha_bg: AlphaBg::None,
+            image_anim: ImageAnim::System,
+            formats: [true; FORMAT_GROUPS.len()],
+            overlay_idle: OverlayIdle::S2_5,
+            wheel: WheelMode::Zoom,
+            wrap: false,
+            open_zoom: OpenZoom::Fit,
+            fs_bg: FullscreenBg::Backdrop,
+        }
+    }
+}
+
+impl ImageAnim {
+    pub fn enabled(self, system: bool) -> bool {
+        match self {
+            ImageAnim::System => system,
+            ImageAnim::On => true,
+            ImageAnim::Off => false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let mut s = Self::default();
+        let Ok(text) = std::fs::read_to_string(config_path()) else {
+            return s;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim() {
+                "alpha_bg" => {
+                    s.alpha_bg = match value {
+                        "checker_light" => AlphaBg::CheckerLight,
+                        "checker_dark" => AlphaBg::CheckerDark,
+                        "black" => AlphaBg::Black,
+                        "white" => AlphaBg::White,
+                        _ => AlphaBg::None,
+                    };
+                }
+                "image_anim" => {
+                    s.image_anim = match value {
+                        "on" => ImageAnim::On,
+                        "off" => ImageAnim::Off,
+                        _ => ImageAnim::System,
+                    };
+                }
+                "formats" => {
+                    s.formats = [false; FORMAT_GROUPS.len()];
+                    for item in value.split(',') {
+                        if let Some(i) = FORMAT_GROUPS.iter().position(|g| g.key == item.trim()) {
+                            s.formats[i] = true;
+                        }
+                    }
+                }
+                "overlay_idle" => {
+                    s.overlay_idle = match value {
+                        "1" => OverlayIdle::S1,
+                        "5" => OverlayIdle::S5,
+                        "never" => OverlayIdle::Never,
+                        _ => OverlayIdle::S2_5,
+                    };
+                }
+                "wheel" => {
+                    s.wheel = if value == "page" { WheelMode::Page } else { WheelMode::Zoom };
+                }
+                "wrap" => {
+                    s.wrap = matches!(value, "1" | "true" | "yes" | "on");
+                }
+                "open_zoom" => {
+                    s.open_zoom =
+                        if value == "actual" { OpenZoom::Actual } else { OpenZoom::Fit };
+                }
+                "fs_bg" => {
+                    s.fs_bg = if value == "black" { FullscreenBg::Black } else { FullscreenBg::Backdrop };
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        let path = config_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut out = String::from("# micasa settings\nversion=1\n");
+        out.push_str(&format!("alpha_bg={}\n", match self.alpha_bg {
+            AlphaBg::None => "none",
+            AlphaBg::CheckerLight => "checker_light",
+            AlphaBg::CheckerDark => "checker_dark",
+            AlphaBg::Black => "black",
+            AlphaBg::White => "white",
+        }));
+        out.push_str(&format!("image_anim={}\n", match self.image_anim {
+            ImageAnim::System => "system",
+            ImageAnim::On => "on",
+            ImageAnim::Off => "off",
+        }));
+        let keys: Vec<&str> = FORMAT_GROUPS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.formats[*i])
+            .map(|(_, g)| g.key)
+            .collect();
+        out.push_str(&format!("formats={}\n", keys.join(",")));
+        out.push_str(&format!("overlay_idle={}\n", match self.overlay_idle {
+            OverlayIdle::S1 => "1",
+            OverlayIdle::S2_5 => "2.5",
+            OverlayIdle::S5 => "5",
+            OverlayIdle::Never => "never",
+        }));
+        out.push_str(&format!("wheel={}\n", match self.wheel {
+            WheelMode::Zoom => "zoom",
+            WheelMode::Page => "page",
+        }));
+        out.push_str(&format!("wrap={}\n", if self.wrap { 1 } else { 0 }));
+        out.push_str(&format!("open_zoom={}\n", match self.open_zoom {
+            OpenZoom::Fit => "fit",
+            OpenZoom::Actual => "actual",
+        }));
+        out.push_str(&format!("fs_bg={}\n", match self.fs_bg {
+            FullscreenBg::Backdrop => "backdrop",
+            FullscreenBg::Black => "black",
+        }));
+        if let Err(e) = std::fs::write(&path, out) {
+            crate::log::line(&format!("settings save failed: {e}"));
+        }
+    }
+
+    /// 未知扩展名一律不放行；当前打开的文件由 files::siblings 单独兜底。
+    pub fn allows_ext(&self, ext: &str) -> bool {
+        let ext = ext.to_ascii_lowercase();
+        for (i, group) in FORMAT_GROUPS.iter().enumerate() {
+            if group.exts.contains(&ext.as_str()) {
+                return self.formats[i];
+            }
+        }
+        false
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    if let Some(custom) = std::env::var_os("MICASA_CONFIG") {
+        return PathBuf::from(custom);
+    }
+    // 便携模式：exe 旁边有 micasa.ini 就优先用它
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        let portable = dir.join("micasa.ini");
+        if portable.exists() {
+            return portable;
+        }
+    }
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("micasa").join("settings.ini")
+}

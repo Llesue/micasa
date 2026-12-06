@@ -27,6 +27,8 @@ use crate::decode::{Decoder, Event, Frame, WM_FRAME_READY};
 use crate::files;
 use crate::log;
 use crate::render::{rect, Align, Bitmap, Color, Renderer, BG};
+use crate::settings::{AlphaBg, FullscreenBg, OpenZoom, Settings, WheelMode};
+use crate::settings_ui::{Action as SettingsAction, SettingsUi};
 use crate::view::View;
 
 thread_local! {
@@ -50,10 +52,9 @@ fn ease_in_cubic(t: f32) -> f32 {
 }
 
 const TIMER_TICK: usize = 1;
-const OVERLAY_IDLE: Duration = Duration::from_millis(2500);
 const TITLE_H: f32 = 36.0;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
-const CAPSULE_W: f32 = 104.0;
+const CAPSULE_W: f32 = 130.0;
 const CAPSULE_H: f32 = 26.0;
 
 // 右上角加载状态：150ms 内完成就当没发生；转圈至少停留 300ms 再切对勾；
@@ -75,6 +76,7 @@ struct Loaded {
     height: u32,
     full_side: u32,
     is_preview: bool,
+    has_alpha: bool,
 }
 
 /// 右上角加载指示的状态机。refine 不参与，避免每次缩放都转圈。
@@ -157,6 +159,10 @@ struct App {
     last_capsule: (f32, f32, f32, f32),
     load_mark: LoadMark,
     animations: bool,
+    image_anim: bool,
+    settings: Settings,
+    settings_ui: SettingsUi,
+    modal_click_swallow: bool,
     last_title_click: Option<(Instant, f32, f32)>,
     dbl_test: Option<(Instant, u8)>,
     anim_logged: u8,
@@ -205,7 +211,10 @@ pub fn run(path: PathBuf) -> Result<()> {
         DragAcceptFiles(hwnd, true);
     }
     let decoder = Decoder::spawn(hwnd);
-    let (folder, index) = files::siblings(&path);
+    let settings = Settings::load();
+    let animations = crate::window::animations_enabled();
+    let image_anim = settings.image_anim.enabled(animations);
+    let (folder, index) = files::siblings(&path, &settings);
 
     let app = App {
         hwnd,
@@ -251,7 +260,11 @@ pub fn run(path: PathBuf) -> Result<()> {
         flow: std::env::var_os("MICASA_FLOW").map(|_| (Instant::now(), 0)),
         last_capsule: (0.0, 0.0, 0.0, 0.0),
         load_mark: LoadMark::Idle,
-        animations: crate::window::animations_enabled(),
+        animations,
+        image_anim,
+        settings,
+        settings_ui: SettingsUi::new(),
+        modal_click_swallow: false,
         last_title_click: None,
         dbl_test: std::env::var_os("MICASA_DBLTEST").map(|_| (Instant::now(), 0)),
         anim_logged: 0,
@@ -263,6 +276,13 @@ pub fn run(path: PathBuf) -> Result<()> {
     };
 
     APP.with(|slot| *slot.borrow_mut() = Some(app));
+    if std::env::var_os("MICASA_SETTINGS").is_some() {
+        APP.with(|slot| {
+            if let Some(app) = slot.borrow_mut().as_mut() {
+                app.settings_ui.show();
+            }
+        });
+    }
 
     enter_fullscreen(hwnd, mon);
     log::line("fullscreen set");
@@ -373,12 +393,18 @@ impl App {
 
     fn begin_close(&mut self) {
         if self.closing.is_none() {
-            self.closing = Some(Instant::now());
+            if self.image_anim {
+                self.closing = Some(Instant::now());
+            } else {
+                // 跳过 160ms 淡出，下一个 tick 立即销毁窗口
+                self.closing = Some(Instant::now() - Duration::from_secs(1));
+                self.appear = 0.0;
+            }
         }
     }
 
     fn open_path(&mut self, path: PathBuf) {
-        let (folder, index) = files::siblings(&path);
+        let (folder, index) = files::siblings(&path, &self.settings);
         self.path = path;
         self.folder = folder;
         self.index = index;
@@ -398,6 +424,7 @@ impl App {
         self.appear = 0.0;
         self.last_input = Instant::now();
         self.overlay_alpha = 1.0;
+        log::line(&format!("folder n={} index={}", self.folder.len(), self.index));
         let side = self.max_side();
         self.decoder.request(self.path.clone(), self.gen, side);
         unsafe {
@@ -428,7 +455,7 @@ impl App {
                 self.prev_refine = true;
                 self.transition = 0.0;
                 self.transition_dur = 0.14;
-            } else {
+            } else if self.image_anim || was_preview {
                 self.prev = self.frame.take();
                 // 缩略图 -> 主图：同一矩形交叉淡入；翻页：带位移
                 self.prev_refine = was_preview;
@@ -453,6 +480,7 @@ impl App {
                     height: frame.height,
                     full_side: frame.full_side,
                     is_preview: frame.preview,
+                    has_alpha: frame.has_alpha,
                 });
                 self.image_dims = disp;
                 log::line(&format!(
@@ -464,6 +492,13 @@ impl App {
                 if first {
                     self.view.reset_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
                     self.zoom_target = self.view.zoom;
+                    if !self.image_anim {
+                        self.appear = 1.0;
+                    }
+                    if self.settings.open_zoom == OpenZoom::Actual {
+                        self.zoom_target = 1.0;
+                        self.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
+                    }
                     if std::env::var_os("MICASA_TOGGLE").is_some() && !self.toggled_once {
                         self.toggled_once = true;
                         self.toggle_mode();
@@ -668,10 +703,15 @@ impl App {
             return;
         }
         let len = self.folder.len() as isize;
-        let next = (self.index as isize + delta).clamp(0, len - 1) as usize;
+        let next = if self.settings.wrap {
+            (self.index as isize + delta).rem_euclid(len) as usize
+        } else {
+            (self.index as isize + delta).clamp(0, len - 1) as usize
+        };
         if next == self.index {
             return;
         }
+        log::line(&format!("navigate {} -> {} n={}", self.index, next, len));
         self.pending_dir = delta as f32;
         self.index = next;
         self.path = self.folder[next].clone();
@@ -709,18 +749,25 @@ impl App {
             return;
         }
 
-        // 全屏：不透明底 + 桌面快照；窗口：亚克力失败时用不透明底
-        if self.mode == Mode::Fullscreen || !self.acrylic {
-            self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
-        }
         if self.mode == Mode::Fullscreen {
-            if let Some(bd) = &self.backdrop {
-                self.renderer.image(bd, rect(0.0, 0.0, fw, fh), 1.0, true);
+            if self.settings.fs_bg == FullscreenBg::Backdrop {
+                self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
+                if let Some(bd) = &self.backdrop {
+                    self.renderer.image(bd, rect(0.0, 0.0, fw, fh), 1.0, true);
+                }
+                // 压暗，避免全屏和窗口的底色不一致
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.45));
+            } else {
+                self.renderer.fill(rect(0.0, 0.0, fw, fh), Color::rgb(0, 0, 0));
             }
+        } else {
+            if !self.acrylic {
+                self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
+            }
+            self.renderer
+                .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.45));
         }
-        // 两种形态统一压暗，避免全屏和窗口的底色不一致
-        self.renderer
-            .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.45));
 
         let (ix, iy, iw, ih) =
             self.view
@@ -771,6 +818,9 @@ impl App {
         if let Some(loaded) = &self.frame {
             let a = if self.prev.is_some() { self.transition } else { 1.0 } * e;
             let hq = !moving && !loaded.is_preview;
+            if loaded.has_alpha {
+                draw_alpha_bg(&mut self.renderer, self.settings.alpha_bg, dst, a);
+            }
             self.renderer.image(&loaded.bitmap, dst, a, hq);
         }
 
@@ -828,7 +878,7 @@ impl App {
                 1.0,
             );
 
-            let icons = ["⇱", "↺", "↻", "✕"];
+            let icons = ["⇱", "↺", "↻", "⚙", "✕"];
             for (i, glyph) in icons.iter().enumerate() {
                 let slot = layout.capsule.left + (i as f32) * 26.0 * self.dpi;
                 if self.pressed_button == Some(i) || self.hover_button == Some(i) {
@@ -918,6 +968,15 @@ impl App {
                 .ok();
         }
 
+        let ui_settings = &self.settings;
+        self.settings_ui.draw(
+            &mut self.renderer,
+            ui_settings,
+            self.dpi,
+            cw,
+            ch,
+        );
+
         if !self.shot_done {
             if let Some(path) = &self.shot_path {
                 if self.frame.is_some() && self.appear > 0.99 {
@@ -927,6 +986,29 @@ impl App {
             }
         }
         let _ = self.renderer.end();
+    }
+
+    fn apply_settings_action(&mut self, action: SettingsAction) {
+        match action {
+            SettingsAction::None => return,
+            SettingsAction::Close => {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+                return;
+            }
+            SettingsAction::Changed | SettingsAction::Reset => {}
+        }
+        self.settings.save();
+        self.image_anim = self.settings.image_anim.enabled(self.animations);
+        let (folder, index) = files::siblings(&self.path, &self.settings);
+        self.folder = folder;
+        self.index = index;
+        self.last_input = Instant::now();
+        log::line("settings changed");
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     /// 主图到位。转圈已经在转的话，至少让它转满 300ms 再切对勾，避免抽一下。
@@ -1257,8 +1339,22 @@ impl App {
             }
         }
 
-        let idle = self.last_input.elapsed() > OVERLAY_IDLE;
-        let target = if self.pinned_hidden || idle { 0.0 } else { 1.0 };
+        if self.settings_ui.is_active() && self.settings_ui.tick(dt) {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+        let idle = match self.settings.overlay_idle.duration() {
+            Some(t) => self.last_input.elapsed() > t,
+            None => false,
+        };
+        let target = if self.settings_ui.is_active() {
+            1.0
+        } else if self.pinned_hidden || idle {
+            0.0
+        } else {
+            1.0
+        };
         if (self.overlay_alpha - target).abs() > 0.01 {
             let k = 1.0 - (-dt * 16.0).exp();
             self.overlay_alpha += (target - self.overlay_alpha) * k;
@@ -1268,7 +1364,7 @@ impl App {
         }
 
         // 界面全隐时把光标也藏起来
-        if self.overlay_alpha < 0.05 && !self.cursor_hidden {
+        if self.overlay_alpha < 0.05 && !self.cursor_hidden && !self.settings_ui.is_active() {
             unsafe {
                 ShowCursor(false);
             }
@@ -1314,6 +1410,22 @@ impl App {
                 ShowCursor(true);
             }
             self.cursor_hidden = false;
+        }
+        if self.settings_ui.open {
+            unsafe {
+                if let Ok(h) = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                    None,
+                    windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
+                ) {
+                    SetCursor(Some(h));
+                }
+            }
+            if self.settings_ui.on_move(x, y) {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+            return;
         }
         if self.pinned_hidden {
             let dx = x - self.pin_anchor.0;
@@ -1429,7 +1541,7 @@ impl App {
             return None;
         }
         let slot = ((x - layout.capsule.left) / (26.0 * self.dpi)).floor() as i32;
-        if (0..4).contains(&slot) {
+        if (0..5).contains(&slot) {
             Some(slot as usize)
         } else {
             None
@@ -1463,6 +1575,15 @@ impl App {
 
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
+        if self.settings_ui.open {
+            let action = self.settings_ui.on_down(x, y, &mut self.settings);
+            self.modal_click_swallow = true;
+            self.apply_settings_action(action);
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            return;
+        }
         if let Some(b) = self.hit_button(x, y) {
             self.pressed_button = Some(b);
             return;
@@ -1503,6 +1624,13 @@ impl App {
     }
 
     fn on_lbutton_up(&mut self, x: f32, y: f32) {
+        if self.modal_click_swallow {
+            self.modal_click_swallow = false;
+            return;
+        }
+        if self.settings_ui.open {
+            return;
+        }
         if self.title_drag.take().is_some() {
             unsafe {
                 let _ = ReleaseCapture();
@@ -1567,7 +1695,11 @@ impl App {
                     0 => self.toggle_mode(),
                     1 => self.rotate(false),
                     2 => self.rotate(true),
-                    3 => self.begin_close(),
+                    3 => {
+                        self.settings_ui.show();
+                        self.last_input = Instant::now();
+                    }
+                    4 => self.begin_close(),
                     _ => {}
                 }
             }
@@ -1577,6 +1709,9 @@ impl App {
     }
 
     fn on_double_click(&mut self, x: f32, y: f32) {
+        if self.settings_ui.open {
+            return;
+        }
         if self.hit_button(x, y).is_some() {
             return;
         }
@@ -1596,11 +1731,23 @@ impl App {
         self.animate_to_zoom(target, Some((x as f64, y as f64)));
     }
 
-    fn on_wheel(&mut self, screen: (i32, i32), delta: f32) {
+    fn on_wheel(&mut self, screen: (i32, i32), delta: f32, ctrl: bool) {
         self.last_input = Instant::now();
         let mut pt = POINT { x: screen.0, y: screen.1 };
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt);
+        }
+        if self.settings_ui.open {
+            if self.settings_ui.on_wheel(pt.x as f32, pt.y as f32, delta, self.dpi) {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+            return;
+        }
+        if self.settings.wheel == WheelMode::Page && !ctrl {
+            self.navigate(if delta > 0.0 { -1 } else { 1 });
+            return;
         }
         let (vw, vh) = self.client();
         let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
@@ -1611,6 +1758,21 @@ impl App {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+    }
+}
+
+fn draw_alpha_bg(
+    r: &mut Renderer,
+    bg: AlphaBg,
+    dst: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+    opacity: f32,
+) {
+    match bg {
+        AlphaBg::None => {}
+        AlphaBg::CheckerLight => r.fill_checker(dst, false, opacity),
+        AlphaBg::CheckerDark => r.fill_checker(dst, true, opacity),
+        AlphaBg::Black => r.fill(dst, Color::rgba(0, 0, 0, opacity)),
+        AlphaBg::White => r.fill(dst, Color::rgba(255, 255, 255, opacity)),
     }
 }
 
@@ -1694,8 +1856,9 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+            let ctrl = (wparam.0 & 0x0008) != 0;
             let screen = (loword(lparam) as i16 as i32, hiword(lparam) as i16 as i32);
-            with_app(|app| app.on_wheel(screen, delta));
+            with_app(|app| app.on_wheel(screen, delta, ctrl));
             Some(LRESULT(0))
         }
         WM_KEYDOWN => {
@@ -1806,6 +1969,15 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
 
 fn on_key(app: &mut App, vk: u16) {
     app.last_input = Instant::now();
+    if app.settings_ui.open {
+        if vk == VK_ESCAPE.0 {
+            app.settings_ui.hide();
+            unsafe {
+                let _ = InvalidateRect(Some(app.hwnd), None, false);
+            }
+        }
+        return;
+    }
     match vk {
         v if v == VK_ESCAPE.0 => app.begin_close(),
         v if v == VK_LEFT.0 => app.navigate(-1),

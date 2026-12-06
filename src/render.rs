@@ -11,14 +11,15 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DeviceContext, D2D1_EXTEND_MODE_CLAMP,
+    D2D1CreateFactory, ID2D1DeviceContext, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1Factory1, ID2D1SolidColorBrush,
     D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
-    D2D1_COLOR_SPACE_SRGB,
+    D2D1_COLOR_SPACE_SRGB, D2D1_BITMAP_BRUSH_PROPERTIES1,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,     D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    ID2D1BitmapBrush1, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -27,7 +28,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS,
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -85,6 +86,8 @@ pub struct Renderer {
     _visual: IDCompositionVisual,
     width: u32,
     height: u32,
+    checker_light: Option<ID2D1BitmapBrush1>,
+    checker_dark: Option<ID2D1BitmapBrush1>,
     pub snapshot: Option<String>,
 }
 
@@ -171,6 +174,8 @@ impl Renderer {
                 _visual: visual,
                 width,
                 height,
+                checker_light: None,
+                checker_dark: None,
                 snapshot: None,
             })
         }
@@ -365,6 +370,107 @@ impl Renderer {
             };
             self.d2d.FillRectangle(&rect, &brush);
         }
+    }
+
+    pub fn measure(&self, text: &str, size: f32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let format = if (size - 13.0).abs() < 0.01 {
+            self.text_small.clone()
+        } else {
+            match make_format(&self.dwrite, size) {
+                Ok(f) => f,
+                Err(_) => return text.chars().count() as f32 * size * 0.6,
+            }
+        };
+        unsafe {
+            let layout = self
+                .dwrite
+                .CreateTextLayout(&wide, &format, 4096.0, 100.0)
+                .ok();
+            let Some(layout) = layout else {
+                return text.chars().count() as f32 * size * 0.6;
+            };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_ok() {
+                m.widthIncludingTrailingWhitespace
+            } else {
+                text.chars().count() as f32 * size * 0.6
+            }
+        }
+    }
+
+    pub fn push_clip(&mut self, rect: D2D_RECT_F) {
+        unsafe {
+            self.d2d.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn pop_clip(&mut self) {
+        unsafe {
+            self.d2d.PopAxisAlignedClip();
+        }
+    }
+
+    /// 透明图片背后的棋盘格。图案固定在屏幕上，不随缩放变化。
+    pub fn fill_checker(&mut self, dst: D2D_RECT_F, dark: bool, opacity: f32) {
+        let brush = match self.checker_brush(dark) {
+            Some(b) => b,
+            None => {
+                let c = if dark { Color::rgb(34, 34, 38) } else { Color::rgb(230, 230, 230) };
+                let c = Color(c.0, c.1, c.2, opacity);
+                self.fill(dst, c);
+                return;
+            }
+        };
+        unsafe {
+            let _ = brush.SetOpacity(opacity);
+            self.d2d.FillRectangle(&dst, &brush);
+        }
+    }
+
+    fn checker_brush(&mut self, dark: bool) -> Option<ID2D1BitmapBrush1> {
+        if let Some(b) = if dark { &self.checker_dark } else { &self.checker_light } {
+            return Some(b.clone());
+        }
+        // 20x20 的 2x2 棋盘，每格 10px
+        let mut px = vec![0u8; 20 * 20 * 4];
+        for y in 0..20usize {
+            for x in 0..20usize {
+                let even = (x / 10 + y / 10) % 2 == 0;
+                let (r, g, b) = if dark {
+                    if even { (46, 46, 50) } else { (32, 32, 36) }
+                } else if even {
+                    (255, 255, 255)
+                } else {
+                    (214, 214, 214)
+                };
+                let i = (y * 20 + x) * 4;
+                px[i] = b;
+                px[i + 1] = g;
+                px[i + 2] = r;
+                px[i + 3] = 255;
+            }
+        }
+        let bmp = self.upload(20, 20, &px).ok()?;
+        let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+            extendModeX: D2D1_EXTEND_MODE_WRAP,
+            extendModeY: D2D1_EXTEND_MODE_WRAP,
+            interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+        };
+        let brush = unsafe {
+            self.d2d
+                .CreateBitmapBrush(&bmp.0, Some(&props), None)
+                .ok()?
+        };
+        if dark {
+            self.checker_dark = Some(brush.clone());
+        } else {
+            self.checker_light = Some(brush.clone());
+        }
+        Some(brush)
     }
 
     pub fn image(&mut self, bmp: &Bitmap, dst: D2D_RECT_F, opacity: f32, high_quality: bool) {
