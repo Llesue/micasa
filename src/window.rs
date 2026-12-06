@@ -1,5 +1,5 @@
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
     DWMWA_CLOAK, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -7,8 +7,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, GetStockObject, MonitorFromWindow, BLACK_BRUSH, HBRUSH, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
+    GetStockObject, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -16,11 +17,12 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
     GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
-    IDC_ARROW, MB_ICONERROR, MB_OK, MSG, SPI_GETCLIENTAREAANIMATION,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOW, WINDOW_EX_STYLE, WM_COPYDATA,
-    WM_DESTROY, WM_NCCALCSIZE, WNDCLASSW, WINDOW_STYLE, WS_MAXIMIZEBOX, WS_POPUP,
-    WS_THICKFRAME,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK, MSG,
+    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOW,
+    SW_SHOWNOACTIVATE, ULW_OPAQUE, WINDOW_EX_STYLE, WM_COPYDATA, WM_DESTROY, WM_NCCALCSIZE,
+    WNDCLASSW, WINDOW_STYLE, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    WS_POPUP, WS_THICKFRAME, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
 };
 
 static CLASS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
@@ -305,6 +307,109 @@ pub fn cloak(hwnd: HWND, on: bool) {
 pub fn flush_composition() {
     unsafe {
         let _ = DwmFlush();
+    }
+}
+
+/// 在切换窗口几何的瞬间盖住整个显示器，内容是切换前的屏幕快照。
+/// 这样 cloak 主窗口的那几帧不会露出桌面。
+pub fn show_cover(mon: RECT) -> Option<HWND> {
+    let width = (mon.right - mon.left).max(1);
+    let height = (mon.bottom - mon.top).max(1);
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let mem = CreateCompatibleDC(Some(screen));
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = width;
+        bmi.bmiHeader.biHeight = -height;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
+
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let dib = match CreateDIBSection(Some(screen), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(d) => d,
+            Err(_) => {
+                let _ = DeleteDC(mem);
+                ReleaseDC(None, screen);
+                return None;
+            }
+        };
+        let old = SelectObject(mem, dib.into());
+        let ok = BitBlt(mem, 0, 0, width, height, Some(screen), mon.left, mon.top, SRCCOPY).is_ok();
+        SelectObject(mem, old);
+
+        if !ok {
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+            return None;
+        }
+
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+            w!("Static"),
+            w!(""),
+            WS_POPUP,
+            mon.left,
+            mon.top,
+            width,
+            height,
+            None,
+            None,
+            None,
+            None,
+        )
+        .ok();
+
+        let result = if let Some(h) = hwnd {
+            let dst = POINT { x: 0, y: 0 };
+            let src = POINT { x: 0, y: 0 };
+            let size = SIZE { cx: width, cy: height };
+            let upd = UpdateLayeredWindow(
+                h,
+                Some(screen),
+                Some(&dst),
+                Some(&size),
+                Some(mem),
+                Some(&src),
+                Default::default(),
+                None,
+                ULW_OPAQUE,
+            );
+            if upd.is_ok() {
+                let _ = SetWindowPos(
+                    h,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                Some(h)
+            } else {
+                let _ = DestroyWindow(h);
+                None
+            }
+        } else {
+            None
+        };
+
+        let _ = DeleteObject(dib.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        result
+    }
+}
+
+pub fn hide_cover(hwnd: HWND) {
+    unsafe {
+        let _ = DestroyWindow(hwnd);
     }
 }
 
