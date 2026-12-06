@@ -1206,7 +1206,6 @@ impl App {
         if iw <= 0.0 || ih <= 0.0 {
             return;
         }
-        let fit = View::fit_zoom(iw, ih, vw as f64, vh as f64);
         let mut cx1 = iw * 0.5;
         let mut cy1 = ih * 0.5;
         let mut anchor_path = None;
@@ -1215,12 +1214,11 @@ impl App {
             let dy = ay - vh as f64 * 0.5;
             let ix = self.view.cx + dx / self.view.zoom;
             let iy = self.view.cy + dy / self.view.zoom;
-            // 缩小回 fit 也需要锚点路径：先围绕鼠标缩小，等图小于视口再归中。
+            // 缩小也全程钉住鼠标下的图像点，不再在终点归中；
+            // fit 只决定比例，位置由缩放锚点决定。
             anchor_path = Some((ix, iy, dx, dy));
-            if (z1 - fit).abs() > 1e-4 {
-                cx1 = ix - dx / z1;
-                cy1 = iy - dy / z1;
-            }
+            cx1 = ix - dx / z1;
+            cy1 = iy - dy / z1;
         }
         let mut target = View { zoom: z1, cx: cx1, cy: cy1 };
         target.snap(iw, ih, vw as f64, vh as f64);
@@ -3430,7 +3428,7 @@ impl App {
                     cx = hi + ((cx - hi).min(slack) * 0.35);
                 }
             } else {
-                cx = iw * 0.5;
+                cx = drag.cx;
             }
             if ih * zoom > vh as f64 {
                 let (lo, hi) = (vh as f64 * 0.5 / zoom, ih - vh as f64 * 0.5 / zoom);
@@ -3440,7 +3438,7 @@ impl App {
                     cy = hi + ((cy - hi).min(slack) * 0.35);
                 }
             } else {
-                cy = ih * 0.5;
+                cy = drag.cy;
             }
             self.view.cx = cx;
             self.view.cy = cy;
