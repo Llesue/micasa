@@ -34,5 +34,10 @@ else
   CARGO="~/.cargo/bin/cargo ${ACTION}"
 fi
 
+TARGET_ENV="${TARGET//-/_}"
+# lcms2 是 C 源码，需要 clang-cl 以及 Windows SDK 的头文件路径
+C_ENV="CC_${TARGET_ENV}=clang-cl CXX_${TARGET_ENV}=clang-cl AR_${TARGET_ENV}=llvm-lib"
+CFLAGS_VAL="-imsvc \$HOME/.cache/cargo-xwin/xwin/crt/include -imsvc \$HOME/.cache/cargo-xwin/xwin/sdk/include/ucrt -imsvc \$HOME/.cache/cargo-xwin/xwin/sdk/include/um -imsvc \$HOME/.cache/cargo-xwin/xwin/sdk/include/shared"
+
 echo "==> ${CARGO} --target ${TARGET} ${EXTRA}"
-ssh "${HOST}" "cd ~/${REMOTE_DIR} && exec ${CARGO} --target ${TARGET} ${EXTRA}"
+ssh "${HOST}" "cd ~/${REMOTE_DIR} && export ${C_ENV} && export CFLAGS_${TARGET_ENV}=\"${CFLAGS_VAL}\" && exec ${CARGO} --target ${TARGET} ${EXTRA}"

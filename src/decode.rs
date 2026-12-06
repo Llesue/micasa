@@ -11,7 +11,7 @@ use std::sync::Arc;
 use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Imaging::{
-    IWICBitmapSource, IWICColorContext, IWICImagingFactory, WICBitmapDitherTypeNone,
+    IWICImagingFactory, WICBitmapDitherTypeNone,
     WICBitmapInterpolationModeHighQualityCubic, WICDecodeMetadataCacheOnDemand,
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat32bppPBGRA,
 };
@@ -404,7 +404,7 @@ fn decode_one(
                             "decode CMYK dct src={}x{} -> {}x{}",
                             sw, sh, w, h
                         ));
-                        match cmyk_to_bgra(factory, icc.as_deref(), raw, w, h) {
+                        match cmyk_to_bgra(icc.as_deref(), raw, w, h) {
                             Ok(out) => {
                                 let (buf, dw, dh) = apply_orientation(out, w, h, orientation);
                                 crate::log::line(&format!(
@@ -448,7 +448,7 @@ fn decode_one(
             if scaler.CopyPixels(std::ptr::null(), stride, &mut raw).is_err() {
                 return Err("读取 CMYK 像素失败".into());
             }
-            match cmyk_to_bgra(factory, icc.as_deref(), raw, tw, th) {
+            match cmyk_to_bgra(icc.as_deref(), raw, tw, th) {
                 Ok(v) => buf = v,
                 Err(e) => {
                     crate::log::line(&format!("cmyk transform failed: {e}"));
@@ -501,77 +501,40 @@ fn decode_one(
 }
 
 
-/// CMYK -> sRGB。优先文件内嵌 profile，其次系统自带的 CMYK profile。
-fn cmyk_to_bgra(
-    factory: &IWICImagingFactory,
-    embedded: Option<&[u8]>,
-    raw: Vec<u8>,
-    w: u32,
-    h: u32,
-) -> windows::core::Result<Vec<u8>> {
-    unsafe {
-
-        let src_ctx = match embedded {
-            Some(bytes) => {
-                let ctx = factory.CreateColorContext()?;
-                ctx.InitializeFromMemory(bytes)?;
-                crate::log::line(&format!("cmyk profile: embedded {} bytes", bytes.len()));
-                ctx
-            }
-            None => system_profile(factory)?,
-        };
-        let srgb = factory.CreateColorContext()?;
-        srgb.InitializeFromExifColorSpace(1)?;
-        let bmp = factory.CreateBitmap(
-            w,
-            h,
-            &GUID_WICPixelFormat32bppCMYK,
-            windows::Win32::Graphics::Imaging::WICBitmapCacheOnLoad,
-        )?;
-        {
-            let rect = windows::Win32::Graphics::Imaging::WICRect {
-                X: 0,
-                Y: 0,
-                Width: w as i32,
-                Height: h as i32,
-            };
-            let lock = bmp.Lock(
-                &rect,
-                windows::Win32::Graphics::Imaging::WICBitmapLockWrite.0 as u32,
-            )?;
-            let mut dst = std::ptr::null_mut();
-            let mut size = 0u32;
-            lock.GetDataPointer(&mut size, &mut dst)?;
-            std::ptr::copy_nonoverlapping(raw.as_ptr(), dst, raw.len());
+/// CMYK -> sRGB。用 lcms2，和 ImageMagick 同一个引擎。
+fn cmyk_to_bgra(embedded: Option<&[u8]>, raw: Vec<u8>, _w: u32, _h: u32) -> Result<Vec<u8>, String> {
+    let profile_bytes = match embedded {
+        Some(b) => b.to_vec(),
+        None => {
+            let path = system_cmyk_profile().ok_or("找不到 CMYK profile")?;
+            std::fs::read(&path).map_err(|e| format!("读取 profile 失败: {e}"))?
         }
+    };
+    let t0 = std::time::Instant::now();
+    let src = lcms2::Profile::new_icc(&profile_bytes).map_err(|e| format!("profile 无效: {e}"))?;
+    let dst = lcms2::Profile::new_srgb();
+    let tr = lcms2::Transform::new(
+        &src,
+        lcms2::PixelFormat::CMYK_8,
+        &dst,
+        lcms2::PixelFormat::BGRA_8,
+        lcms2::Intent::Perceptual,
+    )
+    .map_err(|e| format!("建立色彩转换失败: {e}"))?;
 
-        let ct = factory.CreateColorTransformer()?;
-        ct.Initialize(&bmp, &src_ctx, &srgb, &GUID_WICPixelFormat32bppPBGRA)?;
-        let stride = w * 4;
-        let mut buf = vec![0u8; (stride * h) as usize];
-        ct.CopyPixels(std::ptr::null(), stride, &mut buf)?;
-        Ok(buf)
+    let t1 = std::time::Instant::now();
+    let mut out = vec![0u8; raw.len()];
+    tr.transform_pixels(&raw, &mut out);
+    crate::log::line(&format!(
+        "lcms profile={:?} transform={:?}",
+        t1 - t0,
+        t1.elapsed()
+    ));
+    // lcms 输出的 alpha 未定义，统一置为不透明
+    for px in out.chunks_exact_mut(4) {
+        px[3] = 255;
     }
-}
-
-fn system_profile(
-    factory: &IWICImagingFactory,
-) -> windows::core::Result<IWICColorContext> {
-    unsafe {
-        if let Some(path) = system_cmyk_profile() {
-            let ctx = factory.CreateColorContext()?;
-            let wide: Vec<u16> = path
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            ctx.InitializeFromFilename(windows::core::PCWSTR(wide.as_ptr()))?;
-            crate::log::line(&format!("cmyk profile: {}", path.display()));
-            return Ok(ctx);
-        }
-        crate::log::line("cmyk profile: none");
-        factory.CreateColorContext()
-    }
+    Ok(out)
 }
 
 fn system_cmyk_profile() -> Option<std::path::PathBuf> {
@@ -615,6 +578,8 @@ fn system_cmyk_profile() -> Option<std::path::PathBuf> {
     best
 }
 
+/// 有些编码器（例如微信导出）把 JPEG 组件 ID 写成 0/1/2，
+/// WIC 会因此跳过 YCbCr 转换，画面变暗发绿。这里把 ID 改回 1/2/3。
 /// 把源像素按 EXIF 方向转成显示方向。像素格式是 4 字节 BGRA。
 fn apply_orientation(src: Vec<u8>, w: u32, h: u32, orientation: u16) -> (Vec<u8>, u32, u32) {
     if orientation <= 1 || orientation > 8 {
