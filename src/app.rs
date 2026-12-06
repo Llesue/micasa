@@ -3378,7 +3378,6 @@ impl App {
         }
         unsafe {
             let (vw, vh) = self.content();
-            let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
             let (ix, iy, iw, ih) = self.view.image_rect(
                 self.image_dims.0,
                 self.image_dims.1,
@@ -3389,8 +3388,7 @@ impl App {
                 && (x as f64) <= ix + iw
                 && (y as f64) >= iy
                 && (y as f64) <= iy + ih;
-            let pannable = inside && self.view.zoom > fit + 1e-6;
-            let cursor = if hover.is_some() || pannable {
+            let cursor = if hover.is_some() || inside {
                 windows::Win32::UI::WindowsAndMessaging::IDC_HAND
             } else {
                 windows::Win32::UI::WindowsAndMessaging::IDC_ARROW
@@ -3427,8 +3425,6 @@ impl App {
                 } else if cx > hi {
                     cx = hi + ((cx - hi).min(slack) * 0.35);
                 }
-            } else {
-                cx = drag.cx;
             }
             if ih * zoom > vh as f64 {
                 let (lo, hi) = (vh as f64 * 0.5 / zoom, ih - vh as f64 * 0.5 / zoom);
@@ -3437,8 +3433,6 @@ impl App {
                 } else if cy > hi {
                     cy = hi + ((cy - hi).min(slack) * 0.35);
                 }
-            } else {
-                cy = drag.cy;
             }
             self.view.cx = cx;
             self.view.cy = cy;
@@ -3595,18 +3589,18 @@ impl App {
             && (x as f64) <= ix + iw
             && (y as f64) >= iy
             && (y as f64) <= iy + ih;
-        let zoomed = self.view.zoom > View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64) + 1e-6;
-
         if inside {
             self.pending_click = Some((x, y, Instant::now()));
-        }
-        if inside && zoomed {
+            // 小图也能拖：把图从屏幕边缘拉回来，或者移到任意位置。
             self.drag = Some(Drag {
                 start: (x, y),
                 cx: self.view.cx,
                 cy: self.view.cy,
                 moved: false,
             });
+            unsafe {
+                SetCapture(self.hwnd);
+            }
         } else if !inside && self.mode == Mode::Fullscreen {
             // 全屏下点空白：切窗口
             self.toggle_mode();
@@ -3673,7 +3667,11 @@ impl App {
             self.navigate(delta);
             return;
         }
+        let drag_start = self.drag.as_ref().map(|d| d.start);
         if self.drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
             let (vw, vh) = self.content();
             let mut target = View {
                 zoom: self.view.zoom,
@@ -3688,6 +3686,13 @@ impl App {
                     target.cx,
                     target.cy,
                     Instant::now(),
+                ));
+            }
+            if std::env::var_os("MICASA_ANIMLOG").is_some() {
+                let (sx, sy) = drag_start.unwrap_or((0.0, 0.0));
+                log::line(&format!(
+                    "drag end start=({sx:.0},{sy:.0}) end=({x:.0},{y:.0}) cx={:.1} cy={:.1} zoom={:.4}",
+                    self.view.cx, self.view.cy, self.view.zoom
                 ));
             }
         }
