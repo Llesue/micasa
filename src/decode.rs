@@ -138,6 +138,47 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
 }
 
 
+
+/// 从 JPEG 的 APP2 段里提取内嵌 ICC（WIC 的 GetColorContexts 不可靠）
+fn extract_icc(path: &std::path::Path) -> Option<Vec<u8>> {
+    let data = std::fs::read(path).ok()?;
+    let mut chunks: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut i = 2usize;
+    while i + 4 <= data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let m = data[i + 1];
+        if m == 0xD8 || m == 0x01 || (0xD0..=0xD7).contains(&m) {
+            i += 2;
+            continue;
+        }
+        if m == 0xDA || m == 0xD9 {
+            break;
+        }
+        let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+        if len < 2 || i + 2 + len > data.len() {
+            break;
+        }
+        if m == 0xE2 && len > 16 && &data[i + 4..i + 16] == b"ICC_PROFILE\0" {
+            let seq = data[i + 16];
+            let body = &data[i + 18..i + 2 + len];
+            chunks.push((seq, body.to_vec()));
+        }
+        i += 2 + len;
+    }
+    if chunks.is_empty() {
+        return None;
+    }
+    chunks.sort_by_key(|(seq, _)| *seq);
+    let mut out = Vec::new();
+    for (_, c) in chunks {
+        out.extend_from_slice(&c);
+    }
+    Some(out)
+}
+
 /// 有些编码器（例如微信导出）把 JPEG 组件 ID 写成 0/1/2，
 /// WIC 会因此跳过 YCbCr 转换，画面变暗发绿。这里把 ID 改回 1/2/3。
 fn jpeg_component_ids(buf: &[u8]) -> Option<Vec<u8>> {
@@ -291,6 +332,7 @@ fn decode_one(
 
         let is_cmyk =
             frame.GetPixelFormat().map(|g| g == GUID_WICPixelFormat32bppCMYK).unwrap_or(false);
+        let icc = if is_cmyk { extract_icc(path) } else { None };
 
         // 非 CMYK：优先让解码器按 DCT 分级直接出目标尺寸，跳过全分辨率 IDCT
         if !is_cmyk {
@@ -334,6 +376,58 @@ fn decode_one(
             }
         }
 
+        // CMYK：同样让解码器直接出目标尺寸，再在缩小的图上做 ICC
+        if is_cmyk {
+            if let Ok(t) = frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>() {
+                let (mut w, mut h) = (tw, th);
+                let mut fmt = GUID_WICPixelFormat32bppCMYK;
+                if t.GetClosestSize(&mut w, &mut h).is_ok()
+                    && t.GetClosestPixelFormat(&mut fmt).is_ok()
+                    && fmt == GUID_WICPixelFormat32bppCMYK
+                    && w > 0
+                    && h > 0
+                {
+                    let stride = w * 4;
+                    let mut raw = vec![0u8; (stride * h) as usize];
+                    if t.CopyPixels(
+                        std::ptr::null(),
+                        w,
+                        h,
+                        &fmt,
+                        windows::Win32::Graphics::Imaging::WICBitmapTransformRotate0,
+                        stride,
+                        &mut raw,
+                    )
+                    .is_ok()
+                    {
+                        crate::log::line(&format!(
+                            "decode CMYK dct src={}x{} -> {}x{}",
+                            sw, sh, w, h
+                        ));
+                        match cmyk_to_bgra(factory, icc.as_deref(), raw, w, h) {
+                            Ok(out) => {
+                                let (buf, dw, dh) = apply_orientation(out, w, h, orientation);
+                                crate::log::line(&format!(
+                                    "timing open={:?} dct total={:?}",
+                                    t_open,
+                                    t_all.elapsed()
+                                ));
+                                return Ok(Frame {
+                                    gen,
+                                    refine,
+                                    width: dw,
+                                    height: dh,
+                                    full_side: sw.max(sh),
+                                    pixels: buf,
+                                });
+                            }
+                            Err(e) => crate::log::line(&format!("cmyk dct icc failed: {e}")),
+                        }
+                    }
+                }
+            }
+        }
+
         let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
         scaler
             .Initialize(&frame, tw, th, WICBitmapInterpolationModeHighQualityCubic)
@@ -349,7 +443,12 @@ fn decode_one(
         let mut buf = vec![0u8; (stride * th) as usize];
 
         if is_cmyk {
-            match cmyk_to_bgra(factory, &frame, &scaler, tw, th) {
+            let stride = tw * 4;
+            let mut raw = vec![0u8; (stride * th) as usize];
+            if scaler.CopyPixels(std::ptr::null(), stride, &mut raw).is_err() {
+                return Err("读取 CMYK 像素失败".into());
+            }
+            match cmyk_to_bgra(factory, icc.as_deref(), raw, tw, th) {
                 Ok(v) => buf = v,
                 Err(e) => {
                     crate::log::line(&format!("cmyk transform failed: {e}"));
@@ -405,26 +504,22 @@ fn decode_one(
 /// CMYK -> sRGB。优先文件内嵌 profile，其次系统自带的 CMYK profile。
 fn cmyk_to_bgra(
     factory: &IWICImagingFactory,
-    frame: &windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode,
-    src: &IWICBitmapSource,
+    embedded: Option<&[u8]>,
+    raw: Vec<u8>,
     w: u32,
     h: u32,
 ) -> windows::core::Result<Vec<u8>> {
     unsafe {
-        // 先按 CMYK 原样读出来，检查是否需要反相（Adobe APP14 约定）
-        let stride = w * 4;
-        let mut raw = vec![0u8; (stride * h) as usize];
-        src.CopyPixels(std::ptr::null(), stride, &mut raw)?;
-        let invert = false; // WIC 输出的 CMYK 已经是正相（与 ImageMagick 一致）
-        if invert {
-            for chunk in raw.chunks_exact_mut(4) {
-                for c in chunk.iter_mut().take(4) {
-                    *c = 255 - *c;
-                }
-            }
-        }
 
-        let src_ctx = source_profile(factory, frame)?;
+        let src_ctx = match embedded {
+            Some(bytes) => {
+                let ctx = factory.CreateColorContext()?;
+                ctx.InitializeFromMemory(bytes)?;
+                crate::log::line(&format!("cmyk profile: embedded {} bytes", bytes.len()));
+                ctx
+            }
+            None => system_profile(factory)?,
+        };
         let srgb = factory.CreateColorContext()?;
         srgb.InitializeFromExifColorSpace(1)?;
         let bmp = factory.CreateBitmap(
@@ -459,19 +554,10 @@ fn cmyk_to_bgra(
     }
 }
 
-fn source_profile(
+fn system_profile(
     factory: &IWICImagingFactory,
-    frame: &windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode,
 ) -> windows::core::Result<IWICColorContext> {
     unsafe {
-        let mut arr: [Option<IWICColorContext>; 1] = [None];
-        let mut count = 0u32;
-        if frame.GetColorContexts(&mut arr, &mut count).is_ok() && count > 0 {
-            if let Some(ctx) = arr[0].take() {
-                crate::log::line("cmyk profile: embedded");
-                return Ok(ctx);
-            }
-        }
         if let Some(path) = system_cmyk_profile() {
             let ctx = factory.CreateColorContext()?;
             let wide: Vec<u16> = path
