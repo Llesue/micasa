@@ -95,6 +95,7 @@ struct App {
     pending_click: Option<(f32, f32, Instant)>,
     pinned_hidden: bool,
     pin_anchor: (f32, f32),
+    zoom_test: bool,
     shot_path: Option<String>,
     shot_done: bool,
     start_in_window: bool,
@@ -174,6 +175,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         pending_click: None,
         pinned_hidden: false,
         pin_anchor: (0.0, 0.0),
+        zoom_test: std::env::var_os("MICASA_ZOOMTEST").is_some(),
         shot_path: std::env::var("MICASA_SHOT").ok(),
         shot_done: false,
         start_in_window: std::env::var_os("MICASA_WINMODE").is_some(),
@@ -291,11 +293,22 @@ impl App {
         }
         let first = self.frame.is_none();
         if frame.refine && !first {
-            // 解码分辨率变了，坐标空间跟着变，否则画面会跳到左上角
+            // 解码分辨率变了：像素尺寸放大 k 倍，zoom 就要除以 k，
+            // 否则同一个 zoom 显示出来的物理尺寸会突然变大甚至来回跳。
             let old = self.image_dims;
             if old.0 > 0.0 && old.1 > 0.0 {
-                self.view.cx *= frame.width as f64 / old.0;
-                self.view.cy *= frame.height as f64 / old.1;
+                let k = frame.width as f64 / old.0;
+                if k.is_finite() && k > 0.0 {
+                    let before = old.1 * self.view.zoom;
+                    self.view.zoom /= k;
+                    self.zoom_target /= k;
+                    self.view.cx *= k;
+                    self.view.cy *= k;
+                    let after = frame.height as f64 * self.view.zoom;
+                    crate::log::line(&format!(
+                        "refine k={k:.3} display_h {before:.1} -> {after:.1}"
+                    ));
+                }
             }
         }
         if !first && !frame.refine {
@@ -303,7 +316,14 @@ impl App {
             self.prev = self.frame.take();
             self.transition = 0.0;
         }
-        crate::log::line(&format!("apply {}x{} refine={}", frame.width, frame.height, frame.refine));
+        crate::log::line(&format!(
+            "apply {}x{} refine={} zoom={:.4} display_h={:.0}",
+            frame.width,
+            frame.height,
+            frame.refine,
+            self.view.zoom,
+            self.image_dims.1 * self.view.zoom
+        ));
         match self.renderer.upload(frame.width, frame.height, &frame.pixels) {
             Ok(bitmap) => {
                 self.frame = Some(Loaded {
@@ -321,6 +341,11 @@ impl App {
                 if first {
                     self.view.reset_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
                     self.zoom_target = self.view.zoom;
+                    if self.zoom_test {
+                        // 调试：自动放大到 4 倍，触发精修
+                        self.zoom_target = self.view.zoom * 4.0;
+                        self.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
+                    }
                 } else {
                     self.view.clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
                 }
