@@ -1057,16 +1057,19 @@ impl App {
                 // 预览帧只是占位，不要为它触发精修，否则会和主图解码打架
                 if !loaded.is_preview {
                     let (vw, vh) = self.client();
-                    let mut want =
-                        ((vw.max(vh) as f64) * self.view.zoom * 1.2).min(8192.0) as u32;
-                    // 100% 及以上必须是原图，否则用户看到的是放大后的低清位图
+                    let _ = (vw, vh);
+                    // 屏幕上整图的显示尺寸；位图小于它就是在放大显示
+                    let display_max = (self.image_dims.0 * self.view.zoom)
+                        .max(self.image_dims.1 * self.view.zoom);
+                    let mut want = (display_max * 1.1).min(8192.0) as u32;
+                    // 100% 及以上必须是原图
                     if self.view.zoom >= 1.0 {
                         want = loaded.full_side.min(8192);
                     }
                     let decoded = loaded.width.max(loaded.height);
                     // 已经解到原图尺寸就不再请求，否则小图会被反复重解
                     if want <= loaded.full_side
-                        && want > decoded * 5 / 4
+                        && want > decoded
                         && want > self.requested_side + 256
                     {
                         log::line(&format!(
