@@ -1,86 +1,76 @@
 <!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<style>
-  html, body { margin: 0; padding: 0; width: 1024px; height: 1024px; background: transparent; overflow: hidden; }
-  svg { display: block; }
-</style>
-</head>
-<body>
-<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+<html><head><meta charset="utf-8"><style>
+html,body{margin:0;padding:0;width:1024px;height:1024px;background:transparent;overflow:hidden}
+svg{display:block}
+</style></head><body>
+<svg width="0" height="0" style="position:absolute">
   <defs>
-    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#1a1930"/>
-      <stop offset="0.55" stop-color="#241d3a"/>
-      <stop offset="1" stop-color="#15121f"/>
-    </linearGradient>
-    <radialGradient id="tileGlow" cx="0.32" cy="0.18" r="0.9">
-      <stop offset="0" stop-color="#5d4b7a" stop-opacity="0.55"/>
-      <stop offset="0.6" stop-color="#5d4b7a" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#14132b"/>
-      <stop offset="0.42" stop-color="#322647"/>
-      <stop offset="0.7" stop-color="#71445e"/>
-      <stop offset="0.86" stop-color="#c96f6c"/>
-      <stop offset="1" stop-color="#f0a06f"/>
-    </linearGradient>
-    <radialGradient id="sun" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#fff3d6"/>
-      <stop offset="0.45" stop-color="#ffd08a"/>
-      <stop offset="0.8" stop-color="#ff8a5c"/>
-      <stop offset="1" stop-color="#ff5d73"/>
-    </radialGradient>
-    <radialGradient id="sunGlow" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#ffb080" stop-opacity="0.55"/>
-      <stop offset="0.55" stop-color="#ff7a6a" stop-opacity="0.18"/>
-      <stop offset="1" stop-color="#ff7a6a" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="far" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#6a5482"/>
-      <stop offset="1" stop-color="#4a3a60"/>
-    </linearGradient>
-    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#2b2242"/>
-      <stop offset="1" stop-color="#151120"/>
-    </linearGradient>
-    <linearGradient id="frame" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#fff6e8"/>
-      <stop offset="1" stop-color="#e8cbb0"/>
-    </linearGradient>
-    <clipPath id="photoClip">
-      <rect x="136" y="196" width="752" height="632" rx="76"/>
-    </clipPath>
+    <linearGradient id="paperSkyL" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fdf8ef"/><stop offset="0.62" stop-color="#fbeedb"/><stop offset="1" stop-color="#f4d9b6"/></linearGradient>
+    <radialGradient id="sunL" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#fff0c9"/><stop offset="0.55" stop-color="#ffd58a"/><stop offset="1" stop-color="#ff9c6e"/></radialGradient>
+    <radialGradient id="sunGlowL" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#ffb780" stop-opacity="0.34"/><stop offset="0.6" stop-color="#ffb780" stop-opacity="0.1"/><stop offset="1" stop-color="#ffb780" stop-opacity="0"/></radialGradient>
+    <linearGradient id="hillBackL" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#eacfae"/><stop offset="1" stop-color="#d8b085"/></linearGradient>
+    <linearGradient id="hillMidL" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e3b183"/><stop offset="1" stop-color="#c98d61"/></linearGradient>
+    <linearGradient id="hillFrontL" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d99a6b"/><stop offset="1" stop-color="#bd754f"/></linearGradient>
+    <linearGradient id="roofL" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#bb5f47"/><stop offset="1" stop-color="#d97b5e"/></linearGradient>
+    <linearGradient id="wallL" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fffaf0"/><stop offset="1" stop-color="#efdcc1"/></linearGradient>
+    <radialGradient id="lampL" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#ffdf8d" stop-opacity="0.85"/><stop offset="0.55" stop-color="#ffcf6a" stop-opacity="0.32"/><stop offset="1" stop-color="#ffcf6a" stop-opacity="0"/></radialGradient>
+
+    <linearGradient id="paperSkyD" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#141327"/><stop offset="0.55" stop-color="#2a1f3d"/><stop offset="1" stop-color="#4a2d46"/></linearGradient>
+    <radialGradient id="sunD" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#fff0cc"/><stop offset="0.5" stop-color="#ffb179"/><stop offset="1" stop-color="#ff6070"/></radialGradient>
+    <radialGradient id="sunGlowD" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#ff9a6b" stop-opacity="0.4"/><stop offset="0.6" stop-color="#ff7a6a" stop-opacity="0.12"/><stop offset="1" stop-color="#ff7a6a" stop-opacity="0"/></radialGradient>
+    <linearGradient id="hillBackD" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4d365b"/><stop offset="1" stop-color="#2d203c"/></linearGradient>
+    <linearGradient id="hillMidD" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#352545"/><stop offset="1" stop-color="#231a33"/></linearGradient>
+    <linearGradient id="hillFrontD" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1d162c"/><stop offset="1" stop-color="#110e1a"/></linearGradient>
+    <linearGradient id="roofD" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#b45f60"/><stop offset="1" stop-color="#d97a75"/></linearGradient>
+    <linearGradient id="wallD" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f8e9d3"/><stop offset="1" stop-color="#e2c8ab"/></linearGradient>
+    <radialGradient id="lampD" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#ffe7a3" stop-opacity="0.9"/><stop offset="0.55" stop-color="#ffd166" stop-opacity="0.35"/><stop offset="1" stop-color="#ffd166" stop-opacity="0"/></radialGradient>
+
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="7" stdDeviation="9" flood-color="#000000" flood-opacity="0.32"/>
+    </filter>
+    <clipPath id="clipArt"><rect x="46" y="46" width="388" height="388" rx="7"/></clipPath>
   </defs>
 
-  <!-- app tile -->
-  <rect x="32" y="32" width="960" height="960" rx="228" fill="url(#tile)"/>
-  <rect x="32" y="32" width="960" height="960" rx="228" fill="url(#tileGlow)"/>
-  <rect x="35" y="35" width="954" height="954" rx="225" fill="none" stroke="#ffffff" stroke-opacity="0.09" stroke-width="4"/>
+  <!-- refined dusk -->
+  <symbol id="casaNight" viewBox="0 0 480 480">
+    <g filter="url(#shadow)">
+      <rect x="42" y="42" width="396" height="396" rx="10" fill="url(#paperSkyD)"/>
+      <g clip-path="url(#clipArt)">
+        <circle cx="306" cy="158" r="92" fill="url(#sunGlowD)"/>
+        <circle cx="306" cy="158" r="52" fill="url(#sunD)"/>
+        <g stroke="#f6e8d6" stroke-width="2" stroke-linecap="round" opacity="0.6">
+          <line x1="306" y1="76" x2="306" y2="90"/>
+          <line x1="306" y1="240" x2="306" y2="226"/>
+          <line x1="224" y1="158" x2="238" y2="158"/>
+          <line x1="388" y1="158" x2="374" y2="158"/>
+          <line x1="248" y1="100" x2="258" y2="110"/>
+          <line x1="364" y1="216" x2="354" y2="206"/>
+          <line x1="364" y1="100" x2="354" y2="110"/>
+          <line x1="248" y1="216" x2="258" y2="206"/>
+        </g>
 
-  <!-- photo -->
-  <g clip-path="url(#photoClip)">
-    <rect x="136" y="196" width="752" height="632" fill="url(#sky)"/>
-    <circle cx="642" cy="420" r="230" fill="url(#sunGlow)"/>
-    <circle cx="642" cy="420" r="142" fill="url(#sun)"/>
+        <path d="M42 344 C80 302 120 284 160 288 C210 294 252 320 300 348 C318 358 336 367 350 368 L350 446 L42 446 Z" fill="url(#hillBackD)"/>
+        <path d="M42 446 C90 406 134 380 192 372 C252 364 304 366 350 368 C392 368 420 344 440 318 L440 446 Z" fill="url(#hillFrontD)"/>
+        <path d="M42 344 C80 302 120 284 160 288 C210 294 252 320 300 348 C318 358 336 367 350 368 C392 368 420 344 440 318" fill="none" stroke="#f6e8d6" stroke-opacity="0.36" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
 
-    <!-- far ridge -->
-    <path d="M120 690 L318 500 L438 610 L548 512 L704 642 L896 520 L920 900 L120 900 Z" fill="url(#far)" opacity="0.78"/>
-    <!-- front ridge forms an M -->
-    <path d="M96 900 L306 596 L508 812 L704 548 L952 900 Z" fill="url(#front)"/>
-    <path d="M306 596 L508 812 L704 548" fill="none" stroke="#ffc7a8" stroke-opacity="0.30" stroke-width="7" stroke-linejoin="round"/>
-    <!-- foreground haze -->
-    <rect x="136" y="760" width="752" height="120" fill="#151120" opacity="0.22"/>
-  </g>
+        <ellipse cx="158" cy="334" rx="54" ry="8" fill="#000" opacity="0.3"/>
+        <rect x="174" y="236" width="11" height="26" rx="2" fill="#a35a54"/>
+        <path d="M108 266 L158 220 L208 266 Z" fill="url(#roofD)"/>
+        <path d="M108 266 L158 220 L208 266" fill="none" stroke="#f6e8d6" stroke-opacity="0.28" stroke-width="1.2" stroke-linejoin="round"/>
+        <rect x="118" y="264" width="80" height="66" rx="2.5" fill="url(#wallD)"/>
+        <rect x="118" y="264" width="80" height="66" rx="2.5" fill="none" stroke="#3a2a2a" stroke-opacity="0.35" stroke-width="1.2"/>
+        <rect x="142" y="282" width="32" height="28" rx="1.5" fill="#ffd166"/>
+        <rect x="142" y="282" width="32" height="28" rx="1.5" fill="none" stroke="#5a3a30" stroke-width="1.4"/>
+        <path d="M158 282 L158 310 M142 296 L174 296" stroke="#5a3a30" stroke-width="1.4"/>
+        <circle cx="158" cy="296" r="44" fill="url(#lampD)"/>
 
-  <!-- cream photo border -->
-  <rect x="136" y="196" width="752" height="632" rx="76" fill="none" stroke="url(#frame)" stroke-width="9"/>
-  <rect x="141" y="201" width="742" height="622" rx="71" fill="none" stroke="#000000" stroke-opacity="0.16" stroke-width="3"/>
-
-  <!-- little sparkle above the sun -->
-  <circle cx="742" cy="312" r="7" fill="#fff6e8" opacity="0.85"/>
-  <circle cx="790" cy="340" r="4" fill="#fff6e8" opacity="0.55"/>
+        <circle cx="112" cy="104" r="2.2" fill="#f6e8d6" opacity="0.45"/>
+        <circle cx="386" cy="88" r="1.8" fill="#f6e8d6" opacity="0.3"/>
+      </g>
+      <rect x="42" y="42" width="396" height="396" rx="10" fill="none" stroke="#f6e8d6" stroke-width="2.5"/>
+      <rect x="47" y="47" width="386" height="386" rx="6" fill="none" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1"/>
+    </g>
+  </symbol>
 </svg>
-</body>
-</html>
+<svg width="1024" height="1024" viewBox="0 0 480 480" xmlns="http://www.w3.org/2000/svg"><use href="#casaNight"/></svg>
+</body></html>
