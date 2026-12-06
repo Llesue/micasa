@@ -8,12 +8,14 @@ use windows::core::Result;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture,
     VK_ESCAPE, VK_F11, VK_LEFT, VK_RIGHT, VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, PostQuitMessage, SetCursor, SetTimer, SetWindowPos, ShowCursor,
+    GetClientRect, PostQuitMessage, SendMessageW, SetCursor, SetTimer, SetWindowPos,
+    ShowCursor,
     HTCAPTION, HTCLIENT, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
     HTTOPLEFT, HTTOPRIGHT,
     HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
@@ -35,7 +37,6 @@ const TIMER_TICK: usize = 1;
 const TICK_MS: u32 = 16;
 const OVERLAY_IDLE: Duration = Duration::from_millis(2500);
 const TITLE_H: f32 = 36.0;
-const WM_NCLBUTTONDBLCLK: u32 = 0x00A4;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 const CAPSULE_W: f32 = 104.0;
 const CAPSULE_H: f32 = 26.0;
@@ -100,8 +101,9 @@ struct App {
     toggle_at: Option<Instant>,
     flow: Option<(Instant, u8)>,
     last_capsule: (f32, f32, f32, f32),
-    last_title_click: Option<(Instant, i32, i32)>,
+    last_title_click: Option<(Instant, f32, f32)>,
     dbl_test: Option<(Instant, u8)>,
+    title_drag: Option<(f32, f32)>,
     shot_path: Option<String>,
     shot_done: bool,
     start_in_window: bool,
@@ -187,6 +189,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         last_capsule: (0.0, 0.0, 0.0, 0.0),
         last_title_click: None,
         dbl_test: std::env::var_os("MICASA_DBLTEST").map(|_| (Instant::now(), 0)),
+        title_drag: None,
         shot_path: std::env::var("MICASA_SHOT").ok(),
         shot_done: false,
         start_in_window: std::env::var_os("MICASA_WINMODE").is_some(),
@@ -920,6 +923,25 @@ impl App {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
+        if let Some((sx, sy)) = self.title_drag {
+            if (x - sx).abs() > 4.0 || (y - sy).abs() > 4.0 {
+                self.title_drag = None;
+                unsafe {
+                    let _ = ReleaseCapture();
+                    let mut pt = POINT { x: x as i32, y: y as i32 };
+                    let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
+                    let lp = ((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF);
+                    let _ = SendMessageW(
+                        self.hwnd,
+                        WM_NCLBUTTONDOWN,
+                        Some(WPARAM(HTCAPTION as usize)),
+                        Some(LPARAM(lp)),
+                    );
+                }
+            }
+            return;
+        }
+
         let (vw, vh) = self.client();
         if let Some(drag) = &mut self.drag {
             let dx = (x - drag.start.0) as f64;
@@ -969,10 +991,27 @@ impl App {
         None
     }
 
+    fn in_title_strip(&self, x: f32, y: f32) -> bool {
+        if self.mode != Mode::Window {
+            return false;
+        }
+        let (cw, _) = self.client();
+        let d = self.dpi;
+        y >= 0.0 && y < TITLE_H * d && x > 8.0 * d && x < cw - 8.0 * d
+    }
+
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
         if let Some(b) = self.hit_button(x, y) {
             self.pressed_button = Some(b);
+            return;
+        }
+        // 标题条：先自己接管，拖动超过 4px 再交还给系统做原生移动
+        if self.in_title_strip(x, y) {
+            self.title_drag = Some((x, y));
+            unsafe {
+                SetCapture(self.hwnd);
+            }
             return;
         }
         // 点在图片上：放大后开始平移
@@ -1003,6 +1042,25 @@ impl App {
     }
 
     fn on_lbutton_up(&mut self, x: f32, y: f32) {
+        if self.title_drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let now = Instant::now();
+            if let Some((t, px, py)) = self.last_title_click {
+                if now.duration_since(t) < Duration::from_millis(420)
+                    && (x - px).abs() < 6.0
+                    && (y - py).abs() < 6.0
+                {
+                    self.last_title_click = None;
+                    log::line("title double-click -> fullscreen");
+                    self.toggle_mode();
+                    return;
+                }
+            }
+            self.last_title_click = Some((now, x, y));
+            return;
+        }
         let dragged = self
             .drag
             .as_ref()
@@ -1040,7 +1098,7 @@ impl App {
     }
 
     fn on_double_click(&mut self, x: f32, y: f32) {
-        if self.hit_button(x, y).is_some() {
+        if self.hit_button(x, y).is_some() || self.in_title_strip(x, y) {
             return;
         }
         let (vw, vh) = self.client();
@@ -1217,53 +1275,6 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
             }
             Some(LRESULT(0))
         }
-        WM_NCLBUTTONDOWN => {
-            let sx = loword(lparam) as i16 as i32;
-            let sy = hiword(lparam) as i16 as i32;
-            with_app(|app| {
-                if app.mode != Mode::Window {
-                    return None;
-                }
-                let mut pt = POINT { x: sx, y: sy };
-                unsafe {
-                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-                }
-                let d = app.dpi;
-                if pt.y < 0
-                    || (pt.y as f32) >= TITLE_H * d
-                    || app.hit_button(pt.x as f32, pt.y as f32).is_some()
-                {
-                    return None;
-                }
-                let now = Instant::now();
-                let is_double = app
-                    .last_title_click
-                    .map(|(t, x, y)| {
-                        now.duration_since(t) < Duration::from_millis(500)
-                            && (sx - x).abs() <= 6
-                            && (sy - y).abs() <= 6
-                    })
-                    .unwrap_or(false);
-                if is_double {
-                    app.last_title_click = None;
-                    log::line("title double-click -> fullscreen");
-                    app.toggle_mode();
-                    Some(LRESULT(0))
-                } else {
-                    app.last_title_click = Some((now, sx, sy));
-                    None
-                }
-            })
-            .flatten()
-        }
-        WM_NCLBUTTONDBLCLK => {
-            with_app(|app| {
-                if app.mode == Mode::Window {
-                    app.toggle_mode();
-                }
-            });
-            Some(LRESULT(0))
-        }
         WM_NCHITTEST => {
             let sx = loword(lparam) as i16 as i32;
             let sy = hiword(lparam) as i16 as i32;
@@ -1300,14 +1311,9 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                     return Some(LRESULT(ht as isize));
                 }
 
-                let d = app.dpi;
-                let in_title =
-                    y >= 0.0 && y < TITLE_H * d && x > 8.0 * d && x < cw - 8.0 * d;
-                if in_title {
-                    return Some(LRESULT(HTCAPTION as isize));
-                }
-                // 显式返回 HTCLIENT：不让 DefWindowProc 用自己的 caption 高度
-                // （125% DPI 下比我们的 36px 条更高）去接管双击
+                // 标题条也返回 HTCLIENT：交给系统 HTCAPTION 会让它进入
+                // 原生拖拽循环，双击消息被吞掉，系统就自己最大化了。
+                let _ = (cw, x, y);
                 Some(LRESULT(HTCLIENT as isize))
             })
             .flatten()
@@ -1353,18 +1359,11 @@ fn on_key(app: &mut App, vk: u16) {
 }
 
 fn post_nc_click(hwnd: HWND) {
-    let mut pt = POINT { x: 200, y: 20 };
+    let lp = ((20isize) << 16) | (200isize & 0xFFFF);
     unsafe {
-        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
-    }
-    let lp = ((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF);
-    unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-            Some(hwnd),
-            WM_NCLBUTTONDOWN,
-            WPARAM(HTCAPTION as usize),
-            LPARAM(lp),
-        );
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+        let _ = PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(0), LPARAM(lp));
+        let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(lp));
     }
 }
 
