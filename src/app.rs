@@ -223,6 +223,7 @@ fn codec_prompt_for(
     }
 }
 
+#[derive(Clone, Copy)]
 struct ZoomAnim {
     z0: f64,
     z1: f64,
@@ -230,7 +231,10 @@ struct ZoomAnim {
     cy0: f64,
     cx1: f64,
     cy1: f64,
-    start: Instant,
+    // 第一帧才启动：避免点击到首个 tick 之间延迟导致首帧直接跳 10%+
+    start: Option<Instant>,
+    // 鼠标下的图像点 + 屏幕偏移：放大时用它逐帧钉住锚点
+    anchor: Option<(f64, f64, f64, f64)>,
 }
 
 struct Drag {
@@ -1041,6 +1045,7 @@ impl App {
         let fit = View::fit_zoom(iw, ih, vw as f64, vh as f64);
         let mut cx1 = iw * 0.5;
         let mut cy1 = ih * 0.5;
+        let mut anchor_path = None;
         if let Some((ax, ay)) = anchor {
             if (z1 - fit).abs() > 1e-4 {
                 let dx = ax - vw as f64 * 0.5;
@@ -1049,6 +1054,7 @@ impl App {
                 let iy = self.view.cy + dy / self.view.zoom;
                 cx1 = ix - dx / z1;
                 cy1 = iy - dy / z1;
+                anchor_path = Some((ix, iy, dx, dy));
             }
         }
         let mut target = View { zoom: z1, cx: cx1, cy: cy1 };
@@ -1066,7 +1072,8 @@ impl App {
             cy0: self.view.cy,
             cx1: target.cx,
             cy1: target.cy,
-            start: Instant::now(),
+            start: None,
+            anchor: anchor_path,
         });
         self.zoom_target = target.zoom;
         unsafe {
@@ -2828,17 +2835,35 @@ impl App {
         }
 
         // 双击/快捷键：整体插值
-        if let Some(a) = self.zoom_anim.as_ref() {
-            let p = (now.duration_since(a.start).as_secs_f32() / 0.26).min(1.0);
+        if let Some(mut a) = self.zoom_anim {
+            // 第一帧才开始计时，避免点击到首个 tick 的延迟变成首帧跳跃。
+            let start = *a.start.get_or_insert(now);
+            let p = (now.duration_since(start).as_secs_f32() / 0.26).min(1.0);
             let e = ease_out_cubic(p) as f64;
-            self.view.zoom = a.z0 + (a.z1 - a.z0) * e;
-            self.view.cx = a.cx0 + (a.cx1 - a.cx0) * e;
-            self.view.cy = a.cy0 + (a.cy1 - a.cy0) * e;
+            let z = a.z0 + (a.z1 - a.z0) * e;
+            let mut cx = a.cx0 + (a.cx1 - a.cx0) * e;
+            let mut cy = a.cy0 + (a.cy1 - a.cy0) * e;
+            if let Some((ix, iy, dx, dy)) = a.anchor {
+                if a.z1 > a.z0 + 1e-6 {
+                    // 放大时逐帧钉住鼠标下的图像点；中心不再线性插值。
+                    cx = ix - dx / z;
+                    cy = iy - dy / z;
+                    // 目标点可能被 snap/clamp 到中心或边界，最后 15% 平滑并过去。
+                    let t = (((p - 0.85) / 0.15).clamp(0.0, 1.0)) as f64;
+                    cx += (a.cx1 - cx) * t;
+                    cy += (a.cy1 - cy) * t;
+                }
+            }
+            self.view.zoom = z;
+            self.view.cx = cx;
+            self.view.cy = cy;
             if p >= 1.0 {
                 self.view.zoom = a.z1;
                 self.view.cx = a.cx1;
                 self.view.cy = a.cy1;
                 self.zoom_anim = None;
+            } else {
+                self.zoom_anim = Some(a);
             }
             if std::env::var_os("MICASA_ANIMLOG").is_some() {
                 log::line(&format!(
