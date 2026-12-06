@@ -606,13 +606,13 @@ impl App {
                     let fit = View::fit_zoom(iw, ih, vwf, vhf);
                     match self.settings.open_zoom {
                         OpenZoom::Smart => {
-                            let z = View::smart_zoom(iw, ih, vwf, vhf, photo_like_path(&self.path));
+                            let z = View::smart_zoom(iw, ih, vwf, vhf);
                             self.view.set_zoom_centered(z, iw, ih, vwf, vhf);
                             self.zoom_target = z;
                             self.zoom_anchor = (vwf * 0.5, vhf * 0.5);
                             log::line(&format!(
-                                "open smart {:.4} (fit {:.4}) dims {:.0}x{:.0} photo={}",
-                                z, fit, iw, ih, photo_like_path(&self.path)
+                                "open smart {:.4} (fit {:.4}) dims {:.0}x{:.0}",
+                                z, fit, iw, ih
                             ));
                         }
                         OpenZoom::Fit => {
@@ -1045,7 +1045,6 @@ impl App {
                 self.image_dims.1,
                 vw as f64,
                 vh as f64,
-                photo_like_path(&self.path),
             ),
             _ => fit,
         }
@@ -2931,15 +2930,6 @@ fn min_zoom(fit: f64) -> f64 {
     (fit * 0.5).min(1.0)
 }
 
-fn photo_like_path(path: &std::path::Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .as_deref(),
-        Some("jpg" | "jpeg" | "jpe" | "jfif" | "tif" | "tiff" | "heic" | "heif" | "avif" | "jxl")
-    )
-}
 
 fn draw_alpha_bg(
     r: &mut Renderer,

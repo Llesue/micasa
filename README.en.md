@@ -20,7 +20,7 @@ The name comes from **mi casa** ("my home" in Spanish). Photos should live in yo
 - **Zoom follows the cursor.** When you stop, a higher-resolution decode fades in.
 - **Two modes:** fullscreen and window. Double-click the title strip to switch; the window supports Aero Snap.
 - **Bottom filmstrip:** optional. Collapses to a thick line at the bottom; slides out when the mouse approaches the bottom edge, wheel scrolls horizontally, click to switch.
-- **Small images stay reasonable:** photo formats still fit the window; PNG/GIF/WebP graphics are capped at 4× and 45% of the screen's short side, and tiny icons use integer nearest-neighbour scaling.
+- **Smart opening:** large images fit; small images enlarge by 2×/3×/4× without exceeding fit; very small images get a floor of 20% of the fit long side. Format-agnostic, with integer nearest-neighbour scaling for pixel icons.
 - **Details panel:** docks on the right and shrinks the image; shows an RGB histogram, file info, camera/lens/exposure metadata, with GPS hidden by default. Click ⓘ or press `I` to toggle.
 - **Single instance.** Opening another photo reuses the existing window.
 

@@ -29,24 +29,36 @@ impl View {
         (vw / iw).min(vh / ih) * 0.9
     }
 
-    /// 智能打开：照片格式仍按 fit；图形格式限制放大倍数和屏幕占比。
-    /// 长边小于 128px 的图取整数倍，避免像素图标被插值糊掉。
-    pub fn smart_zoom(iw: f64, ih: f64, vw: f64, vh: f64, photo_like: bool) -> f64 {
+    /// 智能打开：不再看扩展名。
+    ///
+    /// 大图（100% 放不进视口）→ fit；
+    /// 其余图最多放大 4 倍，且不超过 fit；
+    /// 极小图如果连 4 倍都太小，则保证显示长边至少为 fit 长边的 20%。
+    pub fn smart_zoom(iw: f64, ih: f64, vw: f64, vh: f64) -> f64 {
         let s = iw.max(ih);
         let fit = Self::fit_zoom(iw, ih, vw, vh);
-        if photo_like && s > 128.0 {
+        if fit <= 1.0 {
             return fit;
         }
-        let short = vw.min(vh);
-        let hard_cap = short * 0.45;
-        let target = (s * 4.0).clamp(short * 0.15, hard_cap).max(s);
-        let zoom = (target / s).min(fit);
-        if s <= 128.0 && zoom >= 1.0 {
-            // 小图标向上取整，保证像素边界；但不能突破 45% 的硬上限
+        let n = if fit >= 4.0 {
+            4.0
+        } else if fit >= 3.0 {
+            3.0
+        } else if fit >= 2.0 {
+            2.0
+        } else {
+            0.0
+        };
+        let mut zoom = if n > 0.0 { n } else { fit };
+        // fit 长边的 20% 作为极小图下限
+        let floor = fit * 0.20;
+        if zoom < floor {
+            zoom = floor;
+        }
+        if s <= 128.0 {
+            // 像素图标向上取整，保证不低于 20% 下限；但不能突破 fit
             let z = zoom.ceil();
-            if z >= 1.0 && z * s <= hard_cap.max(s) {
-                return z;
-            }
+            zoom = if z <= fit { z } else { fit };
         }
         zoom
     }
