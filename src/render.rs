@@ -32,12 +32,16 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_UNKNOWN,
     DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, DXGI_PRESENT, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Imaging::{
@@ -74,6 +78,9 @@ pub struct Renderer {
     text_small: IDWriteTextFormat,
     brushes: Vec<(D2D1_COLOR_F, ID2D1SolidColorBrush)>,
     wic: IWICImagingFactory,
+    dcomp: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
     width: u32,
     height: u32,
     pub snapshot: Option<String>,
@@ -114,17 +121,25 @@ impl Renderer {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: 0,
             };
             let swap = factory
-                .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
+                .CreateSwapChainForComposition(&device, &desc, None)
                 .map_err(|e| {
                     crate::log::line(&format!("swapchain FAIL {e}"));
                     e
                 })?;
             crate::log::line("swapchain ok");
+
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
+            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = dcomp.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            target.SetRoot(&visual)?;
+            dcomp.Commit()?;
+            crate::log::line("dcomp ok");
 
             let d2d_factory: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -149,6 +164,9 @@ impl Renderer {
                 text_small,
                 brushes: Vec::new(),
                 wic,
+                dcomp,
+                _target: target,
+                _visual: visual,
                 width,
                 height,
                 snapshot: None,
@@ -185,7 +203,8 @@ impl Renderer {
             let target = self.d2d.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
             self.d2d.SetTarget(&target);
             self.d2d.BeginDraw();
-            self.d2d.Clear(Some(&BG.d2d()));
+            let clear = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+            self.d2d.Clear(Some(&clear));
             let ident = Matrix3x2::identity();
             self.d2d.SetTransform(&ident);
         }
@@ -203,6 +222,7 @@ impl Renderer {
                 }
             }
             self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            let _ = self.dcomp.Commit();
         }
         Ok(())
     }

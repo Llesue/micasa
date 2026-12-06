@@ -1,16 +1,19 @@
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    LoadCursorW, MessageBoxW, RegisterClassW, SetForegroundWindow, ShowWindow,
-    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MB_ICONERROR, MB_OK, MSG,
-    SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_NCCALCSIZE, WNDCLASSW,
-    WS_POPUP, WS_THICKFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    IDC_ARROW, MB_ICONERROR, MB_OK, MSG, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA,
+    WM_DESTROY, WM_NCCALCSIZE, WNDCLASSW, WS_POPUP, WS_THICKFRAME, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX,
 };
 
 pub const CLASS_NAME: PCWSTR = w!("MicasaWindow");
@@ -42,7 +45,8 @@ pub fn create(fullscreen: bool, rect: RECT) -> Result<HWND> {
     } else {
         WINDOW_STYLE(WS_POPUP.0 | WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0 | WS_MINIMIZEBOX.0)
     };
-    let ex = WINDOW_EX_STYLE(0);
+    // WS_EX_NOREDIRECTIONBITMAP：DWM 不再分配重定向表面，交给 DComp
+    let ex = WINDOW_EX_STYLE(0x0020_0000);
     unsafe {
         CreateWindowExW(
             ex,
@@ -81,6 +85,113 @@ pub fn message_loop() -> i32 {
         }
     }
     msg.wParam.0 as i32
+}
+
+/// 已有实例就返回它的窗口。用窗口查找而不是命名互斥量：
+/// windows crate 的 Result 封装会清掉 GetLastError，拿不到 ERROR_ALREADY_EXISTS。
+pub fn find_existing() -> Option<HWND> {
+    unsafe { FindWindowW(CLASS_NAME, None).ok() }
+}
+
+pub fn send_open(hwnd: HWND, path: &std::path::Path) {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let data = COPYDATASTRUCT {
+        dwData: 1,
+        cbData: (wide.len() * 2) as u32,
+        lpData: wide.as_ptr() as *mut core::ffi::c_void,
+    };
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&data as *const _ as isize)),
+        );
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// 鼠标所在显示器的工作区
+pub fn monitor_at_cursor() -> RECT {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+        let mon = windows::Win32::Graphics::Gdi::MonitorFromPoint(
+            pt,
+            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
+        );
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut info).as_bool() {
+            info.rcMonitor
+        } else {
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+        }
+    }
+}
+
+#[repr(C)]
+struct AccentPolicy {
+    state: i32,
+    flags: i32,
+    gradient_color: u32,
+    animation_id: i32,
+}
+
+#[repr(C)]
+struct WcaData {
+    attribute: i32,
+    data: *mut core::ffi::c_void,
+    size: usize,
+}
+
+
+/// 打开系统亚克力。成功返回 true；失败时上层用纯色兜底。
+pub fn enable_acrylic(hwnd: HWND) -> bool {
+    unsafe {
+        // Win11 22H2+
+        let value: u32 = 3; // DWMSBT_TRANSIENTWINDOW
+        if DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &value as *const u32 as *const core::ffi::c_void,
+            4,
+        )
+        .is_ok()
+        {
+            return true;
+        }
+
+        // Win10 1809+
+        let mut policy = AccentPolicy {
+            state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+            flags: 2,
+            gradient_color: 0x0000_0000,
+            animation_id: 0,
+        };
+        let mut data = WcaData {
+            attribute: 19, // WCA_ACCENT_POLICY
+            data: &mut policy as *mut _ as *mut core::ffi::c_void,
+            size: std::mem::size_of::<AccentPolicy>(),
+        };
+        // 这是未文档化 API，user32.lib 里没有导出符号，只能运行时取地址
+        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
+            return false;
+        };
+        let Some(proc) = GetProcAddress(user32, windows::core::s!("SetWindowCompositionAttribute"))
+        else {
+            return false;
+        };
+        let f: unsafe extern "system" fn(HWND, *mut WcaData) -> i32 = std::mem::transmute(proc);
+        f(hwnd, &mut data) != 0
+    }
 }
 
 pub fn message_box(text: &str) {

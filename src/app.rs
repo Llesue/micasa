@@ -10,11 +10,14 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_F11, VK_LEFT, VK_RIGHT, VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT,
 };
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, PostQuitMessage, SetTimer, SetWindowPos, HTCAPTION, HTCLIENT,
+    GetClientRect, PostQuitMessage, SetCursor, SetTimer, SetWindowPos, ShowCursor,
+    HTCAPTION, HTCLIENT,
     HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
-    WM_SIZE, WM_TIMER,
+    WM_COPYDATA, WM_DROPFILES, WM_DPICHANGED, WM_SIZE, WM_TIMER,
 };
 
 use crate::decode::{Decoder, Event, Frame, WM_FRAME_READY};
@@ -70,13 +73,19 @@ struct App {
     backdrop: Option<Bitmap>,
     decoder: Decoder,
     gen: u64,
-    decoded_side: u32,
+    requested_side: u32,
 
     overlay_alpha: f32,
     last_input: Instant,
     drag: Option<Drag>,
     error: Option<String>,
     pressed_button: Option<usize>,
+    acrylic: bool,
+    prev: Option<Loaded>,
+    transition: f32,
+    last_tick: Instant,
+    hover_button: Option<usize>,
+    cursor_hidden: bool,
     shot_path: Option<String>,
     shot_done: bool,
     start_in_window: bool,
@@ -95,7 +104,7 @@ pub fn run(path: PathBuf) -> Result<()> {
 
     let start = RECT { left: 0, top: 0, right: 960, bottom: 640 };
     let hwnd = crate::window::create(true, start)?;
-    let mon = crate::window::monitor_rect(hwnd);
+    let mon = crate::window::monitor_at_cursor();
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -117,6 +126,9 @@ pub fn run(path: PathBuf) -> Result<()> {
     let backdrop = crate::backdrop::capture_window(hwnd)
         .and_then(|snap| renderer.upload(snap.width, snap.height, &snap.pixels).ok());
     log::line(if backdrop.is_some() { "backdrop ok" } else { "backdrop none" });
+    unsafe {
+        DragAcceptFiles(hwnd, true);
+    }
     let decoder = Decoder::spawn(hwnd);
     let (folder, index) = files::siblings(&path);
 
@@ -134,12 +146,18 @@ pub fn run(path: PathBuf) -> Result<()> {
         backdrop,
         decoder,
         gen: 0,
-        decoded_side: 0,
+        requested_side: 0,
         overlay_alpha: 1.0,
         last_input: Instant::now(),
         drag: None,
         error: None,
         pressed_button: None,
+        acrylic: false,
+        prev: None,
+        transition: 1.0,
+        last_tick: Instant::now(),
+        hover_button: None,
+        cursor_hidden: false,
         shot_path: std::env::var("MICASA_SHOT").ok(),
         shot_done: false,
         start_in_window: std::env::var_os("MICASA_WINMODE").is_some(),
@@ -150,6 +168,13 @@ pub fn run(path: PathBuf) -> Result<()> {
 
     enter_fullscreen(hwnd, mon);
     log::line("window shown");
+    let acrylic = crate::window::enable_acrylic(hwnd);
+    log::line(if acrylic { "acrylic on" } else { "acrylic off" });
+    APP.with(|slot| {
+        if let Some(app) = slot.borrow_mut().as_mut() {
+            app.acrylic = acrylic;
+        }
+    });
     crate::window::show(hwnd);
     unsafe {
         SetTimer(Some(hwnd), TIMER_TICK, TICK_MS, None);
@@ -207,11 +232,21 @@ impl App {
         (((w.max(h) as f64) * 1.5) as u32).clamp(1024, 8192)
     }
 
+    fn open_path(&mut self, path: PathBuf) {
+        let (folder, index) = files::siblings(&path);
+        self.path = path;
+        self.folder = folder;
+        self.index = index;
+        self.prev = None;
+        self.transition = 1.0;
+        self.open_current();
+    }
+
     fn open_current(&mut self) {
         self.gen += 1;
         self.frame = None;
         self.error = None;
-        self.decoded_side = 0;
+        self.requested_side = 0;
         self.last_input = Instant::now();
         self.overlay_alpha = 1.0;
         let side = self.max_side();
@@ -229,6 +264,11 @@ impl App {
             return;
         }
         let first = self.frame.is_none();
+        if !first && !frame.refine {
+            // 旧帧留到过渡结束
+            self.prev = self.frame.take();
+            self.transition = 0.0;
+        }
         match self.renderer.upload(frame.width, frame.height, &frame.pixels) {
             Ok(bitmap) => {
                 self.frame = Some(Loaded {
@@ -241,7 +281,7 @@ impl App {
                     "frame {} {}x{}",
                     frame.gen, frame.width, frame.height
                 ));
-                self.decoded_side = self.decoded_side.max(frame.width.max(frame.height));
+                self.requested_side = frame.width.max(frame.height);
                 let (vw, vh) = self.client();
                 if first {
                     self.view.reset_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
@@ -397,7 +437,9 @@ impl App {
         }
 
         if self.mode == Mode::Window {
-            self.renderer.fill(rect(0.0, 0.0, cw, ch), BG);
+            if !self.acrylic {
+                self.renderer.fill(rect(0.0, 0.0, cw, ch), BG);
+            }
         } else {
             if let Some(bd) = &self.backdrop {
                 self.renderer.image(bd, rect(0.0, 0.0, cw, ch), 1.0);
@@ -405,12 +447,26 @@ impl App {
             self.renderer.fill(rect(0.0, 0.0, cw, ch), Color::rgba(0, 0, 0, 0.45));
         }
 
-        if let Some(loaded) = &self.frame {
-            let (x, y, w, h) = self
-                .view
+        let (ix, iy, iw, ih) =
+            self.view
                 .image_rect(self.image_dims.0, self.image_dims.1, cw as f64, ch as f64);
-            let dst = rect(x as f32, y as f32, w as f32, h as f32);
-            let _ = self.renderer.image(&loaded.bitmap, dst, 1.0);
+        let dst = rect(ix as f32, iy as f32, iw as f32, ih as f32);
+        if let Some(prev) = &self.prev {
+            // 旧图按自己的宽高比居中，避免过渡时被拉伸
+            let pw = prev.width as f64 * self.view.zoom;
+            let ph = prev.height as f64 * self.view.zoom;
+            let p_dst = rect(
+                (cw as f64 * 0.5 - pw * 0.5) as f32,
+                (ch as f64 * 0.5 - ph * 0.5) as f32,
+                pw as f32,
+                ph as f32,
+            );
+            let a = (1.0 - self.transition).max(0.0);
+            self.renderer.image(&prev.bitmap, p_dst, a);
+        }
+        if let Some(loaded) = &self.frame {
+            let a = if self.prev.is_some() { self.transition } else { 1.0 };
+            self.renderer.image(&loaded.bitmap, dst, a);
         }
 
         let layout = self.layout();
@@ -453,7 +509,7 @@ impl App {
             let icons = ["⇱", "↺", "↻", "✕"];
             for (i, glyph) in icons.iter().enumerate() {
                 let slot = layout.capsule.left + (i as f32) * 26.0 * self.dpi;
-                if self.pressed_button == Some(i) {
+                if self.pressed_button == Some(i) || self.hover_button == Some(i) {
                     self.renderer.fill_round(
                         rect(
                             slot + 2.0 * self.dpi,
@@ -503,13 +559,36 @@ impl App {
             }
         }
 
+        if self.mode == Mode::Window {
+            self.renderer.stroke_round(
+                rect(0.5, 0.5, cw - 1.0, ch - 1.0),
+                0.0,
+                Color::rgba(255, 255, 255, 0.10 * a.max(0.25)),
+                1.0,
+            );
+        }
+
         if let Some(err) = &self.error {
+            let card_w = 420.0_f32.min(cw - 80.0);
+            let card_h = 92.0;
+            let card = rect((cw - card_w) * 0.5, (ch - card_h) * 0.5, card_w, card_h);
+            self.renderer.fill_round(card, 12.0, Color::rgba(28, 28, 32, 0.92));
+            self.renderer.stroke_round(card, 12.0, Color::rgba(255, 255, 255, 0.10), 1.0);
             self.renderer
                 .text(
                     err,
-                    rect(0.0, ch * 0.5 - 20.0, cw, 40.0),
-                    14.0,
-                    Color::rgba(255, 120, 120, 1.0),
+                    rect(card.left, card.top + 24.0, card_w, 20.0),
+                    13.0,
+                    Color::rgba(255, 255, 255, 0.88),
+                    Align::Center,
+                )
+                .ok();
+            self.renderer
+                .text(
+                    "按 Esc 关闭",
+                    rect(card.left, card.top + 54.0, card_w, 18.0),
+                    12.0,
+                    Color::rgba(255, 255, 255, 0.45),
                     Align::Center,
                 )
                 .ok();
@@ -527,6 +606,20 @@ impl App {
     }
 
     fn tick(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
+        self.last_tick = now;
+
+        if self.prev.is_some() {
+            self.transition = (self.transition + dt / 0.16).min(1.0);
+            if self.transition >= 1.0 {
+                self.prev = None;
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+
         let idle = self.last_input.elapsed() > OVERLAY_IDLE;
         let target = if idle { 0.0 } else { 1.0 };
         if (self.overlay_alpha - target).abs() > 0.01 {
@@ -535,21 +628,53 @@ impl App {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
+
+        // 界面全隐时把光标也藏起来
+        if self.overlay_alpha < 0.05 && !self.cursor_hidden {
+            unsafe {
+                ShowCursor(false);
+            }
+            self.cursor_hidden = true;
+        }
         // 放大后请求更高分辨率的解码
         if let Some(loaded) = &self.frame {
-            let need = (self.image_dims.0 * self.view.zoom).max(self.image_dims.1 * self.view.zoom);
-            let decoded = loaded.width.max(loaded.height) as f64;
-            if need > decoded * 1.4 && self.decoded_side < (self.max_side() * 2) {
-                self.decoded_side = (self.max_side() * 2).max(self.decoded_side + 1);
-                let gen = self.gen;
-                self.decoder.refine(self.path.clone(), gen, self.max_side());
-                self.decoded_side = self.max_side();
+            let (vw, vh) = self.client();
+            let want = ((vw.max(vh) as f64) * self.view.zoom * 1.2).min(8192.0) as u32;
+            let decoded = loaded.width.max(loaded.height);
+            if want > decoded * 5 / 4 && want > self.requested_side + 256 {
+                self.requested_side = want;
+                self.decoder.refine(self.path.clone(), self.gen, want);
             }
         }
     }
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
+        if self.cursor_hidden {
+            unsafe {
+                ShowCursor(true);
+            }
+            self.cursor_hidden = false;
+        }
+        let hover = self.hit_button(x, y);
+        if hover != self.hover_button {
+            self.hover_button = hover;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+        unsafe {
+            let cursor = if hover.is_some() {
+                windows::Win32::UI::WindowsAndMessaging::IDC_HAND
+            } else {
+                windows::Win32::UI::WindowsAndMessaging::IDC_ARROW
+            };
+            if let Ok(h) =
+                windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, cursor)
+            {
+                SetCursor(Some(h));
+            }
+        }
         if self.overlay_alpha < 0.99 {
             self.overlay_alpha = 1.0;
             unsafe {
@@ -714,6 +839,7 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                     match ev {
                         Event::Frame(frame) => app.apply_frame(frame),
                         Event::Error { gen, message } => {
+                            crate::log::line(&format!("decode error gen={gen}: {message}"));
                             if gen == app.gen {
                                 app.error = Some(message);
                                 unsafe {
@@ -758,6 +884,61 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         }
         WM_KEYDOWN => {
             with_app(|app| on_key(app, wparam.0 as u16));
+            Some(LRESULT(0))
+        }
+        WM_COPYDATA => {
+            let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+            crate::log::line(&format!("copy_data cb={} dw={}", cds.cbData, cds.dwData));
+            if cds.cbData >= 2 && !cds.lpData.is_null() {
+                let len = (cds.cbData as usize / 2).saturating_sub(1);
+                let wide = unsafe { std::slice::from_raw_parts(cds.lpData as *const u16, len) };
+                let text = String::from_utf16_lossy(wide);
+                crate::log::line(&format!("copy_data path={text}"));
+                let path = PathBuf::from(text);
+                with_app(|app| {
+                    app.open_path(path);
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(
+                            app.hwnd,
+                        );
+                    }
+                });
+            }
+            Some(LRESULT(1))
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
+            unsafe {
+                let mut buf = [0u16; 1024];
+                let n = DragQueryFileW(hdrop, 0, Some(&mut buf));
+                if n > 0 {
+                    let path = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
+                    with_app(|app| app.open_path(path));
+                }
+                DragFinish(hdrop);
+            }
+            Some(LRESULT(0))
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32 / 96.0;
+            let rc = unsafe { *(lparam.0 as *const RECT) };
+            with_app(|app| {
+                app.dpi = new_dpi;
+                let _ = app
+                    .renderer
+                    .resize((rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32);
+            });
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rc.left,
+                    rc.top,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    SWP_NOACTIVATE,
+                );
+            }
             Some(LRESULT(0))
         }
         WM_NCHITTEST => {

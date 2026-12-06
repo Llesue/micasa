@@ -25,6 +25,7 @@ pub const WM_FRAME_READY: u32 = WM_APP + 1;
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub gen: u64,
+    pub refine: bool,
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
@@ -105,10 +106,9 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
     };
 
     while let Ok(job) = rx.recv() {
-        let (path, gen, max_side) = match job {
-            Job::Open { path, gen, max_side } | Job::Refine { path, gen, max_side } => {
-                (path, gen, max_side)
-            }
+        let (path, gen, max_side, refine) = match job {
+            Job::Open { path, gen, max_side } => (path, gen, max_side, false),
+            Job::Refine { path, gen, max_side } => (path, gen, max_side, true),
             Job::Quit => break,
         };
 
@@ -116,7 +116,7 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
             continue;
         }
 
-        match decode_one(&factory, &path, gen, max_side) {
+        match decode_one(&factory, &path, gen, max_side, refine) {
             Ok(frame) => {
                 if latest.load(Ordering::SeqCst) == gen {
                     let _ = tx.send(Event::Frame(frame));
@@ -140,6 +140,7 @@ fn decode_one(
     path: &std::path::Path,
     gen: u64,
     max_side: u32,
+    refine: bool,
 ) -> std::result::Result<Frame, String> {
     let wide: Vec<u16> = path
         .as_os_str()
@@ -203,7 +204,7 @@ fn decode_one(
             .CopyPixels(std::ptr::null(), stride, &mut buf)
             .map_err(|e| format!("读取像素失败: {e}"))?;
 
-        Ok(Frame { gen, width: dw, height: dh, pixels: buf })
+        Ok(Frame { gen, refine, width: dw, height: dh, pixels: buf })
     }
 }
 

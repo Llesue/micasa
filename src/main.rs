@@ -27,7 +27,13 @@ fn main() {
         std::process::exit(0);
     }
 
-    if let Err(err) = app::run(path.unwrap()) {
+    let path = path.unwrap();
+    if let Some(existing) = window::find_existing() {
+        window::send_open(existing, &path);
+        return;
+    }
+
+    if let Err(err) = app::run(path) {
         log::line(&format!("FATAL: {err}"));
         if std::env::var_os("MICASA_QUIET").is_none() {
             let text = format!("micasa 启动失败\n\n{err}");

@@ -6,8 +6,14 @@ use std::io::Write;
 
 pub fn init() {
     let path = std::env::temp_dir().join("micasa.log");
-    let _ = std::fs::write(&path, b"");
-    line(&format!("start pid={}", std::process::id()));
+    // 追加而不是清空：单实例模式下第二个进程不能把第一个的日志冲掉
+    let too_big = std::fs::metadata(&path)
+        .map(|m| m.len() > 1_000_000)
+        .unwrap_or(false);
+    if too_big {
+        let _ = std::fs::write(&path, b"");
+    }
+    line(&format!("---- start pid={} ----", std::process::id()));
 }
 
 pub fn line(msg: &str) {
