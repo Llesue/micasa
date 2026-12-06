@@ -498,6 +498,15 @@ impl App {
                     if self.settings.open_zoom == OpenZoom::Actual {
                         self.zoom_target = 1.0;
                         self.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
+                        if !self.image_anim {
+                            self.view.set_zoom_centered(
+                                1.0,
+                                self.image_dims.0,
+                                self.image_dims.1,
+                                vw as f64,
+                                vh as f64,
+                            );
+                        }
                     }
                     if std::env::var_os("MICASA_TOGGLE").is_some() && !self.toggled_once {
                         self.toggled_once = true;
