@@ -15,8 +15,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, PostQuitMessage, SendMessageW, SetCursor, SetTimer, SetWindowPos,
-    ShowCursor,
+    GetClientRect, GetForegroundWindow, IsIconic, PostQuitMessage, SendMessageW, SetCursor,
+    SetTimer, SetWindowPos, ShowCursor,
     HTCAPTION, HTCLIENT, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
     HTTOPLEFT, HTTOPRIGHT,
     HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
@@ -102,6 +102,16 @@ impl Filmstrip {
             slots: Vec::new(),
         }
     }
+}
+
+struct GifPlayback {
+    frames: Vec<Bitmap>,
+    delays: Vec<u32>,
+    loops: u16,
+    loops_done: u16,
+    index: usize,
+    next: Instant,
+    playing: bool,
 }
 
 struct Loaded {
@@ -211,6 +221,7 @@ struct App {
     details_key: Option<(PathBuf, u64)>,
     details_show_gps: bool,
     hist_bmp: Option<Bitmap>,
+    gif: Option<GifPlayback>,
     last_title_click: Option<(Instant, f32, f32)>,
     dbl_test: Option<(Instant, u8)>,
     anim_logged: u8,
@@ -328,6 +339,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         details_key: None,
         details_show_gps: false,
         hist_bmp: None,
+        gif: None,
         last_title_click: None,
         dbl_test: std::env::var_os("MICASA_DBLTEST").map(|_| (Instant::now(), 0)),
         anim_logged: 0,
@@ -509,6 +521,7 @@ impl App {
         self.details_show_gps = false;
         self.details_gps_hit = None;
         self.hist_bmp = None;
+        self.gif = None;
         self.appear = 0.0;
         self.last_input = Instant::now();
         self.overlay_alpha = 1.0;
@@ -520,13 +533,14 @@ impl App {
         }
     }
 
-    fn apply_frame(&mut self, frame: Frame) {
+    fn apply_frame(&mut self, mut frame: Frame) {
         if frame.gen != self.gen {
             return;
         }
         if !self.decoder.is_latest(frame.gen) {
             return;
         }
+        let anim = frame.anim.take();
         // 预览帧只是占位，主图/精修帧才算加载完成
         let settles_load = !frame.preview && !frame.refine;
         let first = self.frame.is_none();
@@ -640,6 +654,33 @@ impl App {
                     self.settle_load(Instant::now());
                 }
                 self.hist_bmp = None;
+                self.gif = None;
+                if let Some(a) = anim {
+                    if a.frames.len() == a.delays.len() && !a.frames.is_empty() {
+                        let mut frames = Vec::with_capacity(a.frames.len());
+                        for px in &a.frames {
+                            match self.renderer.upload(a.width, a.height, px) {
+                                Ok(b) => frames.push(b),
+                                Err(_) => {
+                                    frames.clear();
+                                    break;
+                                }
+                            }
+                        }
+                        if frames.len() == a.frames.len() {
+                            let first_delay = a.delays[0].max(20);
+                            self.gif = Some(GifPlayback {
+                                frames,
+                                delays: a.delays,
+                                loops: a.loops,
+                                loops_done: 0,
+                                index: 0,
+                                next: Instant::now() + Duration::from_millis(first_delay as u64),
+                                playing: true,
+                            });
+                        }
+                    }
+                }
                 if self.details_open {
                     self.ensure_details();
                 }
@@ -853,6 +894,41 @@ impl App {
         self.open_current();
     }
 
+    fn advance_gif(&mut self, now: Instant) {
+        let Some(g) = &mut self.gif else { return };
+        if !g.playing || g.frames.is_empty() || g.delays.len() != g.frames.len() {
+            return;
+        }
+        let active = unsafe {
+            !IsIconic(self.hwnd).as_bool() && GetForegroundWindow() == self.hwnd
+        };
+        let delay = g.delays[g.index.min(g.delays.len() - 1)].max(20);
+        if !active {
+            g.next = now + Duration::from_millis(delay as u64);
+            return;
+        }
+        if now < g.next {
+            return;
+        }
+        let len = g.frames.len();
+        if g.index + 1 >= len {
+            g.loops_done = g.loops_done.saturating_add(1);
+            if g.loops != 0 && g.loops_done >= g.loops {
+                g.playing = false;
+                g.index = len - 1;
+                return;
+            }
+            g.index = 0;
+        } else {
+            g.index += 1;
+        }
+        g.next = now
+            + Duration::from_millis(g.delays[g.index.min(g.delays.len() - 1)].max(20) as u64);
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
     fn toggle_details(&mut self) {
         self.set_details(!self.details_open);
     }
@@ -874,6 +950,7 @@ impl App {
         self.details_scroll = 0.0;
         self.details_gps_hit = None;
         self.hist_bmp = None;
+        self.gif = None;
         let (vw, vh) = self.content();
         if self.frame.is_some() {
             if was_fit {
@@ -975,6 +1052,7 @@ impl App {
                 self.strip_gen += 1;
                 self.thumb_worker.set_gen(self.strip_gen);
                 self.thumbs.clear();
+                self.gif = None;
                 self.load_mark = LoadMark::Pending { since: Instant::now() };
                 let side = self.max_side();
                 self.decoder.request(self.path.clone(), self.gen, side);
@@ -1071,10 +1149,14 @@ impl App {
             if loaded.has_alpha {
                 draw_alpha_bg(&mut self.renderer, self.settings.alpha_bg, dst, a);
             }
+            let bmp = match &self.gif {
+                Some(g) => g.frames.get(g.index).unwrap_or(&loaded.bitmap),
+                None => &loaded.bitmap,
+            };
             if self.pixelated() {
-                self.renderer.image_pixelated(&loaded.bitmap, dst, a);
+                self.renderer.image_pixelated(bmp, dst, a);
             } else {
-                self.renderer.image(&loaded.bitmap, dst, a, hq);
+                self.renderer.image(bmp, dst, a, hq);
             }
         }
 
@@ -1867,6 +1949,7 @@ impl App {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
+        self.advance_gif(now);
 
         // 加载指示状态推进：延迟出现 -> 转圈 -> 对勾 -> 消失
         let mark_before = self.load_mark;
@@ -2111,7 +2194,8 @@ impl App {
         if (self.zoom_target - self.view.zoom).abs() < 0.01 {
             if let Some(loaded) = &self.frame {
                 // 预览帧只是占位，不要为它触发精修，否则会和主图解码打架
-                if !loaded.is_preview {
+                // GIF 动画也不精修，否则会退回静态帧
+                if !loaded.is_preview && self.gif.is_none() {
                     let (vw, vh) = self.content();
                     let _ = (vw, vh);
                     // 屏幕上整图的显示尺寸；位图小于它就是在放大显示

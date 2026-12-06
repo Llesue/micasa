@@ -15,6 +15,7 @@
 - **一个 exe，约 750 KB**，无第三方 DLL、无安装包、无运行时依赖
 - **打开即看**：全屏显示，桌面做模糊背景，图片居中且不铺满屏幕
 - **支持系统能解的格式**：JPEG / PNG / TIFF / BMP / GIF / WebP / HEIC 等（取决于系统解码器），自动应用 EXIF 方向
+- **GIF 动画**：自动播放，失焦/最小化暂停，循环次数遵循文件；缩放后不重置动画
 - **大图不炸内存**：按显示分辨率解码，而不是按原图分辨率
 - **缩放跟手**：以光标为锚点，松手后按需重新解码更高分辨率并淡入
 - **两种形态**：全屏 / 窗口，双击标题条切换，窗口支持 Aero Snap
@@ -65,6 +66,8 @@ micasa.exe "D:\Photos\example.jpg"
 | 全屏背景 | 桌面模糊 / 纯黑 |
 
 配置保存在 `%APPDATA%\micasa\settings.ini`。如果 exe 同目录存在 `micasa.ini`，会优先使用它（便携模式）。
+
+WebP / HEIC / AVIF 需要系统扩展（WebP Image Extension、HEIF Image Extensions）。缺少扩展时程序会给出提示。
 
 ## 构建
 

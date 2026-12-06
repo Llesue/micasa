@@ -15,6 +15,7 @@ The name comes from **mi casa** ("my home" in Spanish). Photos should live in yo
 - **One exe, ~750 KB.** No third-party DLLs, no installer, no runtime.
 - **Opens instantly.** Fullscreen, blurred desktop behind the photo, image centred and not stretched to the edges.
 - **Everything the OS can decode:** JPEG / PNG / TIFF / BMP / GIF / WebP / HEIC and more, with EXIF orientation applied.
+- **GIF animation:** plays automatically, pauses when unfocused/minimized, honours the loop count, and keeps playing after zoom.
 - **Big images don't blow up memory.** Decoded at display resolution, not at source resolution.
 - **Zoom follows the cursor.** When you stop, a higher-resolution decode fades in.
 - **Two modes:** fullscreen and window. Double-click the title strip to switch; the window supports Aero Snap.
@@ -65,6 +66,8 @@ Click the gear in the top-right corner. Changes apply immediately:
 | Fullscreen background | Blurred desktop / solid black |
 
 Settings are stored in `%APPDATA%\micasa\settings.ini`. A `micasa.ini` next to the exe takes priority (portable mode).
+
+WebP / HEIC / AVIF require the system extensions (WebP Image Extension, HEIF Image Extensions). The app shows a hint when a codec is missing.
 
 ## Build
 

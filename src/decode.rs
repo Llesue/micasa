@@ -22,7 +22,6 @@ use crate::files;
 
 pub const WM_FRAME_READY: u32 = WM_APP + 1;
 
-#[derive(Clone, Debug)]
 pub struct Frame {
     pub gen: u64,
     pub refine: bool,
@@ -38,10 +37,11 @@ pub struct Frame {
     pub full_side: u32,
     /// 是否真的含有半透明像素（决定要不要画棋盘格底）
     pub has_alpha: bool,
+    /// GIF 动画帧（第一帧同时放在 pixels 里）
+    pub anim: Option<crate::gif::Anim>,
     pub pixels: Vec<u8>,
 }
 
-#[derive(Debug)]
 pub enum Event {
     Frame(Frame),
     Error { gen: u64, message: String },
@@ -310,7 +310,7 @@ pub(crate) fn open_decoder(
                     std::ptr::null(),
                     WICDecodeMetadataCacheOnDemand,
                 )
-                .map_err(|e| format!("打开失败: {e}"))?;
+                .map_err(|e| codec_hint(path, format!("打开失败: {e}")))?;
             Ok((decoder, Some(stream)))
         } else {
             let decoder = factory
@@ -320,9 +320,24 @@ pub(crate) fn open_decoder(
                     windows::Win32::Foundation::GENERIC_READ,
                     WICDecodeMetadataCacheOnDemand,
                 )
-                .map_err(|e| format!("打开失败: {e}"))?;
+                .map_err(|e| codec_hint(path, format!("打开失败: {e}")))?;
             Ok((decoder, None))
         }
+    }
+}
+
+/// 给缺少系统 codec 的格式一个可操作的提示。
+fn codec_hint(path: &std::path::Path, message: String) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "webp" => format!("{message}（需要 WebP Image Extension）"),
+        "heic" | "heif" => format!("{message}（需要 HEIF Image Extensions）"),
+        "avif" => format!("{message}（需要 AVIF / AV1 扩展）"),
+        _ => message,
     }
 }
 
@@ -499,6 +514,7 @@ fn decode_preview(
             disp_h: if orientation >= 5 { sw } else { sh },
             full_side: sw.max(sh),
             has_alpha: false,
+            anim: None,
             pixels: buf,
         })
     }
@@ -524,6 +540,45 @@ fn decode_one(
     refine: bool,
 ) -> std::result::Result<Frame, String> {
     let t_all = std::time::Instant::now();
+
+    // GIF 动画：自己合成帧；失败则退回 WIC 静态首帧
+    if !refine
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("gif"))
+            .unwrap_or(false)
+    {
+        match crate::gif::decode(path, max_side) {
+            Ok(a) => {
+                let pixels = a.frames[0].clone();
+                crate::log::line(&format!(
+                    "gif frames={} loops={} {}x{} -> {}x{}",
+                    a.frames.len(),
+                    a.loops,
+                    a.disp_w,
+                    a.disp_h,
+                    a.width,
+                    a.height
+                ));
+                return Ok(Frame {
+                    gen,
+                    refine: false,
+                    preview: false,
+                    width: a.width,
+                    height: a.height,
+                    disp_w: a.disp_w,
+                    disp_h: a.disp_h,
+                    full_side: a.disp_w.max(a.disp_h),
+                    has_alpha: a.has_alpha,
+                    anim: Some(a),
+                    pixels,
+                });
+            }
+            Err(e) => crate::log::line(&format!("gif anim failed, static fallback: {e}")),
+        }
+    }
+
     unsafe {
         let (decoder, _stream) = open_decoder(factory, path)?;
 
@@ -599,6 +654,7 @@ fn decode_one(
                             disp_h: if orientation >= 5 { sw } else { sh },
                             full_side: sw.max(sh),
                             has_alpha: alpha_capable(path) && has_alpha_px(&buf),
+                            anim: None,
                             pixels: buf,
                         });
                     }
@@ -662,6 +718,7 @@ fn decode_one(
                                     disp_h: if orientation >= 5 { sw } else { sh },
                                     full_side: sw.max(sh),
                                     has_alpha: false,
+                                    anim: None,
                                     pixels: buf,
                                 });
                             }
@@ -750,6 +807,7 @@ fn decode_one(
             disp_h: if orientation >= 5 { sw } else { sh },
             full_side: sw.max(sh),
             has_alpha: alpha_capable(path) && has_alpha_px(&buf),
+            anim: None,
             pixels: buf,
         })
     }

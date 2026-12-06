@@ -5,6 +5,7 @@ mod backdrop;
 mod decode;
 mod details;
 mod files;
+mod gif;
 mod log;
 mod render;
 mod rotate;
