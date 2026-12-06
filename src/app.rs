@@ -36,6 +36,7 @@ const TICK_MS: u32 = 16;
 const OVERLAY_IDLE: Duration = Duration::from_millis(2500);
 const TITLE_H: f32 = 36.0;
 const WM_NCLBUTTONDBLCLK: u32 = 0x00A4;
+const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 const CAPSULE_W: f32 = 104.0;
 const CAPSULE_H: f32 = 26.0;
 
@@ -99,6 +100,8 @@ struct App {
     toggle_at: Option<Instant>,
     flow: Option<(Instant, u8)>,
     last_capsule: (f32, f32, f32, f32),
+    last_title_click: Option<(Instant, i32, i32)>,
+    dbl_test: Option<(Instant, u8)>,
     shot_path: Option<String>,
     shot_done: bool,
     start_in_window: bool,
@@ -182,6 +185,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         toggle_at: None,
         flow: std::env::var_os("MICASA_FLOW").map(|_| (Instant::now(), 0)),
         last_capsule: (0.0, 0.0, 0.0, 0.0),
+        last_title_click: None,
+        dbl_test: std::env::var_os("MICASA_DBLTEST").map(|_| (Instant::now(), 0)),
         shot_path: std::env::var("MICASA_SHOT").ok(),
         shot_done: false,
         start_in_window: std::env::var_os("MICASA_WINMODE").is_some(),
@@ -763,6 +768,17 @@ impl App {
             }
         }
 
+        if let Some((t0, step)) = self.dbl_test {
+            let el = now.duration_since(t0).as_secs_f32();
+            if step == 0 && el > 2.0 {
+                self.dbl_test = Some((t0, 1));
+                post_nc_click(self.hwnd);
+            } else if step == 1 && el > 2.15 {
+                self.dbl_test = Some((t0, 2));
+                post_nc_click(self.hwnd);
+            }
+        }
+
         if let Some((t0, step)) = self.flow {
             let el = now.duration_since(t0).as_secs_f32();
             if step == 0 && el > 1.5 {
@@ -1201,6 +1217,45 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
             }
             Some(LRESULT(0))
         }
+        WM_NCLBUTTONDOWN => {
+            let sx = loword(lparam) as i16 as i32;
+            let sy = hiword(lparam) as i16 as i32;
+            with_app(|app| {
+                if app.mode != Mode::Window {
+                    return None;
+                }
+                let mut pt = POINT { x: sx, y: sy };
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                }
+                let d = app.dpi;
+                if pt.y < 0
+                    || (pt.y as f32) >= TITLE_H * d
+                    || app.hit_button(pt.x as f32, pt.y as f32).is_some()
+                {
+                    return None;
+                }
+                let now = Instant::now();
+                let is_double = app
+                    .last_title_click
+                    .map(|(t, x, y)| {
+                        now.duration_since(t) < Duration::from_millis(500)
+                            && (sx - x).abs() <= 6
+                            && (sy - y).abs() <= 6
+                    })
+                    .unwrap_or(false);
+                if is_double {
+                    app.last_title_click = None;
+                    log::line("title double-click -> fullscreen");
+                    app.toggle_mode();
+                    Some(LRESULT(0))
+                } else {
+                    app.last_title_click = Some((now, sx, sy));
+                    None
+                }
+            })
+            .flatten()
+        }
         WM_NCLBUTTONDBLCLK => {
             with_app(|app| {
                 if app.mode == Mode::Window {
@@ -1294,6 +1349,22 @@ fn on_key(app: &mut App, vk: u16) {
     }
     unsafe {
         let _ = InvalidateRect(Some(app.hwnd), None, false);
+    }
+}
+
+fn post_nc_click(hwnd: HWND) {
+    let mut pt = POINT { x: 200, y: 20 };
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+    }
+    let lp = ((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF);
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(hwnd),
+            WM_NCLBUTTONDOWN,
+            WPARAM(HTCAPTION as usize),
+            LPARAM(lp),
+        );
     }
 }
 
