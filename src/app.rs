@@ -92,6 +92,9 @@ struct App {
     last_tick: Instant,
     hover_button: Option<usize>,
     cursor_hidden: bool,
+    pending_click: Option<(f32, f32, Instant)>,
+    pinned_hidden: bool,
+    pin_anchor: (f32, f32),
     shot_path: Option<String>,
     shot_done: bool,
     start_in_window: bool,
@@ -168,6 +171,9 @@ pub fn run(path: PathBuf) -> Result<()> {
         last_tick: Instant::now(),
         hover_button: None,
         cursor_hidden: false,
+        pending_click: None,
+        pinned_hidden: false,
+        pin_anchor: (0.0, 0.0),
         shot_path: std::env::var("MICASA_SHOT").ok(),
         shot_done: false,
         start_in_window: std::env::var_os("MICASA_WINMODE").is_some(),
@@ -387,8 +393,8 @@ impl App {
                 let hi = (work.bottom - work.top) as f64;
                 let big = std::env::var_os("MICASA_WINBIG").is_some();
                 let (ww, wh) = if big {
-                    // 调试用：窗口比图片大一圈，方便观察亚克力
-                    (wi * 0.75, hi * 0.75)
+                    // 调试用：窗口铺满工作区，照片四周留出边距观察亚克力
+                    (wi, hi)
                 } else {
                     let scale = (wi / w).min(hi / h).min(1.0);
                     ((w * scale).max(320.0), (h * scale).max(240.0))
@@ -410,7 +416,8 @@ impl App {
                     );
                 }
                 crate::log::line(&format!("toggle -> window {}x{}", ww, wh));
-                self.mode = Mode::Window;
+                self.pinned_hidden = false;
+        self.mode = Mode::Window;
                 // 窗口正好包住图片：居中
                 let (vw, vh) = self.client();
                 let _ = self.renderer.resize(vw as u32, vh as u32);
@@ -421,6 +428,7 @@ impl App {
             Mode::Window => {
                 let mon = crate::window::monitor_rect(self.hwnd);
                 enter_fullscreen(self.hwnd, mon);
+                self.pinned_hidden = false;
                 self.mode = Mode::Fullscreen;
                 let (vw, vh) = self.client();
                 let _ = self.renderer.resize(vw as u32, vh as u32);
@@ -472,16 +480,18 @@ impl App {
             return;
         }
 
-        if self.mode == Mode::Window {
-            if !self.acrylic {
-                self.renderer.fill(rect(0.0, 0.0, cw, ch), BG);
-            }
-        } else {
+        // 全屏：不透明底 + 桌面快照；窗口：亚克力失败时用不透明底
+        if self.mode == Mode::Fullscreen || !self.acrylic {
+            self.renderer.fill(rect(0.0, 0.0, cw, ch), BG);
+        }
+        if self.mode == Mode::Fullscreen {
             if let Some(bd) = &self.backdrop {
                 self.renderer.image(bd, rect(0.0, 0.0, cw, ch), 1.0);
             }
-            self.renderer.fill(rect(0.0, 0.0, cw, ch), Color::rgba(0, 0, 0, 0.45));
         }
+        // 两种形态统一压暗，避免全屏和窗口的底色不一致
+        self.renderer
+            .fill(rect(0.0, 0.0, cw, ch), Color::rgba(0, 0, 0, 0.45));
 
         let (ix, iy, iw, ih) =
             self.view
@@ -700,7 +710,7 @@ impl App {
         }
 
         let idle = self.last_input.elapsed() > OVERLAY_IDLE;
-        let target = if idle { 0.0 } else { 1.0 };
+        let target = if self.pinned_hidden || idle { 0.0 } else { 1.0 };
         if (self.overlay_alpha - target).abs() > 0.01 {
             self.overlay_alpha += (target - self.overlay_alpha) * 0.25;
             unsafe {
@@ -716,6 +726,7 @@ impl App {
             self.cursor_hidden = true;
         }
         // 放大后请求更高分辨率的解码
+        if (self.zoom_target - self.view.zoom).abs() < 0.01 {
         if let Some(loaded) = &self.frame {
             let (vw, vh) = self.client();
             let want = ((vw.max(vh) as f64) * self.view.zoom * 1.2).min(8192.0) as u32;
@@ -724,6 +735,7 @@ impl App {
                 self.requested_side = want;
                 self.decoder.refine(self.path.clone(), self.gen, want);
             }
+        }
         }
     }
 
@@ -734,6 +746,13 @@ impl App {
                 ShowCursor(true);
             }
             self.cursor_hidden = false;
+        }
+        if self.pinned_hidden {
+            let dx = x - self.pin_anchor.0;
+            let dy = y - self.pin_anchor.1;
+            if dx * dx + dy * dy > 36.0 {
+                self.pinned_hidden = false;
+            }
         }
         let hover = self.hit_button(x, y);
         if hover != self.hover_button {
@@ -826,6 +845,9 @@ impl App {
             && (y as f64) <= iy + ih;
         let zoomed = self.view.zoom > View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64) + 1e-6;
 
+        if inside {
+            self.pending_click = Some((x, y, Instant::now()));
+        }
         if inside && zoomed {
             self.drag = Some(Drag {
                 start: (x, y),
@@ -840,6 +862,23 @@ impl App {
     }
 
     fn on_lbutton_up(&mut self, x: f32, y: f32) {
+        let dragged = self
+            .drag
+            .as_ref()
+            .map(|d| d.moved)
+            .unwrap_or(false);
+        if let Some((cx, cy, _)) = self.pending_click.take() {
+            let moved = (x - cx).abs() > 3.0 || (y - cy).abs() > 3.0;
+            if !moved && !dragged {
+                // 点图片：切换悬浮层的显示
+                self.pinned_hidden = !self.pinned_hidden;
+                self.pin_anchor = (x, y);
+                self.last_input = Instant::now();
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+        }
         if let Some(delta) = self.hit_arrow(x, y) {
             self.navigate(delta);
             return;
