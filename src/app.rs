@@ -60,7 +60,8 @@ fn ease_in_cubic(t: f32) -> f32 {
 const TIMER_TICK: usize = 1;
 const TITLE_H: f32 = 36.0;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
-const CAPSULE_W: f32 = 156.0;
+const CAPSULE_W: f32 = 176.0;
+const CAPSULE_PAD: f32 = 10.0;
 const CAPSULE_H: f32 = 26.0;
 
 // 右上角加载状态：150ms 内完成就当没发生；转圈至少停留 300ms 再切对勾；
@@ -1498,7 +1499,9 @@ impl App {
                 '\u{E711}',
             ];
             for (i, glyph) in icons.iter().enumerate() {
-                let slot = layout.capsule.left + (i as f32) * 26.0 * self.dpi;
+                let slot = layout.capsule.left
+                    + CAPSULE_PAD * self.dpi
+                    + (i as f32) * 26.0 * self.dpi;
                 if self.pressed_button == Some(i) || self.hover_button == Some(i) {
                     self.renderer.fill_round(
                         rect(
@@ -2421,6 +2424,14 @@ impl App {
         let pad = 2.5 * d;
         let gap = 2.0 * d;
 
+        // 只画内容区里的槽位；first/last 各多取一个用于平滑滚动，
+        // 不裁掉的话会从胶囊两端露出去。
+        self.renderer.push_clip(rect(
+            area_l,
+            bar.top + 1.0 * d,
+            (area_r - area_l).max(1.0),
+            (bar.bottom - bar.top - 2.0 * d).max(1.0),
+        ));
         for i in first..last {
             let x = area_l + i as f32 * slot_w - self.film.scroll;
             let slot = rect(x + gap * 0.5, bar.top + 3.0 * d, slot_w - gap, slot_h);
@@ -2457,8 +2468,11 @@ impl App {
                     1.5 * d,
                 );
             }
-            self.film.slots.push((i, slot));
+            if slot.right > area_l && slot.left < area_r {
+                self.film.slots.push((i, slot));
+            }
         }
+        self.renderer.pop_clip();
 
         let idx = format!("{} / {}", self.index + 1, self.folder.len());
         self.renderer
@@ -3004,6 +3018,26 @@ impl App {
             }
             return;
         }
+        if let Some((sx, sy)) = self.title_drag {
+            if (x - sx).abs() > 4.0 || (y - sy).abs() > 4.0 {
+                crate::log::line("title drag -> native move");
+                self.title_drag = None;
+                unsafe {
+                    let _ = ReleaseCapture();
+                    let mut pt = POINT { x: x as i32, y: y as i32 };
+                    let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
+                    let lp = ((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF);
+                    let _ = SendMessageW(
+                        self.hwnd,
+                        WM_NCLBUTTONDOWN,
+                        Some(WPARAM(HTCAPTION as usize)),
+                        Some(LPARAM(lp)),
+                    );
+                }
+            }
+            return;
+        }
+
         if self
             .codec_buttons
             .iter()
@@ -3124,25 +3158,6 @@ impl App {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
-        if let Some((sx, sy)) = self.title_drag {
-            if (x - sx).abs() > 4.0 || (y - sy).abs() > 4.0 {
-                crate::log::line("title drag -> native move");
-                self.title_drag = None;
-                unsafe {
-                    let _ = ReleaseCapture();
-                    let mut pt = POINT { x: x as i32, y: y as i32 };
-                    let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
-                    let lp = ((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF);
-                    let _ = SendMessageW(
-                        self.hwnd,
-                        WM_NCLBUTTONDOWN,
-                        Some(WPARAM(HTCAPTION as usize)),
-                        Some(LPARAM(lp)),
-                    );
-                }
-            }
-            return;
-        }
 
         let (vw, vh) = self.content();
         if let Some(drag) = &mut self.drag {
@@ -3193,7 +3208,9 @@ impl App {
         {
             return None;
         }
-        let slot = ((x - layout.capsule.left) / (26.0 * self.dpi)).floor() as i32;
+        let slot = ((x - layout.capsule.left - CAPSULE_PAD * self.dpi)
+            / (26.0 * self.dpi))
+            .floor() as i32;
         if (0..6).contains(&slot) {
             Some(slot as usize)
         } else {
