@@ -3608,6 +3608,42 @@ impl App {
     }
 
     fn on_lbutton_up(&mut self, x: f32, y: f32) {
+        // 图片拖动可能结束在详情面板/缩略图条上：先统一收尾，
+        // 否则提前 return 会把 capture 和拖动态留在原地。
+        let dragged = self.drag.as_ref().map(|d| d.moved).unwrap_or(false);
+        let drag_start = self.drag.as_ref().map(|d| d.start);
+        if self.drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let (vw, vh) = self.content();
+            let mut target = View {
+                zoom: self.view.zoom,
+                cx: self.view.cx,
+                cy: self.view.cy,
+            };
+            target.clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+            if (target.cx - self.view.cx).abs() > 0.5 || (target.cy - self.view.cy).abs() > 0.5 {
+                self.settle = Some((
+                    self.view.cx,
+                    self.view.cy,
+                    target.cx,
+                    target.cy,
+                    Instant::now(),
+                ));
+            }
+            if std::env::var_os("MICASA_ANIMLOG").is_some() {
+                let (sx, sy) = drag_start.unwrap_or((0.0, 0.0));
+                log::line(&format!(
+                    "drag end start=({sx:.0},{sy:.0}) end=({x:.0},{y:.0}) cx={:.1} cy={:.1} zoom={:.4}",
+                    self.view.cx, self.view.cy, self.view.zoom
+                ));
+            }
+            if dragged {
+                self.pending_click = None;
+                return;
+            }
+        }
         if self.modal_click_swallow {
             self.modal_click_swallow = false;
             return;
@@ -3646,11 +3682,6 @@ impl App {
             self.last_title_click = Some((now, x, y));
             return;
         }
-        let dragged = self
-            .drag
-            .as_ref()
-            .map(|d| d.moved)
-            .unwrap_or(false);
         if let Some((cx, cy, _)) = self.pending_click.take() {
             let moved = (x - cx).abs() > 3.0 || (y - cy).abs() > 3.0;
             if !moved && !dragged {
@@ -3666,35 +3697,6 @@ impl App {
         if let Some(delta) = self.hit_arrow(x, y) {
             self.navigate(delta);
             return;
-        }
-        let drag_start = self.drag.as_ref().map(|d| d.start);
-        if self.drag.take().is_some() {
-            unsafe {
-                let _ = ReleaseCapture();
-            }
-            let (vw, vh) = self.content();
-            let mut target = View {
-                zoom: self.view.zoom,
-                cx: self.view.cx,
-                cy: self.view.cy,
-            };
-            target.clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
-            if (target.cx - self.view.cx).abs() > 0.5 || (target.cy - self.view.cy).abs() > 0.5 {
-                self.settle = Some((
-                    self.view.cx,
-                    self.view.cy,
-                    target.cx,
-                    target.cy,
-                    Instant::now(),
-                ));
-            }
-            if std::env::var_os("MICASA_ANIMLOG").is_some() {
-                let (sx, sy) = drag_start.unwrap_or((0.0, 0.0));
-                log::line(&format!(
-                    "drag end start=({sx:.0},{sy:.0}) end=({x:.0},{y:.0}) cx={:.1} cy={:.1} zoom={:.4}",
-                    self.view.cx, self.view.cy, self.view.zoom
-                ));
-            }
         }
         if let Some(b) = self.pressed_button.take() {
             if self.hit_button(x, y) == Some(b) {
@@ -4062,26 +4064,22 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_MOUSEMOVE => {
-            let x = loword(lparam) as f32;
-            let y = hiword(lparam) as f32;
+            let (x, y) = mouse_xy(lparam);
             with_app(|app| app.on_mouse_move(x, y));
             None
         }
         WM_LBUTTONDOWN => {
-            let x = loword(lparam) as f32;
-            let y = hiword(lparam) as f32;
+            let (x, y) = mouse_xy(lparam);
             with_app(|app| app.on_lbutton_down(x, y));
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
-            let x = loword(lparam) as f32;
-            let y = hiword(lparam) as f32;
+            let (x, y) = mouse_xy(lparam);
             with_app(|app| app.on_lbutton_up(x, y));
             Some(LRESULT(0))
         }
         WM_LBUTTONDBLCLK => {
-            let x = loword(lparam) as f32;
-            let y = hiword(lparam) as f32;
+            let (x, y) = mouse_xy(lparam);
             with_app(|app| app.on_double_click(x, y));
             Some(LRESULT(0))
         }
@@ -4284,6 +4282,11 @@ fn post_nc_click(hwnd: HWND) {
         use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
         let _ = PostMessageW(Some(hwnd), WM_LBUTTONDBLCLK, WPARAM(0), LPARAM(lp));
     }
+}
+
+fn mouse_xy(l: LPARAM) -> (f32, f32) {
+    // 鼠标坐标是 16 位有符号值；拖出窗口左侧/上方时会是负数。
+    (loword(l) as i16 as f32, hiword(l) as i16 as f32)
 }
 
 fn loword(l: LPARAM) -> u16 {
