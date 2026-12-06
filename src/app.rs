@@ -1049,14 +1049,15 @@ impl App {
         let mut cy1 = ih * 0.5;
         let mut anchor_path = None;
         if let Some((ax, ay)) = anchor {
+            let dx = ax - vw as f64 * 0.5;
+            let dy = ay - vh as f64 * 0.5;
+            let ix = self.view.cx + dx / self.view.zoom;
+            let iy = self.view.cy + dy / self.view.zoom;
+            // 缩小回 fit 也需要锚点路径：先围绕鼠标缩小，等图小于视口再归中。
+            anchor_path = Some((ix, iy, dx, dy));
             if (z1 - fit).abs() > 1e-4 {
-                let dx = ax - vw as f64 * 0.5;
-                let dy = ay - vh as f64 * 0.5;
-                let ix = self.view.cx + dx / self.view.zoom;
-                let iy = self.view.cy + dy / self.view.zoom;
                 cx1 = ix - dx / z1;
                 cy1 = iy - dy / z1;
-                anchor_path = Some((ix, iy, dx, dy));
             }
         }
         let mut target = View { zoom: z1, cx: cx1, cy: cy1 };
@@ -2846,15 +2847,31 @@ impl App {
             let mut cx = a.cx0 + (a.cx1 - a.cx0) * e;
             let mut cy = a.cy0 + (a.cy1 - a.cy0) * e;
             if let Some((ix, iy, dx, dy)) = a.anchor {
-                if a.z1 > a.z0 + 1e-6 {
-                    // 放大时逐帧钉住鼠标下的图像点；中心不再线性插值。
-                    cx = ix - dx / z;
-                    cy = iy - dy / z;
-                    // 目标点可能被 snap/clamp 到中心或边界，最后 15% 平滑并过去。
-                    let t = (((p - 0.85) / 0.15).clamp(0.0, 1.0)) as f64;
-                    cx += (a.cx1 - cx) * t;
-                    cy += (a.cy1 - cy) * t;
+                // 放大和缩小都先钉住鼠标下的图像点；中心不再线性插值。
+                cx = ix - dx / z;
+                cy = iy - dy / z;
+                if a.z1 < a.z0 - 1e-6 {
+                    // 缩小到图小于视口时连续归中；权重在图刚好铺满视口时为 1，
+                    // 再大 25% 后才完全交给锚点。避免旧 clamp 在 1.0 边界跳变。
+                    let (vw, vh) = self.content();
+                    let (iw, ih) = self.image_dims;
+                    let wx = zoom_center_weight(iw * z / vw as f64);
+                    let wy = zoom_center_weight(ih * z / vh as f64);
+                    cx += (iw * 0.5 - cx) * wx;
+                    cy += (ih * 0.5 - cy) * wy;
+                    if iw * z > vw as f64 {
+                        let half = vw as f64 * 0.5 / z;
+                        cx = cx.clamp(half, iw - half);
+                    }
+                    if ih * z > vh as f64 {
+                        let half = vh as f64 * 0.5 / z;
+                        cy = cy.clamp(half, ih - half);
+                    }
                 }
+                // 目标点可能被 snap/clamp 到中心或边界，最后 15% 平滑并过去。
+                let t = (((p - 0.85) / 0.15).clamp(0.0, 1.0)) as f64;
+                cx += (a.cx1 - cx) * t;
+                cy += (a.cy1 - cy) * t;
             }
             self.view.zoom = z;
             self.view.cx = cx;
@@ -3734,6 +3751,14 @@ fn hist_pixels(hist: &[u32]) -> Vec<u8> {
 
 fn min_zoom(fit: f64) -> f64 {
     (fit * 0.5).min(1.0)
+}
+
+fn zoom_center_weight(ratio: f64) -> f64 {
+    if ratio <= 1.0 {
+        1.0
+    } else {
+        (1.0 - (ratio - 1.0) / 0.25).clamp(0.0, 1.0)
+    }
 }
 
 fn max_zoom(fit: f64) -> f64 {
