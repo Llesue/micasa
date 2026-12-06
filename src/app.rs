@@ -66,7 +66,10 @@ struct Loaded {
     bitmap: Bitmap,
     width: u32,
     height: u32,
+    disp_w: f64,
+    disp_h: f64,
     full_side: u32,
+    is_preview: bool,
 }
 
 struct ZoomAnim {
@@ -378,41 +381,44 @@ impl App {
             return;
         }
         let first = self.frame.is_none();
-        if frame.refine && !first {
-            // 解码分辨率变了：像素尺寸放大 k 倍，zoom 就要除以 k，
-            // 否则同一个 zoom 显示出来的物理尺寸会突然变大甚至来回跳。
+        let was_preview = self.frame.as_ref().map(|f| f.is_preview).unwrap_or(false);
+
+        let disp = if frame.preview {
+            (frame.disp_w as f64, frame.disp_h as f64)
+        } else {
+            (frame.width as f64, frame.height as f64)
+        };
+
+        // 同一张图换了分辨率（缩略图 -> 主图，或精修）：显示尺寸要守恒
+        if !first && (frame.refine || was_preview) {
             let old = self.image_dims;
             if old.0 > 0.0 && old.1 > 0.0 {
-                let k = frame.width as f64 / old.0;
+                let k = disp.0 / old.0;
                 if k.is_finite() && k > 0.0 {
-                    let before = old.1 * self.view.zoom;
                     self.view.zoom /= k;
                     self.zoom_target /= k;
                     self.view.cx *= k;
                     self.view.cy *= k;
-                    let after = frame.height as f64 * self.view.zoom;
-                    crate::log::line(&format!(
-                        "refine k={k:.3} display_h {before:.1} -> {after:.1}"
-                    ));
                 }
             }
         }
-        if !first && !frame.refine {
-            // 翻页：旧图淡出 + 轻微位移
-            self.prev = self.frame.take();
-            self.prev_refine = false;
-            self.prev_dir = self.pending_dir;
-            self.transition = 0.0;
-            self.transition_dur = 0.18;
-        }
-        if frame.refine && !first {
-            // 精修：旧图留着做交叉淡入
-            if self.prev.is_none() {
+
+        if !first {
+            if frame.refine {
+                if self.prev.is_none() {
+                    self.prev = self.frame.take();
+                }
+                self.prev_refine = true;
+                self.transition = 0.0;
+                self.transition_dur = 0.14;
+            } else {
                 self.prev = self.frame.take();
+                // 缩略图 -> 主图：同一矩形交叉淡入；翻页：带位移
+                self.prev_refine = was_preview;
+                self.prev_dir = self.pending_dir;
+                self.transition = 0.0;
+                self.transition_dur = if was_preview { 0.22 } else { 0.18 };
             }
-            self.prev_refine = true;
-            self.transition = 0.0;
-            self.transition_dur = 0.14;
         }
         crate::log::line(&format!(
             "apply {}x{} refine={} zoom={:.4} display_h={:.0}",
@@ -428,9 +434,12 @@ impl App {
                     bitmap,
                     width: frame.width,
                     height: frame.height,
+                    disp_w: disp.0,
+                    disp_h: disp.1,
                     full_side: frame.full_side,
+                    is_preview: frame.preview,
                 });
-                self.image_dims = (frame.width as f64, frame.height as f64);
+                self.image_dims = disp;
                 log::line(&format!(
                     "frame {} {}x{}",
                     frame.gen, frame.width, frame.height
@@ -732,7 +741,8 @@ impl App {
         }
         if let Some(loaded) = &self.frame {
             let a = if self.prev.is_some() { self.transition } else { 1.0 } * e;
-            self.renderer.image(&loaded.bitmap, dst, a, !moving);
+            let hq = !moving && !loaded.is_preview;
+            self.renderer.image(&loaded.bitmap, dst, a, hq);
         }
 
         let layout = self.layout();

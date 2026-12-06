@@ -26,8 +26,14 @@ pub const WM_FRAME_READY: u32 = WM_APP + 1;
 pub struct Frame {
     pub gen: u64,
     pub refine: bool,
+    /// 是否为缩略图占位帧
+    pub preview: bool,
+    /// 位图实际尺寸
     pub width: u32,
     pub height: u32,
+    /// 原图显示尺寸（已应用方向），用于布局
+    pub disp_w: u32,
+    pub disp_h: u32,
     /// 原图最长边，用于判断是否已经解到极限，避免小图反复精修
     pub full_side: u32,
     pub pixels: Vec<u8>,
@@ -116,6 +122,22 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
 
         if latest.load(Ordering::SeqCst) != gen {
             continue;
+        }
+
+        if !refine {
+            if let Some(p) = decode_preview(&factory, &path, gen) {
+                if latest.load(Ordering::SeqCst) == gen {
+                    let _ = tx.send(Event::Frame(p));
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            WM_FRAME_READY,
+                            Default::default(),
+                            Default::default(),
+                        );
+                    }
+                }
+            }
         }
 
         match decode_one(&factory, &path, gen, max_side, refine) {
@@ -302,6 +324,66 @@ fn open_decoder(
     }
 }
 
+/// 从解码器的内嵌缩略图生成占位帧。失败返回 None（那就直接等主图）。
+fn decode_preview(
+    factory: &IWICImagingFactory,
+    path: &std::path::Path,
+    gen: u64,
+) -> Option<Frame> {
+    unsafe {
+        let (decoder, _stream) = open_decoder(factory, path).ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let mut sw = 0u32;
+        let mut sh = 0u32;
+        let _ = frame.GetSize(&mut sw, &mut sh);
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+        let orientation = files::exif_orientation(path);
+        let (dw, dh) = if orientation >= 5 { (sh, sw) } else { (sw, sh) };
+
+        let thumb = frame.GetThumbnail().ok()?;
+        let mut tw = 0u32;
+        let mut th = 0u32;
+        let _ = thumb.GetSize(&mut tw, &mut th);
+        if tw == 0 || th == 0 {
+            return None;
+        }
+        // CMYK 缩略图少见且转换复杂，直接跳过
+        if thumb.GetPixelFormat().map(|g| g == GUID_WICPixelFormat32bppCMYK).unwrap_or(false) {
+            return None;
+        }
+
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &thumb,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                Default::default(),
+            )
+            .ok()?;
+        let stride = tw * 4;
+        let mut buf = vec![0u8; (stride * th) as usize];
+        converter.CopyPixels(std::ptr::null(), stride, &mut buf).ok()?;
+
+        crate::log::line(&format!("preview {}x{} for {}x{}", tw, th, dw, dh));
+        Some(Frame {
+            gen,
+            refine: false,
+            preview: true,
+            width: tw,
+            height: th,
+            disp_w: dw,
+            disp_h: dh,
+            full_side: sw.max(sh),
+            pixels: buf,
+        })
+    }
+}
+
 fn decode_one(
     factory: &IWICImagingFactory,
     path: &std::path::Path,
@@ -366,8 +448,11 @@ fn decode_one(
                         return Ok(Frame {
                             gen,
                             refine,
+                            preview: false,
                             width: dw,
                             height: dh,
+                            disp_w: dw,
+                            disp_h: dh,
                             full_side: sw.max(sh),
                             pixels: buf,
                         });
@@ -415,8 +500,11 @@ fn decode_one(
                                 return Ok(Frame {
                                     gen,
                                     refine,
+                                    preview: false,
                                     width: dw,
                                     height: dh,
+                                    disp_w: dw,
+                                    disp_h: dh,
                                     full_side: sw.max(sh),
                                     pixels: buf,
                                 });
@@ -496,7 +584,17 @@ fn decode_one(
             t_all.elapsed() - t_copy,
             t_all.elapsed()
         ));
-        Ok(Frame { gen, refine, width: dw, height: dh, full_side: sw.max(sh), pixels: buf })
+        Ok(Frame {
+            gen,
+            refine,
+            preview: false,
+            width: dw,
+            height: dh,
+            disp_w: dw,
+            disp_h: dh,
+            full_side: sw.max(sh),
+            pixels: buf,
+        })
     }
 }
 
