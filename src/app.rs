@@ -848,11 +848,9 @@ impl App {
 
         if let Some((t0, step)) = self.dbl_test {
             let el = now.duration_since(t0).as_secs_f32();
-            if step == 0 && el > 2.0 {
-                self.dbl_test = Some((t0, 1));
-                post_nc_click(self.hwnd);
-            } else if step == 1 && el > 2.15 {
-                self.dbl_test = Some((t0, 2));
+            let next = 2.0 + step as f32 * 0.35;
+            if step < 3 && el > next {
+                self.dbl_test = Some((t0, step + 1));
                 post_nc_click(self.hwnd);
             }
         }
@@ -944,6 +942,12 @@ impl App {
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
+        } else if (self.zoom_target - self.view.zoom).abs() > 0.0 {
+            // 收敛后精确吸附，避免 is_fit 判定失败导致双击失灵
+            self.view.zoom = self.zoom_target;
+            let (vw, vh) = self.client();
+            self.view
+                .clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
         }
 
         if let Some((fx, fy, tx, ty, start)) = self.settle {
@@ -1276,11 +1280,14 @@ impl App {
         }
         let (vw, vh) = self.client();
         let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
-        let target = if self.view.is_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64) {
-            1.0
-        } else {
-            fit
-        };
+        // 按“当前目标”判断方向，而不是瞬时 zoom。
+        // 否则动画没结束就再双击，会被判成还在中途，又设一次 fit。
+        let target_is_fit = (self.zoom_target - fit).abs() < 1e-4;
+        let target = if target_is_fit { 1.0 } else { fit };
+        log::line(&format!(
+            "dblclick zoom {:.4} -> {:.4} (fit={:.4})",
+            self.view.zoom, target, fit
+        ));
         // 交给 tick 缓动，以双击位置为锚点
         self.zoom_target = target;
         self.zoom_anchor = (x as f64, y as f64);

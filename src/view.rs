@@ -69,6 +69,6 @@ impl View {
     }
 
     pub fn is_fit(&self, iw: f64, ih: f64, vw: f64, vh: f64) -> bool {
-        (self.zoom - Self::fit_zoom(iw, ih, vw, vh)).abs() < 1e-6
+        (self.zoom - Self::fit_zoom(iw, ih, vw, vh)).abs() < 1e-4
     }
 }
