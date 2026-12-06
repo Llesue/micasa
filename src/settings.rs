@@ -75,6 +75,7 @@ pub const FORMAT_GROUPS: &[FormatGroup] = &[
     FormatGroup { key: "ico", label: "ICO", exts: &["ico"] },
     FormatGroup { key: "jxr", label: "JPEG XR", exts: &["jxr", "wdp", "hdp"] },
     FormatGroup { key: "dds", label: "DDS", exts: &["dds"] },
+    FormatGroup { key: "svg", label: "SVG", exts: &["svg", "svgz"] },
 ];
 
 #[derive(Clone)]
@@ -197,9 +198,20 @@ impl Settings {
         }
         // v1 的默认行为是 fit；升级到智能打开后，老配置里自动写入的 fit
         // 不应继续把用户锁在旧行为上。用户之后手动选 fit 会以 v2 保存。
+        let mut migrated = false;
         if version < 2 && s.open_zoom == OpenZoom::Fit {
             s.open_zoom = OpenZoom::Smart;
             crate::log::line("settings migrate: open_zoom fit -> smart");
+            migrated = true;
+        }
+        if version < 3 {
+            // SVG 是 v3 新增格式，老配置里默认打开
+            if let Some(i) = FORMAT_GROUPS.iter().position(|g| g.key == "svg") {
+                s.formats[i] = true;
+            }
+            migrated = true;
+        }
+        if migrated {
             s.save();
         }
         s
@@ -210,7 +222,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=2\n");
+        let mut out = String::from("# micasa settings\nversion=3\n");
         out.push_str(&format!("alpha_bg={}\n", match self.alpha_bg {
             AlphaBg::None => "none",
             AlphaBg::CheckerLight => "checker_light",

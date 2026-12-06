@@ -15,6 +15,7 @@ The name comes from **mi casa** ("my home" in Spanish). Photos should live in yo
 - **One exe, ~750 KB.** No third-party DLLs, no installer, no runtime.
 - **Opens instantly.** Fullscreen, blurred desktop behind the photo, image centred and not stretched to the edges.
 - **Everything the OS can decode:** JPEG / PNG / TIFF / BMP / GIF / WebP / HEIC and more, with EXIF orientation applied.
+- **SVG / SVGZ:** built-in renderer for simple vector files: path / rect / circle / ellipse / line / polyline / polygon, viewBox, transforms and opacity. Text, gradients and filters are ignored.
 - **GIF animation:** plays automatically, pauses when unfocused/minimized, honours the loop count, and keeps playing after zoom.
 - **Big images don't blow up memory.** Decoded at display resolution, not at source resolution.
 - **Zoom follows the cursor.** When you stop, a higher-resolution decode fades in.
@@ -56,7 +57,7 @@ Click the gear in the top-right corner. Changes apply immediately:
 |---|---|
 | Transparent background | None / light checker / dark checker / solid black / solid white |
 | Image animations | Follow system / on / off (only open, close and paging; preview→main and refine crossfades stay) |
-| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / WebP / HEIC / AVIF / ICO / JPEG XR / DDS |
+| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / WebP / HEIC / AVIF / ICO / JPEG XR / DDS / SVG |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
 | Wheel action | Zoom / paging |
 | Wrap navigation | On / off |
@@ -78,8 +79,9 @@ WebP / HEIC / AVIF require system extensions. The app shows an install prompt wi
 
 **HEIC / AVIF**
 
-- HEIC: install **HEIF Image Extensions** (and usually the HEVC extension)
-- AVIF: install **AV1 Video Extension** or the relevant image extension
+- HEIC: **HEIF Image Extension**, usually plus **HEVC Video Extension**; the prompt offers both buttons
+- AVIF: **AV1 Video Extension**; the prompt opens its Store page
+- Restart micasa after installing
 - Restart micasa afterwards
 
 ## Build

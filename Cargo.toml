@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 lcms2 = { version = "6.3", features = ["static"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 windows = { version = "0.101", features = [
     "Foundation",
     "Foundation_Numerics",

@@ -15,6 +15,7 @@
 - **一个 exe，约 750 KB**，无第三方 DLL、无安装包、无运行时依赖
 - **打开即看**：全屏显示，桌面做模糊背景，图片居中且不铺满屏幕
 - **支持系统能解的格式**：JPEG / PNG / TIFF / BMP / GIF / WebP / HEIC 等（取决于系统解码器），自动应用 EXIF 方向
+- **SVG / SVGZ**：内置简单矢量渲染，支持 path / rect / circle / ellipse / line / polyline / polygon、viewBox、transform 和透明度；文本、渐变、滤镜不显示
 - **GIF 动画**：自动播放，失焦/最小化暂停，循环次数遵循文件；缩放后不重置动画
 - **大图不炸内存**：按显示分辨率解码，而不是按原图分辨率
 - **缩放跟手**：以光标为锚点，松手后按需重新解码更高分辨率并淡入
@@ -56,7 +57,7 @@ micasa.exe "D:\Photos\example.jpg"
 |---|---|
 | 透明图片背景 | 无 / 白色棋盘 / 黑色棋盘 / 纯黑 / 纯白 |
 | 图像动画 | 跟随系统 / 开启 / 关闭（只影响打开、关闭、翻页；预览帧→主图和精修淡入保留） |
-| 默认浏览格式 | JPEG / PNG / GIF / BMP / TIFF / WebP / HEIC / AVIF / ICO / JPEG XR / DDS |
+| 默认浏览格式 | JPEG / PNG / GIF / BMP / TIFF / WebP / HEIC / AVIF / ICO / JPEG XR / DDS / SVG |
 | 工具栏自动隐藏 | 1 秒 / 2.5 秒 / 5 秒 / 从不 |
 | 滚轮行为 | 缩放 / 翻页 |
 | 首尾循环 | 开 / 关 |
@@ -78,8 +79,9 @@ WebP / HEIC / AVIF 需要系统扩展。缺少扩展时程序会给出安装提�
 
 **HEIC / AVIF**
 
-- HEIC：安装 **HEIF Image Extensions**（通常还需要 HEVC 扩展）
-- AVIF：安装 **AV1 Video Extension** / 相关图像扩展
+- HEIC：需要 **HEIF Image Extension**，通常还要 **HEVC Video Extension**；提示卡片会同时给出两个按钮
+- AVIF：需要 **AV1 Video Extension**；提示卡片会直接打开对应商店页
+- 安装后重启 micasa
 - 同样需要重启 micasa
 
 ## 构建

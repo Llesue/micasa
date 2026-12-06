@@ -543,6 +543,33 @@ fn decode_one(
 ) -> std::result::Result<Frame, String> {
     let t_all = std::time::Instant::now();
 
+    // SVG/SVGZ：Direct2D 光栅化，不经过 WIC
+    let is_svg = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "svg" | "svgz"))
+        .unwrap_or(false);
+    if is_svg {
+        let img = crate::svg::decode(path, max_side, factory)?;
+        crate::log::line(&format!(
+            "svg raster {}x{} disp {}x{}",
+            img.width, img.height, img.disp_w, img.disp_h
+        ));
+        return Ok(Frame {
+            gen,
+            refine,
+            preview: false,
+            width: img.width,
+            height: img.height,
+            disp_w: img.disp_w,
+            disp_h: img.disp_h,
+            full_side: img.disp_w.max(img.disp_h),
+            has_alpha: true,
+            anim: None,
+            pixels: img.pixels,
+        });
+    }
+
     // GIF 动画：自己合成帧；失败则退回 WIC 静态首帧
     if !refine
         && path
