@@ -6,13 +6,16 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture,
     VK_ESCAPE, VK_F11, VK_LEFT, VK_RIGHT, VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT,
 };
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData, COPYDATASTRUCT,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetForegroundWindow, IsIconic, PostQuitMessage, SendMessageW, SetCursor,
@@ -224,6 +227,9 @@ struct App {
     gif: Option<GifPlayback>,
     webp_missing: bool,
     codec_btn: Option<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F>,
+    zoom_hint: Option<(f64, Instant)>,
+    details_copy_hit: Option<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F>,
+    details_copied: Option<Instant>,
     last_title_click: Option<(Instant, f32, f32)>,
     dbl_test: Option<(Instant, u8)>,
     anim_logged: u8,
@@ -344,6 +350,9 @@ pub fn run(path: PathBuf) -> Result<()> {
         gif: None,
         webp_missing: false,
         codec_btn: None,
+        zoom_hint: None,
+        details_copy_hit: None,
+        details_copied: None,
         last_title_click: None,
         dbl_test: std::env::var_os("MICASA_DBLTEST").map(|_| (Instant::now(), 0)),
         anim_logged: 0,
@@ -467,7 +476,7 @@ impl App {
 
     fn details_width_for(&self, cw: f32) -> f32 {
         if self.details_open {
-            (320.0 * self.dpi).min(cw * 0.45)
+            (360.0 * self.dpi).min(cw * 0.45)
         } else {
             0.0
         }
@@ -524,6 +533,7 @@ impl App {
         self.details_scroll = 0.0;
         self.details_show_gps = false;
         self.details_gps_hit = None;
+        self.details_copy_hit = None;
         self.hist_bmp = None;
         self.gif = None;
         self.webp_missing = false;
@@ -902,6 +912,10 @@ impl App {
         self.open_current();
     }
 
+    fn show_zoom_hint(&mut self) {
+        self.zoom_hint = Some((self.zoom_target, Instant::now()));
+    }
+
     fn advance_gif(&mut self, now: Instant) {
         let Some(g) = &mut self.gif else { return };
         if !g.playing || g.frames.is_empty() || g.delays.len() != g.frames.len() {
@@ -937,6 +951,57 @@ impl App {
         }
     }
 
+    fn copy_details(&mut self) {
+        let mut text = String::new();
+        let name = self
+            .path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        text.push_str(&name);
+        text.push('\n');
+        text.push_str(&format!(
+            "{} x {} ({:.1} MP)\n",
+            self.image_dims.0 as u32,
+            self.image_dims.1 as u32,
+            self.image_dims.0 * self.image_dims.1 / 1e6
+        ));
+        if let Some(details) = &self.details {
+            for sec in &details.sections {
+                text.push('\n');
+                text.push_str(sec.title);
+                text.push('\n');
+                for (label, value) in &sec.rows {
+                    text.push_str(&format!("{label}: {value}\n"));
+                }
+            }
+            if self.details_show_gps && !details.gps.is_empty() {
+                text.push_str("\n位置\n");
+                for (label, value) in &details.gps {
+                    text.push_str(&format!("{label}: {value}\n"));
+                }
+            }
+        }
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            if OpenClipboard(Some(self.hwnd)).is_err() {
+                return;
+            }
+            let _ = EmptyClipboard();
+            let bytes = wide.len() * 2;
+            if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+                let p = GlobalLock(h);
+                if !p.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, p as *mut u8, bytes);
+                    let _ = GlobalUnlock(h);
+                    let _ = SetClipboardData(13, Some(HANDLE(h.0)));
+                }
+            }
+            let _ = CloseClipboard();
+        }
+        self.details_copied = Some(Instant::now());
+    }
+
     fn open_webp_store(&mut self) {
         let store = "ms-windows-store://pdp/?ProductId=9PG2DK419DRG";
         let ok = shell_open(store);
@@ -969,6 +1034,7 @@ impl App {
         log::line(if open { "details open" } else { "details close" });
         self.details_scroll = 0.0;
         self.details_gps_hit = None;
+        self.details_copy_hit = None;
         self.hist_bmp = None;
         self.gif = None;
         self.webp_missing = false;
@@ -1298,6 +1364,39 @@ impl App {
         self.draw_load_mark();
         self.draw_filmstrip(vw, vh);
 
+        if let Some((z, at)) = self.zoom_hint {
+            let t = at.elapsed().as_secs_f32();
+            if t < 1.0 {
+                let a = if t < 0.8 { 1.0 } else { 1.0 - (t - 0.8) / 0.2 };
+                let d = self.dpi;
+                let w = 64.0 * d;
+                let h = 26.0 * d;
+                let film_lift = if self.film_visible() && self.film.reveal > 0.2 {
+                    150.0 * d
+                } else {
+                    58.0 * d
+                };
+                let pill = rect((vw - w) * 0.5, vh - film_lift - h, w, h);
+                self.renderer
+                    .fill_round(pill, 8.0 * d, Color::rgba(20, 20, 22, 0.78 * a));
+                self.renderer.stroke_round(
+                    pill,
+                    8.0 * d,
+                    Color::rgba(255, 255, 255, 0.14 * a),
+                    1.0,
+                );
+                self.renderer
+                    .text(
+                        &format!("{:.0}%", z * 100.0),
+                        rect(pill.left, pill.top, w, h),
+                        12.0 * d,
+                        Color::rgba(255, 255, 255, 0.92 * a),
+                        Align::Center,
+                    )
+                    .ok();
+            }
+        }
+
         if self.mode == Mode::Window {
             self.renderer.stroke_round(
                 rect(0.5, 0.5, cw - 1.0, ch - 1.0),
@@ -1467,6 +1566,7 @@ impl App {
         let d = self.dpi;
         let px = cw - pw;
         let pad = 18.0 * d;
+        self.details_copy_hit = None;
         self.renderer
             .fill(rect(px, 0.0, pw, ch), Color::rgba(18, 18, 21, 0.97));
         self.renderer.line(
@@ -1516,6 +1616,24 @@ impl App {
                 Align::Left,
             )
             .ok();
+
+        let copy = rect(px + pw - pad - 64.0 * d, 70.0 * d, 64.0 * d, 22.0 * d);
+        self.renderer
+            .fill_round(copy, 6.0 * d, Color::rgba(255, 255, 255, 0.06));
+        let copied = self
+            .details_copied
+            .map(|t| t.elapsed().as_secs_f32() < 1.0)
+            .unwrap_or(false);
+        self.renderer
+            .text(
+                if copied { "已复制" } else { "复制信息" },
+                rect(copy.left, copy.top, copy.right - copy.left, copy.bottom - copy.top),
+                9.0 * d,
+                Color::rgba(255, 255, 255, if copied { 0.90 } else { 0.52 }),
+                Align::Center,
+            )
+            .ok();
+        self.details_copy_hit = Some(copy);
 
         self.ensure_hist();
         let chart = rect(px + pad, 132.0 * d, pw - pad * 2.0, 84.0 * d);
@@ -2029,6 +2147,24 @@ impl App {
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
         self.advance_gif(now);
+        if let Some((_, at)) = self.zoom_hint {
+            if at.elapsed().as_secs_f32() >= 1.0 {
+                self.zoom_hint = None;
+            } else {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+        }
+        if let Some(at) = self.details_copied {
+            if at.elapsed().as_secs_f32() >= 1.0 {
+                self.details_copied = None;
+            } else {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+        }
 
         // 加载指示状态推进：延迟出现 -> 转圈 -> 对勾 -> 消失
         let mark_before = self.load_mark;
@@ -2349,7 +2485,11 @@ impl App {
                 let hand = self
                     .details_gps_hit
                     .map(|r| rect_contains(r, x, y))
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || self
+                        .details_copy_hit
+                        .map(|r| rect_contains(r, x, y))
+                        .unwrap_or(false);
                 let cur = if hand {
                     windows::Win32::UI::WindowsAndMessaging::IDC_HAND
                 } else {
@@ -2563,6 +2703,16 @@ impl App {
         if self.details_open {
             let (cw, _) = self.client();
             if x >= cw - self.details_width_for(cw) && self.hit_button(x, y).is_none() {
+                if let Some(hit) = self.details_copy_hit {
+                    if rect_contains(hit, x, y) {
+                        self.copy_details();
+                        self.modal_click_swallow = true;
+                        unsafe {
+                            let _ = InvalidateRect(Some(self.hwnd), None, false);
+                        }
+                        return;
+                    }
+                }
                 if let Some(hit) = self.details_gps_hit {
                     if rect_contains(hit, x, y) {
                         self.details_show_gps = !self.details_show_gps;
@@ -2589,6 +2739,10 @@ impl App {
         }
         if let Some(b) = self.hit_button(x, y) {
             self.pressed_button = Some(b);
+            return;
+        }
+        // 左右翻页按钮可能落在图片外；必须先于“点空白切窗口”处理
+        if self.hit_arrow(x, y).is_some() {
             return;
         }
         // 标题条：先自己接管，拖动超过 4px 再交还给系统做原生移动
@@ -2752,6 +2906,7 @@ impl App {
         let target_is_base = (self.zoom_target - base).abs() < 1e-4;
         let target = if target_is_base { 1.0 } else { base };
         self.animate_to_zoom(target, Some((x as f64, y as f64)));
+        self.show_zoom_hint();
     }
 
     fn on_wheel(&mut self, screen: (i32, i32), delta: f32, ctrl: bool) {
@@ -2807,6 +2962,7 @@ impl App {
         self.zoom_anim = None;
         self.zoom_target = (self.zoom_target * factor).clamp(min_zoom(fit), fit * 8.0);
         self.zoom_anchor = (pt.x as f64, pt.y as f64);
+        self.show_zoom_hint();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -3217,21 +3373,26 @@ fn on_key(app: &mut App, vk: u16) {
             let fit = View::fit_zoom(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
             app.zoom_target = (app.zoom_target * 1.1).clamp(min_zoom(fit), fit * 8.0);
             app.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
+            app.show_zoom_hint();
         }
         v if v == VK_OEM_MINUS.0 || v == VK_SUBTRACT.0 => {
             let (vw, vh) = app.content();
             let fit = View::fit_zoom(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
             app.zoom_target = (app.zoom_target / 1.1).clamp(min_zoom(fit), fit * 8.0);
             app.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
+            app.show_zoom_hint();
         }
         0x30 => {
             let (vw, vh) = app.content();
             app.view.reset_fit(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
+            app.zoom_target = app.view.zoom;
+            app.show_zoom_hint();
         }
         0x31 => {
             let (vw, vh) = app.content();
             app.view.set_zoom_centered(1.0, app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
             app.zoom_target = 1.0;
+            app.show_zoom_hint();
         }
         0x52 => app.rotate(true),
         _ => {}

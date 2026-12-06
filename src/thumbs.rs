@@ -164,7 +164,8 @@ fn decode_thumb(
                         if let Ok(out) = crate::decode::cmyk_to_bgra(icc.as_deref(), raw, w, h) {
                             let (buf, dw, dh) =
                                 crate::decode::apply_orientation(out, w, h, orientation);
-                            let (buf, dw, dh) = box_down(buf, dw, dh, target);
+                            let (mut buf, dw, dh) = box_down(buf, dw, dh, target);
+                            round_thumb(&mut buf, dw, dh);
                             return Ok(Thumb {
                                 path: path.to_path_buf(),
                                 width: dw,
@@ -231,8 +232,40 @@ fn decode_thumb(
         };
 
         let (buf, w, h) = crate::decode::apply_orientation(buf, w, h, orientation);
-        let (buf, w, h) = box_down(buf, w, h, target);
+        let (mut buf, w, h) = box_down(buf, w, h, target);
+        round_thumb(&mut buf, w, h);
         Ok(Thumb { path: path.to_path_buf(), width: w, height: h, pixels: buf })
+    }
+}
+
+/// 把缩略图四角切圆。像素是预乘 BGRA，切掉的部分连 RGB 一起清零。
+fn round_thumb(buf: &mut [u8], w: u32, h: u32) {
+    if w < 8 || h < 8 {
+        return;
+    }
+    let r = (w.min(h) / 16).clamp(4, 10);
+    let r2 = (r * r) as i64;
+    for y in 0..h {
+        for x in 0..w {
+            let cx = if x < r {
+                r - x
+            } else if x >= w - r {
+                x - (w - r - 1)
+            } else {
+                0
+            } as i64;
+            let cy = if y < r {
+                r - y
+            } else if y >= h - r {
+                y - (h - r - 1)
+            } else {
+                0
+            } as i64;
+            if cx * cx + cy * cy > r2 {
+                let i = ((y * w + x) * 4) as usize;
+                buf[i..i + 4].fill(0);
+            }
+        }
     }
 }
 
