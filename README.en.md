@@ -58,7 +58,7 @@ Click the gear in the top-right corner. Changes apply immediately:
 |---|---|
 | Transparent background | None / light checker / dark checker / solid black / solid white |
 | Image animations | Follow system / on / off (only open, close and paging; preview→main and refine crossfades stay) |
-| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG (WebP / HEIC / AVIF need system extensions and are off by default) |
+| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG (WebP / WebP animation / HEIC / AVIF need system extensions and are off by default) |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
 | Wheel action | Zoom / paging |
 | Wrap navigation | On / off |
@@ -71,9 +71,10 @@ Settings are stored in `%APPDATA%\micasa\settings.ini`. A `micasa.ini` next to t
 
 WebP / HEIC / AVIF require system extensions. The app shows an install prompt with a Store button when a codec is missing.
 
-**WebP**
+**WebP / WebP animation**
 
 - Search for **WebP Image Extension** (Microsoft) in the Microsoft Store
+- Static and animated WebP are separate toggles; animated WebP currently shows its first frame
 - Or open <https://apps.microsoft.com/detail/9PG2DK419DRG>
 - Or run `winget install --id 9PG2DK419DRG --source msstore`
 - Restart micasa after installing

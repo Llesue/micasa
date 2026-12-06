@@ -17,13 +17,7 @@ pub fn siblings(path: &Path, settings: &Settings) -> (Vec<PathBuf>, usize) {
         Ok(rd) => rd
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| settings.allows_ext(e))
-                        .unwrap_or(false)
-            })
+            .filter(|p| p.is_file() && allows_path(settings, p))
             .collect(),
         Err(_) => Vec::new(),
     };
@@ -51,6 +45,52 @@ pub fn siblings(path: &Path, settings: &Settings) -> (Vec<PathBuf>, usize) {
     }
 
     (list, index.unwrap_or(0))
+}
+
+/// WebP 静态图和动画共用扩展名，读文件头区分后走不同的格式开关。
+pub fn allows_path(settings: &Settings, path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    if ext.eq_ignore_ascii_case("webp") {
+        let key = if is_animated_webp(path) {
+            "webp_anim"
+        } else {
+            "webp"
+        };
+        return settings.allows_group(key);
+    }
+    settings.allows_ext(ext)
+}
+
+fn is_animated_webp(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 256];
+    let n = f.read(&mut head).unwrap_or(0);
+    let b = &head[..n];
+    if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WEBP" {
+        return false;
+    }
+    let mut i = 12usize;
+    while i + 8 <= b.len() {
+        let fourcc = &b[i..i + 4];
+        let size = u32::from_le_bytes([b[i + 4], b[i + 5], b[i + 6], b[i + 7]]) as usize;
+        if fourcc == b"ANIM" {
+            return true;
+        }
+        if fourcc == b"VP8X" && i + 9 <= b.len() && b[i + 8] & 0x02 != 0 {
+            return true;
+        }
+        let next = i + 8 + size + (size & 1);
+        if next <= i || next > b.len() {
+            break;
+        }
+        i = next;
+    }
+    false
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {

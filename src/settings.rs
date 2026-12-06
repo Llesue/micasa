@@ -70,6 +70,8 @@ pub const FORMAT_GROUPS: &[FormatGroup] = &[
     FormatGroup { key: "bmp", label: "BMP", exts: &["bmp"] },
     FormatGroup { key: "tiff", label: "TIFF", exts: &["tif", "tiff"] },
     FormatGroup { key: "webp", label: "WebP", exts: &["webp"] },
+    // WebP 动画和静态 WebP 共用 .webp 扩展名，靠文件头区分；不参与 allows_ext
+    FormatGroup { key: "webp_anim", label: "WebP 动画", exts: &[] },
     FormatGroup { key: "heic", label: "HEIC", exts: &["heic", "heif"] },
     FormatGroup { key: "avif", label: "AVIF", exts: &["avif"] },
     FormatGroup { key: "ico", label: "ICO", exts: &["ico"] },
@@ -114,7 +116,7 @@ impl Default for Settings {
 fn default_formats() -> [bool; FORMAT_GROUPS.len()] {
     let mut formats = [true; FORMAT_GROUPS.len()];
     for (i, group) in FORMAT_GROUPS.iter().enumerate() {
-        if matches!(group.key, "webp" | "heic" | "avif") {
+        if matches!(group.key, "webp" | "webp_anim" | "heic" | "avif") {
             formats[i] = false;
         }
     }
@@ -226,7 +228,7 @@ impl Settings {
         if version < 4 {
             // 依赖扩展的格式改成默认关闭
             for (i, group) in FORMAT_GROUPS.iter().enumerate() {
-                if matches!(group.key, "webp" | "heic" | "avif") {
+                if matches!(group.key, "webp" | "webp_anim" | "heic" | "avif") {
                     s.formats[i] = false;
                 }
             }
@@ -300,6 +302,14 @@ impl Settings {
     }
 
     /// 未知扩展名一律不放行；当前打开的文件由 files::siblings 单独兜底。
+    pub fn allows_group(&self, key: &str) -> bool {
+        FORMAT_GROUPS
+            .iter()
+            .position(|g| g.key == key)
+            .map(|i| self.formats[i])
+            .unwrap_or(false)
+    }
+
     pub fn allows_ext(&self, ext: &str) -> bool {
         let ext = ext.to_ascii_lowercase();
         for (i, group) in FORMAT_GROUPS.iter().enumerate() {
