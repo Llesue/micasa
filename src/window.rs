@@ -1,7 +1,9 @@
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
+    DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::{
@@ -167,6 +169,26 @@ struct WcaData {
 
 
 /// 打开系统亚克力。成功返回 true；失败时上层用纯色兜底。
+/// 全屏时关掉 DWM 的圆角和 1px 边框，否则屏幕四角会漏出桌面。
+pub fn set_chrome(hwnd: HWND, fullscreen: bool) {
+    unsafe {
+        let corner = if fullscreen { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const core::ffi::c_void,
+            4,
+        );
+        let border: u32 = if fullscreen { DWMWA_COLOR_NONE } else { 0xFFFF_FFFF };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border as *const u32 as *const core::ffi::c_void,
+            4,
+        );
+    }
+}
+
 pub fn enable_acrylic(hwnd: HWND) -> bool {
     unsafe {
         // 让整个客户区都算作"扩展框架"，DWM 的背景材质才能透出来

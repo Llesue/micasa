@@ -207,6 +207,7 @@ pub fn run(path: PathBuf) -> Result<()> {
 }
 
 fn enter_fullscreen(hwnd: HWND, mon: RECT) {
+    crate::window::set_chrome(hwnd, true);
     unsafe {
         let _ = SetWindowPos(
             hwnd,
