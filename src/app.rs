@@ -56,6 +56,13 @@ const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 const CAPSULE_W: f32 = 104.0;
 const CAPSULE_H: f32 = 26.0;
 
+// 右上角加载状态：150ms 内完成就当没发生；转圈至少停留 300ms 再切对勾；
+// 对勾停 500ms、淡出 180ms。
+const LOAD_DELAY: Duration = Duration::from_millis(150);
+const LOAD_SPIN_MIN: Duration = Duration::from_millis(300);
+const LOAD_CHECK_HOLD: f32 = 0.50;
+const LOAD_CHECK_FADE: f32 = 0.18;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Fullscreen,
@@ -68,6 +75,20 @@ struct Loaded {
     height: u32,
     full_side: u32,
     is_preview: bool,
+}
+
+/// 右上角加载指示的状态机。refine 不参与，避免每次缩放都转圈。
+#[derive(Clone, Copy, PartialEq)]
+enum LoadMark {
+    Idle,
+    /// 已发起加载，但还没到 150ms，先不显示
+    Pending { since: Instant },
+    /// 转圈中；settle 是“最早可以切对勾”的时刻
+    Spinning { since: Instant, settle: Option<Instant> },
+    /// 对勾，spin 用于和转圈做交叉淡出
+    Done { since: Instant, spin: Instant },
+    /// 解码失败，常驻
+    Failed,
 }
 
 struct ZoomAnim {
@@ -134,6 +155,8 @@ struct App {
     toggle_at: Option<Instant>,
     flow: Option<(Instant, u8)>,
     last_capsule: (f32, f32, f32, f32),
+    load_mark: LoadMark,
+    animations: bool,
     last_title_click: Option<(Instant, f32, f32)>,
     dbl_test: Option<(Instant, u8)>,
     anim_logged: u8,
@@ -227,6 +250,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         toggle_at: None,
         flow: std::env::var_os("MICASA_FLOW").map(|_| (Instant::now(), 0)),
         last_capsule: (0.0, 0.0, 0.0, 0.0),
+        load_mark: LoadMark::Idle,
+        animations: crate::window::animations_enabled(),
         last_title_click: None,
         dbl_test: std::env::var_os("MICASA_DBLTEST").map(|_| (Instant::now(), 0)),
         anim_logged: 0,
@@ -360,6 +385,7 @@ impl App {
         self.gen += 1;
         self.frame = None;
         self.error = None;
+        self.load_mark = LoadMark::Pending { since: Instant::now() };
         self.requested_side = 0;
         self.appear = 0.0;
         self.last_input = Instant::now();
@@ -378,6 +404,8 @@ impl App {
         if !self.decoder.is_latest(frame.gen) {
             return;
         }
+        // 预览帧只是占位，主图/精修帧才算加载完成
+        let settles_load = !frame.preview && !frame.refine;
         let first = self.frame.is_none();
         let was_preview = self.frame.as_ref().map(|f| f.is_preview).unwrap_or(false);
 
@@ -452,6 +480,9 @@ impl App {
                 } else {
                     self.view.clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
                 }
+                if settles_load {
+                    self.settle_load(Instant::now());
+                }
                 self.error = None;
                 crate::log::line("uploaded");
                 if self.start_in_window && !self.toggled_once {
@@ -461,6 +492,8 @@ impl App {
             }
             Err(e) => {
                 self.error = Some(format!("显示失败: {e}"));
+                self.load_mark = LoadMark::Failed;
+                log::line("mark fail (upload)");
             }
         }
         self.last_input = Instant::now();
@@ -645,6 +678,7 @@ impl App {
                 self.last_input = Instant::now();
                 // 方向和尺寸都变了，重新解一次
                 self.gen += 1;
+                self.load_mark = LoadMark::Pending { since: Instant::now() };
                 let side = self.max_side();
                 self.decoder.request(self.path.clone(), self.gen, side);
             }
@@ -835,6 +869,8 @@ impl App {
             }
         }
 
+        self.draw_load_mark();
+
         if self.mode == Mode::Window {
             self.renderer.stroke_round(
                 rect(0.5, 0.5, cw - 1.0, ch - 1.0),
@@ -881,10 +917,185 @@ impl App {
         let _ = self.renderer.end();
     }
 
+    /// 主图到位。转圈已经在转的话，至少让它转满 300ms 再切对勾，避免抽一下。
+    fn settle_load(&mut self, now: Instant) {
+        self.load_mark = match self.load_mark {
+            LoadMark::Pending { .. } => LoadMark::Idle,
+            LoadMark::Spinning { since, settle: None } => {
+                let at = (since + LOAD_SPIN_MIN).max(now);
+                LoadMark::Spinning { since, settle: Some(at) }
+            }
+            other => other,
+        };
+    }
+
+    /// 加载指示画在胶囊左侧，但不吃 overlay 的透明度：胶囊淡出了它也要在。
+    fn draw_load_mark(&mut self) {
+        if self.pinned_hidden {
+            return;
+        }
+        let now = Instant::now();
+        let d = self.dpi;
+        let layout = self.layout();
+        let r = 10.0 * d;
+        let cx = layout.capsule.left - 8.0 * d - r;
+        let cy = layout.capsule.top + 13.0 * d;
+
+        match self.load_mark {
+            LoadMark::Idle | LoadMark::Pending { .. } => {}
+            LoadMark::Failed => {
+                self.draw_mark_disc(cx, cy, r, 1.0);
+                let amber = Color::rgba(255, 193, 92, 0.95);
+                self.renderer
+                    .line(cx, cy - 3.2 * d, cx, cy + 1.2 * d, amber, 1.6 * d);
+                self.renderer.fill_round(
+                    rect(cx - 1.0 * d, cy + 3.0 * d, 2.0 * d, 2.0 * d),
+                    1.0 * d,
+                    amber,
+                );
+            }
+            LoadMark::Spinning { since, .. } => {
+                let t = now.duration_since(since).as_secs_f32();
+                let a = (t / 0.10).min(1.0);
+                self.draw_mark_disc(cx, cy, r, a);
+                self.draw_spinner(cx, cy, a, t);
+            }
+            LoadMark::Done { since, spin } => {
+                let t = now.duration_since(since).as_secs_f32();
+                let a = if t < 0.10 {
+                    t / 0.10
+                } else if t < LOAD_CHECK_HOLD {
+                    1.0
+                } else {
+                    (1.0 - (t - LOAD_CHECK_HOLD) / LOAD_CHECK_FADE).max(0.0)
+                };
+                self.draw_mark_disc(cx, cy, r, a);
+                if t < 0.10 {
+                    // 转圈和对勾交叉淡出，别让中间空一拍
+                    let spin_t = now.duration_since(spin).as_secs_f32();
+                    self.draw_spinner(cx, cy, 1.0 - t / 0.10, spin_t);
+                }
+                self.draw_check(cx, cy, a, (t / 0.14).min(1.0));
+            }
+        }
+    }
+
+    fn draw_mark_disc(&mut self, cx: f32, cy: f32, r: f32, a: f32) {
+        self.renderer.fill_round(
+            rect(cx - r, cy - r, r * 2.0, r * 2.0),
+            r,
+            Color::rgba(16, 16, 18, 0.55 * a),
+        );
+    }
+
+    fn draw_spinner(&mut self, cx: f32, cy: f32, a: f32, t: f32) {
+        let d = self.dpi;
+        let n = 8;
+        let orbit = 5.0 * d;
+        let rr = 1.15 * d;
+        let phase = if self.animations {
+            (t * 0.85).fract()
+        } else {
+            0.0
+        };
+        for i in 0..n {
+            let f = i as f32 / n as f32;
+            let ang = (f + phase) * std::f32::consts::TAU;
+            let x = cx + ang.cos() * orbit;
+            let y = cy + ang.sin() * orbit;
+            let k = (i as f32 + 1.0) / n as f32;
+            let al = if self.animations {
+                0.16 + 0.84 * k * k
+            } else {
+                0.60
+            };
+            self.renderer.fill_round(
+                rect(x - rr, y - rr, rr * 2.0, rr * 2.0),
+                rr,
+                Color::rgba(255, 255, 255, al * a),
+            );
+        }
+    }
+
+    fn draw_check(&mut self, cx: f32, cy: f32, a: f32, progress: f32) {
+        let d = self.dpi;
+        let p = [
+            (cx - 3.7 * d, cy + 0.1 * d),
+            (cx - 1.1 * d, cy + 2.5 * d),
+            (cx + 4.0 * d, cy - 2.9 * d),
+        ];
+        let l1 = ((p[1].0 - p[0].0).powi(2) + (p[1].1 - p[0].1).powi(2)).sqrt();
+        let l2 = ((p[2].0 - p[1].0).powi(2) + (p[2].1 - p[1].1).powi(2)).sqrt();
+        let color = Color::rgba(255, 255, 255, 0.92 * a);
+        let w = 1.8 * d;
+        let mut left = (l1 + l2) * progress.clamp(0.0, 1.0);
+        if left <= 0.0 {
+            return;
+        }
+        let f1 = (left / l1).min(1.0);
+        self.renderer.line(
+            p[0].0,
+            p[0].1,
+            p[0].0 + (p[1].0 - p[0].0) * f1,
+            p[0].1 + (p[1].1 - p[0].1) * f1,
+            color,
+            w,
+        );
+        left -= l1 * f1;
+        if left > 0.0 {
+            let f2 = (left / l2).min(1.0);
+            self.renderer.line(
+                p[1].0,
+                p[1].1,
+                p[1].0 + (p[2].0 - p[1].0) * f2,
+                p[1].1 + (p[2].1 - p[1].1) * f2,
+                color,
+                w,
+            );
+        }
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
+
+        // 加载指示状态推进：延迟出现 -> 转圈 -> 对勾 -> 消失
+        let mark_before = self.load_mark;
+        self.load_mark = match self.load_mark {
+            LoadMark::Pending { since } if now.duration_since(since) >= LOAD_DELAY => {
+                LoadMark::Spinning { since: now, settle: None }
+            }
+            LoadMark::Spinning { since, settle: Some(at) } if now >= at => {
+                LoadMark::Done { since: now, spin: since }
+            }
+            LoadMark::Done { since, .. }
+                if now.duration_since(since).as_secs_f32()
+                    >= LOAD_CHECK_HOLD + LOAD_CHECK_FADE =>
+            {
+                LoadMark::Idle
+            }
+            other => other,
+        };
+        if self.load_mark != mark_before {
+            log::line(match self.load_mark {
+                LoadMark::Spinning { .. } => "mark spin",
+                LoadMark::Done { .. } => "mark check",
+                LoadMark::Idle => "mark idle",
+                LoadMark::Failed => "mark fail",
+                LoadMark::Pending { .. } => "mark pending",
+            });
+        }
+        if self.load_mark != mark_before
+            || matches!(
+                self.load_mark,
+                LoadMark::Spinning { .. } | LoadMark::Done { .. }
+            )
+        {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
 
         if self.prev.is_some() {
             self.transition = (self.transition + dt / self.transition_dur).min(1.0);
@@ -1434,6 +1645,7 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                             crate::log::line(&format!("decode error gen={gen}: {message}"));
                             if gen == app.gen {
                                 app.error = Some(message);
+                                app.load_mark = LoadMark::Failed;
                                 unsafe {
                                     let _ = InvalidateRect(Some(app.hwnd), None, false);
                                 }

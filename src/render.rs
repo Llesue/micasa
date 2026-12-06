@@ -322,6 +322,19 @@ impl Renderer {
         }
     }
 
+    pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: Color, width: f32) {
+        let Ok(b) = self.brush(color) else { return };
+        unsafe {
+            self.d2d.DrawLine(
+                Vector2 { x: x0, y: y0 },
+                Vector2 { x: x1, y: y1 },
+                &b,
+                width,
+                None,
+            );
+        }
+    }
+
     /// 纵向渐变填充，用来做顶部的压暗遮罩
     pub fn fill_vgradient(&mut self, rect: D2D_RECT_F, top: Color, bottom: Color) {
         unsafe {

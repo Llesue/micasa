@@ -15,8 +15,9 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
     GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
-    IDC_ARROW, MB_ICONERROR, MB_OK, MSG, SW_SHOW, WINDOW_EX_STYLE, WM_COPYDATA,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    IDC_ARROW, MB_ICONERROR, MB_OK, MSG, SPI_GETCLIENTAREAANIMATION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOW, WINDOW_EX_STYLE, WM_COPYDATA,
     WM_DESTROY, WM_NCCALCSIZE, WNDCLASSW, WINDOW_STYLE, WS_MAXIMIZEBOX, WS_POPUP,
     WS_THICKFRAME,
 };
@@ -287,6 +288,20 @@ pub fn monitor_rect(hwnd: HWND) -> RECT {
 
 pub fn dpi(hwnd: HWND) -> f32 {
     unsafe { GetDpiForWindow(hwnd) as f32 / 96.0 }
+}
+
+/// 系统设置里的“在 Windows 中显示动画”。关掉时转圈应该静止。
+pub fn animations_enabled() -> bool {
+    let mut enabled = windows::core::BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut _ as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    enabled.as_bool()
 }
 
 pub fn close(hwnd: HWND) {
