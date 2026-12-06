@@ -21,6 +21,9 @@ fn main() {
     }
 
     log::init();
+    std::panic::set_hook(Box::new(|info| {
+        crate::log::line(&format!("PANIC {info}"));
+    }));
     let path = std::env::args_os().nth(1).map(PathBuf::from);
     if path.is_none() {
         // 没有参数就退出：这个程序没有主界面

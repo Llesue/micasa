@@ -14,7 +14,8 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, PostQuitMessage, SetCursor, SetTimer, SetWindowPos, ShowCursor,
-    HTCAPTION, HTCLIENT,
+    HTCAPTION, HTCLIENT, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT,
     HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
     WM_COPYDATA, WM_DROPFILES, WM_DPICHANGED, WM_SIZE, WM_TIMER,
@@ -34,6 +35,7 @@ const TIMER_TICK: usize = 1;
 const TICK_MS: u32 = 16;
 const OVERLAY_IDLE: Duration = Duration::from_millis(2500);
 const TITLE_H: f32 = 36.0;
+const WM_NCLBUTTONDBLCLK: u32 = 0x00A4;
 const CAPSULE_W: f32 = 104.0;
 const CAPSULE_H: f32 = 26.0;
 
@@ -83,6 +85,10 @@ struct App {
     acrylic: bool,
     prev: Option<Loaded>,
     transition: f32,
+    appear: f32,
+    closing: Option<Instant>,
+    zoom_target: f64,
+    zoom_anchor: (f64, f64),
     last_tick: Instant,
     hover_button: Option<usize>,
     cursor_hidden: bool,
@@ -155,6 +161,10 @@ pub fn run(path: PathBuf) -> Result<()> {
         acrylic: false,
         prev: None,
         transition: 1.0,
+        appear: 0.0,
+        closing: None,
+        zoom_target: 1.0,
+        zoom_anchor: (0.0, 0.0),
         last_tick: Instant::now(),
         hover_button: None,
         cursor_hidden: false,
@@ -232,6 +242,12 @@ impl App {
         (((w.max(h) as f64) * 1.5) as u32).clamp(1024, 8192)
     }
 
+    fn begin_close(&mut self) {
+        if self.closing.is_none() {
+            self.closing = Some(Instant::now());
+        }
+    }
+
     fn open_path(&mut self, path: PathBuf) {
         let (folder, index) = files::siblings(&path);
         self.path = path;
@@ -239,6 +255,8 @@ impl App {
         self.index = index;
         self.prev = None;
         self.transition = 1.0;
+        self.appear = 0.0;
+        self.closing = None;
         self.open_current();
     }
 
@@ -247,6 +265,7 @@ impl App {
         self.frame = None;
         self.error = None;
         self.requested_side = 0;
+        self.appear = 0.0;
         self.last_input = Instant::now();
         self.overlay_alpha = 1.0;
         let side = self.max_side();
@@ -264,11 +283,20 @@ impl App {
             return;
         }
         let first = self.frame.is_none();
+        if frame.refine && !first {
+            // 解码分辨率变了，坐标空间跟着变，否则画面会跳到左上角
+            let old = self.image_dims;
+            if old.0 > 0.0 && old.1 > 0.0 {
+                self.view.cx *= frame.width as f64 / old.0;
+                self.view.cy *= frame.height as f64 / old.1;
+            }
+        }
         if !first && !frame.refine {
             // 旧帧留到过渡结束
             self.prev = self.frame.take();
             self.transition = 0.0;
         }
+        crate::log::line(&format!("apply {}x{} refine={}", frame.width, frame.height, frame.refine));
         match self.renderer.upload(frame.width, frame.height, &frame.pixels) {
             Ok(bitmap) => {
                 self.frame = Some(Loaded {
@@ -285,10 +313,12 @@ impl App {
                 let (vw, vh) = self.client();
                 if first {
                     self.view.reset_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+                    self.zoom_target = self.view.zoom;
                 } else {
                     self.view.clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
                 }
                 self.error = None;
+                crate::log::line("uploaded");
                 if self.start_in_window && !self.toggled_once {
                     self.toggled_once = true;
                     self.toggle_mode();
@@ -355,9 +385,14 @@ impl App {
                 };
                 let wi = (work.right - work.left) as f64;
                 let hi = (work.bottom - work.top) as f64;
-                let scale = (wi / w).min(hi / h).min(1.0);
-                let ww = (w * scale).max(320.0);
-                let wh = (h * scale).max(240.0);
+                let big = std::env::var_os("MICASA_WINBIG").is_some();
+                let (ww, wh) = if big {
+                    // 调试用：窗口比图片大一圈，方便观察亚克力
+                    (wi * 0.75, hi * 0.75)
+                } else {
+                    let scale = (wi / w).min(hi / h).min(1.0);
+                    ((w * scale).max(320.0), (h * scale).max(240.0))
+                };
                 let cx = x + w * 0.5;
                 let cy = y + h * 0.5;
                 let left = (cx - ww * 0.5).clamp(work.left as f64, (work.right as f64 - ww).max(work.left as f64));
@@ -374,6 +409,7 @@ impl App {
                         SWP_NOACTIVATE,
                     );
                 }
+                crate::log::line(&format!("toggle -> window {}x{}", ww, wh));
                 self.mode = Mode::Window;
                 // 窗口正好包住图片：居中
                 let (vw, vh) = self.client();
@@ -450,7 +486,15 @@ impl App {
         let (ix, iy, iw, ih) =
             self.view
                 .image_rect(self.image_dims.0, self.image_dims.1, cw as f64, ch as f64);
-        let dst = rect(ix as f32, iy as f32, iw as f32, ih as f32);
+        // 打开/关闭时围绕中心缩放
+        let s = (0.94 + 0.06 * self.appear) as f64;
+        let cx0 = cw as f64 * 0.5;
+        let cy0 = ch as f64 * 0.5;
+        let ix2 = cx0 + (ix - cx0) * s;
+        let iy2 = cy0 + (iy - cy0) * s;
+        let iw2 = iw * s;
+        let ih2 = ih * s;
+        let dst = rect(ix2 as f32, iy2 as f32, iw2 as f32, ih2 as f32);
         if let Some(prev) = &self.prev {
             // 旧图按自己的宽高比居中，避免过渡时被拉伸
             let pw = prev.width as f64 * self.view.zoom;
@@ -465,7 +509,7 @@ impl App {
             self.renderer.image(&prev.bitmap, p_dst, a);
         }
         if let Some(loaded) = &self.frame {
-            let a = if self.prev.is_some() { self.transition } else { 1.0 };
+            let a = if self.prev.is_some() { self.transition } else { 1.0 } * self.appear;
             self.renderer.image(&loaded.bitmap, dst, a);
         }
 
@@ -620,6 +664,41 @@ impl App {
             }
         }
 
+        if self.appear < 1.0 && self.closing.is_none() {
+            self.appear = (self.appear + dt / 0.18).min(1.0);
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+        if self.closing.is_some() {
+            self.appear -= dt / 0.14;
+            if self.appear <= 0.0 {
+                crate::window::close(self.hwnd);
+                return;
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+
+        // 平滑缩放：保持锚点下的图像点不动
+        if (self.zoom_target - self.view.zoom).abs() > 0.0005 {
+            let (vw, vh) = self.client();
+            let dx = self.zoom_anchor.0 - vw as f64 * 0.5;
+            let dy = self.zoom_anchor.1 - vh as f64 * 0.5;
+            let ix = self.view.cx + dx / self.view.zoom;
+            let iy = self.view.cy + dy / self.view.zoom;
+            let next = self.view.zoom + (self.zoom_target - self.view.zoom) * 0.30;
+            self.view.zoom = next;
+            self.view.cx = ix - dx / next;
+            self.view.cy = iy - dy / next;
+            self.view
+                .clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+
         let idle = self.last_input.elapsed() > OVERLAY_IDLE;
         let target = if idle { 0.0 } else { 1.0 };
         if (self.overlay_alpha - target).abs() > 0.01 {
@@ -714,6 +793,22 @@ impl App {
         }
     }
 
+    fn hit_arrow(&self, x: f32, y: f32) -> Option<isize> {
+        if self.folder.len() < 2 {
+            return None;
+        }
+        let layout = self.layout();
+        let d = (x - layout.left_arrow.0).powi(2) + (y - layout.left_arrow.1).powi(2);
+        if d <= layout.arrow_r.powi(2) && self.index > 0 {
+            return Some(-1);
+        }
+        let d = (x - layout.right_arrow.0).powi(2) + (y - layout.right_arrow.1).powi(2);
+        if d <= layout.arrow_r.powi(2) && self.index + 1 < self.folder.len() {
+            return Some(1);
+        }
+        None
+    }
+
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
         if let Some(b) = self.hit_button(x, y) {
@@ -745,13 +840,17 @@ impl App {
     }
 
     fn on_lbutton_up(&mut self, x: f32, y: f32) {
+        if let Some(delta) = self.hit_arrow(x, y) {
+            self.navigate(delta);
+            return;
+        }
         if let Some(b) = self.pressed_button.take() {
             if self.hit_button(x, y) == Some(b) {
                 match b {
                     0 => self.toggle_mode(),
                     1 => self.rotate(false),
                     2 => self.rotate(true),
-                    3 => crate::window::close(self.hwnd),
+                    3 => self.begin_close(),
                     _ => {}
                 }
             }
@@ -769,8 +868,10 @@ impl App {
         if self.view.is_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64) {
             self.view
                 .set_zoom_centered(1.0, self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+            self.zoom_target = 1.0;
         } else {
             self.view.set_zoom_centered(fit, self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+            self.zoom_target = fit;
         }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -784,15 +885,10 @@ impl App {
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt);
         }
         let (vw, vh) = self.client();
+        let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
         let factor = 1.1_f64.powf(delta as f64);
-        self.view.zoom_at(
-            factor,
-            (pt.x as f64, pt.y as f64),
-            self.image_dims.0,
-            self.image_dims.1,
-            vw as f64,
-            vh as f64,
-        );
+        self.zoom_target = (self.zoom_target * factor).clamp(fit * 0.5, fit * 8.0);
+        self.zoom_anchor = (pt.x as f64, pt.y as f64);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -941,6 +1037,14 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
             }
             Some(LRESULT(0))
         }
+        WM_NCLBUTTONDBLCLK => {
+            with_app(|app| {
+                if app.mode == Mode::Window {
+                    app.toggle_mode();
+                }
+            });
+            Some(LRESULT(0))
+        }
         WM_NCHITTEST => {
             let sx = loword(lparam) as i16 as i32;
             let sy = hiword(lparam) as i16 as i32;
@@ -948,19 +1052,38 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 if app.mode == Mode::Fullscreen {
                     return Some(LRESULT(HTCLIENT as isize));
                 }
+
                 let mut pt = POINT { x: sx, y: sy };
                 unsafe {
                     let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
                 }
-                let (cw, _ch) = app.client();
-                let d = app.dpi;
-                if app.hit_button(pt.x as f32, pt.y as f32).is_some() {
+                let (cw, ch) = app.client();
+                let b = (6.0 * app.dpi).max(4.0);
+                let (x, y) = (pt.x as f32, pt.y as f32);
+
+                if app.hit_button(x, y).is_some() {
                     return Some(LRESULT(HTCLIENT as isize));
                 }
-                let in_title = pt.y >= 0
-                    && (pt.y as f32) < TITLE_H * d
-                    && (pt.x as f32) > 8.0 * d
-                    && (pt.x as f32) < cw - 8.0 * d;
+
+                let (l, r, t, bo) = (x < b, x > cw - b, y < b, y > ch - b);
+                let edge = match (l, r, t, bo) {
+                    (true, _, true, _) => Some(HTTOPLEFT),
+                    (true, _, _, true) => Some(HTBOTTOMLEFT),
+                    (_, true, true, _) => Some(HTTOPRIGHT),
+                    (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                    (true, _, _, _) => Some(HTLEFT),
+                    (_, true, _, _) => Some(HTRIGHT),
+                    (_, _, true, _) => Some(HTTOP),
+                    (_, _, _, true) => Some(HTBOTTOM),
+                    _ => None,
+                };
+                if let Some(ht) = edge {
+                    return Some(LRESULT(ht as isize));
+                }
+
+                let d = app.dpi;
+                let in_title =
+                    y >= 0.0 && y < TITLE_H * d && x > 8.0 * d && x < cw - 8.0 * d;
                 if in_title {
                     return Some(LRESULT(HTCAPTION as isize));
                 }
@@ -975,17 +1098,21 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
 fn on_key(app: &mut App, vk: u16) {
     app.last_input = Instant::now();
     match vk {
-        v if v == VK_ESCAPE.0 => crate::window::close(app.hwnd),
+        v if v == VK_ESCAPE.0 => app.begin_close(),
         v if v == VK_LEFT.0 => app.navigate(-1),
         v if v == VK_RIGHT.0 => app.navigate(1),
         v if v == VK_F11.0 => app.toggle_mode(),
         v if v == VK_OEM_PLUS.0 || v == VK_ADD.0 => {
             let (vw, vh) = app.client();
-            app.view.zoom_at(1.1, (vw as f64 * 0.5, vh as f64 * 0.5), app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
+            let fit = View::fit_zoom(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
+            app.zoom_target = (app.zoom_target * 1.1).clamp(fit * 0.5, fit * 8.0);
+            app.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
         }
         v if v == VK_OEM_MINUS.0 || v == VK_SUBTRACT.0 => {
             let (vw, vh) = app.client();
-            app.view.zoom_at(1.0 / 1.1, (vw as f64 * 0.5, vh as f64 * 0.5), app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
+            let fit = View::fit_zoom(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
+            app.zoom_target = (app.zoom_target / 1.1).clamp(fit * 0.5, fit * 8.0);
+            app.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
         }
         0x30 => {
             let (vw, vh) = app.client();
@@ -994,6 +1121,7 @@ fn on_key(app: &mut App, vk: u16) {
         0x31 => {
             let (vw, vh) = app.client();
             app.view.set_zoom_centered(1.0, app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
+            app.zoom_target = 1.0;
         }
         0x52 => app.rotate(true),
         _ => {}

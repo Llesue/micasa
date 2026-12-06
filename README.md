@@ -32,6 +32,8 @@
 | `MICASA_SHOT=<path>` | 第一帧画完后把窗口内容存成 PNG |
 | `MICASA_WINMODE=1` | 启动后立刻切到窗口模式 |
 | `MICASA_QUIET=1` | 失败时不弹消息框，直接退出 |
+| `MICASA_WINBIG=1` | 窗口模式刻意比图片大一圈，方便观察亚克力 |
+| `MICASA_CLASS` / `MICASA_LOG` | 隔离测试用：独立窗口类名与日志路径 |
 
 ## 构建
 

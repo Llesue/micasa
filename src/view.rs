@@ -42,37 +42,6 @@ impl View {
         self.clamp(iw, ih, vw, vh);
     }
 
-    /// 以光标为锚点缩放。`cursor` 是相对视口左上角的坐标。
-    pub fn zoom_at(
-        &mut self,
-        factor: f64,
-        cursor: (f64, f64),
-        iw: f64,
-        ih: f64,
-        vw: f64,
-        vh: f64,
-    ) {
-        let fit = Self::fit_zoom(iw, ih, vw, vh);
-        let min = (fit * 0.5).min(fit);
-        let max = fit * 8.0;
-        let new_zoom = (self.zoom * factor).clamp(min, max);
-        if (new_zoom - self.zoom).abs() < f64::EPSILON {
-            return;
-        }
-
-        // 光标下的图像坐标
-        let dx = cursor.0 - vw * 0.5;
-        let dy = cursor.1 - vh * 0.5;
-        let ix = self.cx + dx / self.zoom;
-        let iy = self.cy + dy / self.zoom;
-
-        self.zoom = new_zoom;
-        self.cx = ix - dx / self.zoom;
-        self.cy = iy - dy / self.zoom;
-        self.clamp(iw, ih, vw, vh);
-    }
-
-    /// 图片小于视口时居中，大于视口时不留空白
     pub fn clamp(&mut self, iw: f64, ih: f64, vw: f64, vh: f64) {
         let half_w = vw * 0.5 / self.zoom;
         let half_h = vh * 0.5 / self.zoom;

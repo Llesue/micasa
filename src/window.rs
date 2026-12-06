@@ -1,6 +1,9 @@
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
+};
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -11,12 +14,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
     GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
     ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
-    IDC_ARROW, MB_ICONERROR, MB_OK, MSG, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA,
-    WM_DESTROY, WM_NCCALCSIZE, WNDCLASSW, WS_POPUP, WS_THICKFRAME, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX,
+    IDC_ARROW, MB_ICONERROR, MB_OK, MSG, SW_SHOW, WINDOW_EX_STYLE, WM_COPYDATA,
+    WM_DESTROY, WM_NCCALCSIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
-pub const CLASS_NAME: PCWSTR = w!("MicasaWindow");
+static CLASS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+
+/// 窗口类名。MICASA_CLASS 可用于并行测试，避免实例互相干扰。
+pub fn class_name() -> PCWSTR {
+    let v = CLASS.get_or_init(|| {
+        let name = std::env::var("MICASA_CLASS").unwrap_or_else(|_| "MicasaWindow".to_string());
+        name.encode_utf16().chain(std::iter::once(0)).collect()
+    });
+    PCWSTR(v.as_ptr())
+}
 
 /// 进程实例句柄
 pub fn hinstance() -> HINSTANCE {
@@ -29,7 +40,7 @@ pub fn register_class() -> Result<()> {
         lpfnWndProc: Some(wndproc),
         hInstance: hinstance(),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
-        lpszClassName: CLASS_NAME,
+        lpszClassName: class_name(),
         ..Default::default()
     };
     unsafe {
@@ -40,17 +51,16 @@ pub fn register_class() -> Result<()> {
 
 /// 创建主窗口。fullscreen=true 时使用弹出式全屏，否则是带系统边框的普通窗口。
 pub fn create(fullscreen: bool, rect: RECT) -> Result<HWND> {
-    let style = if fullscreen {
-        WS_POPUP
-    } else {
-        WINDOW_STYLE(WS_POPUP.0 | WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0 | WS_MINIMIZEBOX.0)
-    };
+    // 统一用标准窗口样式：系统才会给 DWM 投影、圆角和系统背景，
+    // 边缘拖拽也由 DefWindowProc 免费提供；非客户区在 WM_NCCALCSIZE 里裁掉。
+    let _ = fullscreen;
+    let style = WS_OVERLAPPEDWINDOW;
     // WS_EX_NOREDIRECTIONBITMAP：DWM 不再分配重定向表面，交给 DComp
     let ex = WINDOW_EX_STYLE(0x0020_0000);
     unsafe {
         CreateWindowExW(
             ex,
-            CLASS_NAME,
+            class_name(),
             w!("micasa"),
             style,
             rect.left,
@@ -90,7 +100,7 @@ pub fn message_loop() -> i32 {
 /// 已有实例就返回它的窗口。用窗口查找而不是命名互斥量：
 /// windows crate 的 Result 封装会清掉 GetLastError，拿不到 ERROR_ALREADY_EXISTS。
 pub fn find_existing() -> Option<HWND> {
-    unsafe { FindWindowW(CLASS_NAME, None).ok() }
+    unsafe { FindWindowW(class_name(), None).ok() }
 }
 
 pub fn send_open(hwnd: HWND, path: &std::path::Path) {
@@ -156,6 +166,15 @@ struct WcaData {
 /// 打开系统亚克力。成功返回 true；失败时上层用纯色兜底。
 pub fn enable_acrylic(hwnd: HWND) -> bool {
     unsafe {
+        // 让整个客户区都算作"扩展框架"，DWM 的背景材质才能透出来
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cyTopHeight: -1,
+            cxRightWidth: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
         // Win11 22H2+
         let value: u32 = 3; // DWMSBT_TRANSIENTWINDOW
         if DwmSetWindowAttribute(

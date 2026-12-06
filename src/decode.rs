@@ -197,6 +197,10 @@ fn decode_one(
             )
             .map_err(|e| format!("像素格式转换失败: {e}"))?;
 
+        crate::log::line(&format!(
+            "decode src={}x{} orient={} scale={:.4} out={}x{} max={}",
+            sw, sh, orientation, scale, tw, th, max_side
+        ));
         let (dw, dh) = if orientation >= 5 { (th, tw) } else { (tw, th) };
         let stride = dw * 4;
         let mut buf = vec![0u8; (stride * dh) as usize];
