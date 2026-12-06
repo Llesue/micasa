@@ -96,6 +96,7 @@ struct App {
     pinned_hidden: bool,
     pin_anchor: (f32, f32),
     zoom_test: bool,
+    toggle_at: Option<Instant>,
     shot_path: Option<String>,
     shot_done: bool,
     start_in_window: bool,
@@ -176,6 +177,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         pinned_hidden: false,
         pin_anchor: (0.0, 0.0),
         zoom_test: std::env::var_os("MICASA_ZOOMTEST").is_some(),
+        toggle_at: None,
         shot_path: std::env::var("MICASA_SHOT").ok(),
         shot_done: false,
         start_in_window: std::env::var_os("MICASA_WINMODE").is_some(),
@@ -191,6 +193,13 @@ pub fn run(path: PathBuf) -> Result<()> {
     APP.with(|slot| {
         if let Some(app) = slot.borrow_mut().as_mut() {
             app.acrylic = acrylic;
+        }
+    });
+    APP.with(|slot| {
+        if let Some(app) = slot.borrow_mut().as_mut() {
+            app.dpi = crate::window::dpi(hwnd);
+            let (cw, ch) = app.client();
+            log::line(&format!("startup client {cw}x{ch} dpi={}", app.dpi));
         }
     });
     crate::window::show(hwnd);
@@ -341,6 +350,18 @@ impl App {
                 if first {
                     self.view.reset_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
                     self.zoom_target = self.view.zoom;
+                    if std::env::var_os("MICASA_TOGGLE").is_some() && !self.toggled_once {
+                        self.toggled_once = true;
+                        self.toggle_mode();
+                        self.toggle_mode();
+                        if let Some(p) = std::env::var_os("MICASA_SHOT2") {
+                            self.shot_path = Some(p.to_string_lossy().to_string());
+                            self.shot_done = false;
+                        }
+                    }
+                    if std::env::var_os("MICASA_TOGGLE_DELAY").is_some() && self.toggle_at.is_none() {
+                        self.toggle_at = Some(Instant::now() + Duration::from_millis(1500));
+                    }
                     if self.zoom_test {
                         // 调试：自动放大到 4 倍，触发精修
                         self.zoom_target = self.view.zoom * 4.0;
@@ -456,11 +477,21 @@ impl App {
                 enter_fullscreen(self.hwnd, mon);
                 self.pinned_hidden = false;
                 self.mode = Mode::Fullscreen;
+                self.dpi = crate::window::dpi(self.hwnd);
                 let (vw, vh) = self.client();
                 let _ = self.renderer.resize(vw as u32, vh as u32);
-                self.view.clamp(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+                // 回到全屏一律重新 fit，保证和第一次打开是同一个样子
+                self.view
+                    .reset_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+                self.zoom_target = self.view.zoom;
             }
         }
+        let (cw, ch) = self.client();
+        log::line(&format!(
+            "mode {} client {cw}x{ch} dpi={}",
+            if self.mode == Mode::Window { "window" } else { "fullscreen" },
+            self.dpi
+        ));
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -697,6 +728,18 @@ impl App {
             }
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+
+        if let Some(t) = self.toggle_at {
+            if now >= t {
+                self.toggle_at = None;
+                self.toggle_mode();
+                self.toggle_mode();
+                if let Some(p) = std::env::var_os("MICASA_SHOT2") {
+                    self.shot_path = Some(p.to_string_lossy().to_string());
+                    self.shot_done = false;
+                }
             }
         }
 
