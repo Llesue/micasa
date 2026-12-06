@@ -124,6 +124,7 @@ impl Settings {
         let Ok(text) = std::fs::read_to_string(config_path()) else {
             return s;
         };
+        let mut version = 0u32;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -134,6 +135,9 @@ impl Settings {
             };
             let value = value.trim();
             match key.trim() {
+                "version" => {
+                    version = value.parse().unwrap_or(0);
+                }
                 "alpha_bg" => {
                     s.alpha_bg = match value {
                         "checker_light" => AlphaBg::CheckerLight,
@@ -188,6 +192,13 @@ impl Settings {
                 _ => {}
             }
         }
+        // v1 的默认行为是 fit；升级到智能打开后，老配置里自动写入的 fit
+        // 不应继续把用户锁在旧行为上。用户之后手动选 fit 会以 v2 保存。
+        if version < 2 && s.open_zoom == OpenZoom::Fit {
+            s.open_zoom = OpenZoom::Smart;
+            crate::log::line("settings migrate: open_zoom fit -> smart");
+            s.save();
+        }
         s
     }
 
@@ -196,7 +207,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=1\n");
+        let mut out = String::from("# micasa settings\nversion=2\n");
         out.push_str(&format!("alpha_bg={}\n", match self.alpha_bg {
             AlphaBg::None => "none",
             AlphaBg::CheckerLight => "checker_light",
