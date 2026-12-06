@@ -92,6 +92,12 @@
           <Component Id="DocReleaseNotes" Guid="*" Win64="yes">
             <File Id="ReleaseNotesMd" Source="$(var.ReleaseNotes)" KeyPath="yes" />
           </Component>
+
+          <Directory Id="AssetsFolder" Name="assets">
+            <Component Id="DocScreenshot" Guid="*" Win64="yes">
+              <File Id="ScreenshotJpg" Source="$(var.Screenshot)" KeyPath="yes" />
+            </Component>
+          </Directory>
         </Directory>
       </Directory>
 
@@ -145,6 +151,7 @@
       <ComponentRef Id="DocLicense" />
       <ComponentRef Id="DocNotices" />
       <ComponentRef Id="DocReleaseNotes" />
+      <ComponentRef Id="DocScreenshot" />
     </Feature>
 
     <Feature Id="DesktopShortcut"

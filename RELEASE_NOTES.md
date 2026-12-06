@@ -1,6 +1,8 @@
 # Micasa 0.1.0
 
-首个公开版本。这里只列功能和特点，不写修改项。
+首个公开版本。
+
+![Micasa 0.1.0](https://github.com/Llesue/micasa/releases/download/v0.1.0/screenshot.jpg)
 
 ## 特点
 
@@ -42,7 +44,7 @@ Windows 10/11 不允许安装包静默修改默认程序；安装后请在“默
 
 # Micasa 0.1.0 (English)
 
-First public release. Features only.
+First public release.
 
 - One ~1 MB exe; no third-party DLLs, no runtime, static CRT
 - Full screen, no toolbar; floating capsule and bottom filmstrip, auto-hide when idle

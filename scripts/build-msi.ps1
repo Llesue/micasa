@@ -55,6 +55,7 @@ $docs = @{
     LicenseTxt = Join-Path $root "LICENSE"
     Notices = Join-Path $root "THIRD_PARTY_NOTICES.md"
     ReleaseNotes = Join-Path $root "RELEASE_NOTES.md"
+    Screenshot = Join-Path $root "assets\screenshot.jpg"
 }
 foreach ($doc in $docs.GetEnumerator()) {
     if (-not (Test-Path $doc.Value)) {
@@ -89,6 +90,7 @@ $candleArgs = @(
     "-dLicenseTxt=$($docs.LicenseTxt)",
     "-dNotices=$($docs.Notices)",
     "-dReleaseNotes=$($docs.ReleaseNotes)",
+    "-dScreenshot=$($docs.Screenshot)",
     "-out", (Join-Path $objDir "micasa.wixobj"),
     (Join-Path $root "installer\micasa.wxs")
 )

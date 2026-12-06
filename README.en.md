@@ -14,6 +14,8 @@ I wanted something simple: full screen, no toolbar, opens instantly, zoom follow
 
 The name is Spanish **mi casa** ("my home"). Photos should live in your folders, not in someone else's cloud account.
 
+![Micasa screenshot: full-screen CMYK image with the details panel](assets/screenshot.jpg)
+
 ## Features
 
 - **One exe, ~1 MB.** No third-party DLLs, no runtime. Static CRT, so no Visual C++ redistributable.
