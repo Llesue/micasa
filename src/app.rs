@@ -1098,7 +1098,14 @@ impl App {
     }
 
     fn on_double_click(&mut self, x: f32, y: f32) {
-        if self.hit_button(x, y).is_some() || self.in_title_strip(x, y) {
+        if self.hit_button(x, y).is_some() {
+            return;
+        }
+        // 标题条：系统已经把第二次按下识别成 DBLCLK，直接切全屏
+        if self.in_title_strip(x, y) {
+            self.last_title_click = None;
+            log::line("title dblclk -> fullscreen");
+            self.toggle_mode();
             return;
         }
         let (vw, vh) = self.client();
@@ -1362,8 +1369,7 @@ fn post_nc_click(hwnd: HWND) {
     let lp = ((20isize) << 16) | (200isize & 0xFFFF);
     unsafe {
         use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-        let _ = PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(0), LPARAM(lp));
-        let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(lp));
+        let _ = PostMessageW(Some(hwnd), WM_LBUTTONDBLCLK, WPARAM(0), LPARAM(lp));
     }
 }
 
