@@ -2,8 +2,8 @@ use std::cell::RefCell;
 
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, HINSTANCE, HWND, HANDLE, LPARAM, LRESULT, POINT, RECT, WPARAM, GENERIC_READ,
-    GENERIC_WRITE,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, HANDLE, LPARAM,
+    LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
@@ -17,13 +17,11 @@ use windows::Win32::Graphics::Gdi::{
     UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HBRUSH,
     HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_TEMPORARY, FILE_SHARE_MODE, OPEN_ALWAYS,
-};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -41,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LR_SHARED, SMTO_ABORTIFHUNG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, TranslateMessage,
     WM_SETICON,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK,
-    MSG, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOW,
+    MSG, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_RESTORE, SW_SHOW,
     SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_COPYDATA, WM_DESTROY, WM_ERASEBKGND, WM_NCCALCSIZE,
     WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WINDOW_STYLE, WS_EX_TOOLWINDOW,
     WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_POPUP, WS_THICKFRAME, SWP_NOACTIVATE,
@@ -50,11 +48,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 static CLASS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
 
-/// 窗口类名。MICASA_CLASS 可用于并行测试，避免实例互相干扰。
+/// 实例身份。只有显式设置 MICASA_TEST 时才允许 MICASA_CLASS 分叉，
+/// 避免普通启动被测试环境变量意外拆成多个实例。
+fn instance_class() -> String {
+    if std::env::var_os("MICASA_TEST").is_some() {
+        std::env::var("MICASA_CLASS").unwrap_or_else(|_| "MicasaWindow".to_string())
+    } else {
+        "MicasaWindow".to_string()
+    }
+}
+
+/// 窗口类名。MICASA_TEST=1 + MICASA_CLASS 可用于并行测试。
 pub fn class_name() -> PCWSTR {
     let v = CLASS.get_or_init(|| {
-        let name = std::env::var("MICASA_CLASS").unwrap_or_else(|_| "MicasaWindow".to_string());
-        name.encode_utf16().chain(std::iter::once(0)).collect()
+        instance_class()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
     });
     PCWSTR(v.as_ptr())
 }
@@ -268,32 +278,25 @@ pub enum LockState {
 }
 
 pub fn acquire_instance_lock() -> LockState {
-    let class = std::env::var("MICASA_CLASS").unwrap_or_else(|_| "MicasaWindow".to_string());
-    let safe: String = class
+    let safe: String = instance_class()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
         .collect();
-    let path = std::env::temp_dir().join(format!("micasa-{safe}.lock"));
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    // 命名 mutex 由内核持有，不受 %TEMP% 清理/权限影响。
+    let name = format!("Local\\MicasaViewer-{safe}");
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        match CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            GENERIC_READ.0 | GENERIC_WRITE.0,
-            FILE_SHARE_MODE(0),
-            None,
-            OPEN_ALWAYS,
-            FILE_ATTRIBUTE_TEMPORARY,
-            None,
-        ) {
-            Ok(handle) => LockState::Primary(InstanceLock { handle }),
-            Err(e) if e.code().0 as u32 == 0x8007_0020 => LockState::Secondary,
+        match CreateMutexW(None, true, PCWSTR(wide.as_ptr())) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(handle);
+                    LockState::Secondary
+                } else {
+                    LockState::Primary(InstanceLock { handle })
+                }
+            }
             Err(e) => {
-                crate::log::line(&format!("instance lock failed: {e}"));
+                crate::log::line(&format!("instance mutex failed: {e}"));
                 LockState::Unavailable
             }
         }
@@ -317,29 +320,25 @@ pub fn send_open(hwnd: HWND, path: &std::path::Path) {
         cbData: (wide.len() * 2) as u32,
         lpData: wide.as_ptr() as *mut core::ffi::c_void,
     };
-    // 先确认目标窗口能处理消息；卡死的实例不要让我们跟着一起挂
-    let alive = unsafe {
-        SendMessageTimeoutW(
-            hwnd,
-            0, // WM_NULL
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG,
-            1500,
-            None,
-        )
-    };
-    if alive.0 == 0 {
-        crate::log::line("send_open: target not responding");
-        return;
-    }
+    // 不用 SendMessage：主实例忙大图时，同步消息会把次要实例一起挂住。
     unsafe {
-        SendMessageW(
+        let _ = SendMessageTimeoutW(
             hwnd,
             WM_COPYDATA,
-            Some(WPARAM(0)),
-            Some(LPARAM(&data as *const _ as isize)),
+            WPARAM(0),
+            LPARAM(&data as *const _ as isize),
+            SMTO_ABORTIFHUNG,
+            3000,
+            None,
         );
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// 无参数启动命中已有实例时，只把已有窗口提到前面，不再弹第二个文件框。
+pub fn focus(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(hwnd);
     }
 }

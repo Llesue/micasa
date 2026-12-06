@@ -32,19 +32,12 @@ fn main() {
     std::panic::set_hook(Box::new(|info| {
         crate::log::line(&format!("PANIC {info}"));
     }));
-    let path = match std::env::args_os().nth(1).map(PathBuf::from) {
-        Some(path) => path,
-        None => {
-            // 没有参数时弹系统文件选择器；用设置里的语言显示对话框。
-            let _ = settings::Settings::load();
-            match window::pick_image() {
-                Some(path) => path,
-                None => return,
-            }
-        }
-    };
+    let arg = std::env::args_os().nth(1).map(PathBuf::from);
+
+    // 先拿单实例锁，再决定是否弹文件对话框：否则无参数进程会在拿锁之前
+    // 就停在对话框里，看起来像“窗口关了进程还在”。
     let lock = window::acquire_instance_lock();
-    if matches!(lock, window::LockState::Secondary) {
+    if matches!(&lock, window::LockState::Secondary) {
         // 主实例可能还在初始化，等它的窗口
         log::line("instance: secondary");
         let mut existing = None;
@@ -55,13 +48,25 @@ fn main() {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        match existing {
-            Some(h) => window::send_open(h, &path),
-            None => log::line("instance: primary window not found"),
+        match (existing, arg) {
+            (Some(h), Some(path)) => window::send_open(h, &path),
+            (Some(h), None) => window::focus(h),
+            (None, _) => log::line("instance: primary window not found"),
         }
         return;
     }
     // Primary 已拿到锁；Unavailable 时退回窗口查找
+    let path = match arg {
+        Some(path) => path,
+        None => {
+            // 没有参数时弹系统文件选择器；用设置里的语言显示对话框。
+            let _ = settings::Settings::load();
+            match window::pick_image() {
+                Some(path) => path,
+                None => return,
+            }
+        }
+    };
     let mut existing = window::find_existing();
     for _ in 0..3 {
         if existing.is_some() {
@@ -84,4 +89,8 @@ fn main() {
         }
         std::process::exit(1);
     }
+    // 窗口已经销毁。进程不在这里等 thread-local App 析构：
+    // 大图的 D2D/DComp 清理可能卡住，worker 线程也可能还在跑。
+    log::line("exit");
+    std::process::exit(0);
 }

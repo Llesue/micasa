@@ -18,11 +18,12 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetForegroundWindow, IsIconic, PostQuitMessage, SendMessageW, SetCursor,
-    SetTimer, SetWindowPos, ShowCursor, SW_SHOWNORMAL,
+    GetClientRect, GetForegroundWindow, GetWindowPlacement, IsIconic, KillTimer,
+    PostQuitMessage, SendMessageW, SetCursor, SetTimer, SetWindowPlacement, SetWindowPos,
+    ShowCursor, SW_SHOWNORMAL, WINDOWPLACEMENT,
     HTCAPTION, HTCLIENT, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
     HTTOPLEFT, HTTOPRIGHT,
-    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
     WM_COPYDATA, WM_DROPFILES, WM_DPICHANGED, WM_SIZE, WM_TIMER,
 };
@@ -333,6 +334,7 @@ struct App {
     start_in_window: bool,
     toggled_once: bool,
     cover_pending: Option<(HWND, Instant)>,
+    windowed_placement: Option<WINDOWPLACEMENT>,
 }
 
 pub fn run(path: PathBuf) -> Result<()> {
@@ -467,6 +469,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         start_in_window: std::env::var_os("MICASA_WINMODE").is_some(),
         toggled_once: false,
         cover_pending: None,
+        windowed_placement: None,
     };
 
     APP.with(|slot| *slot.borrow_mut() = Some(app));
@@ -599,14 +602,22 @@ impl App {
     }
 
     fn begin_close(&mut self) {
-        if self.closing.is_none() {
-            if self.image_anim {
-                self.closing = Some(Instant::now());
-            } else {
-                // 跳过 160ms 淡出，下一个 tick 立即销毁窗口
-                self.closing = Some(Instant::now() - Duration::from_secs(1));
-                self.appear = 0.0;
-            }
+        if self.closing.is_some() {
+            return;
+        }
+        self.closing = Some(Instant::now());
+        log::line("close requested");
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_TICK);
+        }
+        if let Some((h, _)) = self.cover_pending.take() {
+            crate::window::hide_cover(h);
+        }
+        crate::window::cloak(self.hwnd, false);
+        // 不再等 160ms 淡出：关窗必须先把窗口销毁，进程随后由 main 强制退出。
+        crate::window::close(self.hwnd);
+        unsafe {
+            PostQuitMessage(0);
         }
     }
 
@@ -895,46 +906,61 @@ impl App {
         crate::window::flush_composition();
         match self.mode {
             Mode::Fullscreen => {
-                let work = crate::window::work_area(self.hwnd);
-                let (x, y, w, h) = match self.image_screen_rect() {
-                    Some(r) => r,
-                    None => (
-                        work.left as f64,
-                        work.top as f64,
-                        (work.right - work.left) as f64 * 0.6,
-                        (work.bottom - work.top) as f64 * 0.6,
-                    ),
-                };
-                let wi = (work.right - work.left) as f64;
-                let hi = (work.bottom - work.top) as f64;
-                let big = std::env::var_os("MICASA_WINBIG").is_some();
-                let (mut ww, wh) = if big {
-                    // 调试用：窗口铺满工作区，照片四周留出边距观察亚克力
-                    (wi, hi)
+                if let Some(placement) = self.windowed_placement {
+                    // 回到窗口模式：原样恢复上次的位置/大小/最大化状态。
+                    unsafe {
+                        let _ = SetWindowPlacement(self.hwnd, &placement);
+                    }
+                    crate::log::line("toggle -> window restore placement");
                 } else {
-                    let scale = (wi / w).min(hi / h).min(1.0);
-                    ((w * scale).max(320.0), (h * scale).max(240.0))
-                };
-                if self.details_open && !big {
-                    ww = (ww + (320.0 * self.dpi) as f64).min(wi);
-                }
-                let cx = x + w * 0.5;
-                let cy = y + h * 0.5;
-                let left = (cx - ww * 0.5).clamp(work.left as f64, (work.right as f64 - ww).max(work.left as f64));
-                let top = (cy - wh * 0.5).clamp(work.top as f64, (work.bottom as f64 - wh).max(work.top as f64));
-
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        Some(HWND_NOTOPMOST),
-                        left as i32,
-                        top as i32,
-                        ww as i32,
-                        wh as i32,
-                        SWP_NOACTIVATE,
+                    // 第一次从全屏切窗口：按图片位置自适应（没有历史窗口可恢复）。
+                    let work = crate::window::work_area(self.hwnd);
+                    let (x, y, w, h) = match self.image_screen_rect() {
+                        Some(r) => r,
+                        None => (
+                            work.left as f64,
+                            work.top as f64,
+                            (work.right - work.left) as f64 * 0.6,
+                            (work.bottom - work.top) as f64 * 0.6,
+                        ),
+                    };
+                    let wi = (work.right - work.left) as f64;
+                    let hi = (work.bottom - work.top) as f64;
+                    let big = std::env::var_os("MICASA_WINBIG").is_some();
+                    let (mut ww, wh) = if big {
+                        // 调试用：窗口铺满工作区，照片四周留出边距观察亚克力
+                        (wi, hi)
+                    } else {
+                        let scale = (wi / w).min(hi / h).min(1.0);
+                        ((w * scale).max(320.0), (h * scale).max(240.0))
+                    };
+                    if self.details_open && !big {
+                        ww = (ww + (320.0 * self.dpi) as f64).min(wi);
+                    }
+                    let cx = x + w * 0.5;
+                    let cy = y + h * 0.5;
+                    let left = (cx - ww * 0.5).clamp(
+                        work.left as f64,
+                        (work.right as f64 - ww).max(work.left as f64),
                     );
+                    let top = (cy - wh * 0.5).clamp(
+                        work.top as f64,
+                        (work.bottom as f64 - wh).max(work.top as f64),
+                    );
+
+                    unsafe {
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            Some(HWND_NOTOPMOST),
+                            left as i32,
+                            top as i32,
+                            ww as i32,
+                            wh as i32,
+                            SWP_NOACTIVATE,
+                        );
+                    }
+                    crate::log::line(&format!("toggle -> window {}x{}", ww, wh));
                 }
-                crate::log::line(&format!("toggle -> window {}x{}", ww, wh));
                 self.pinned_hidden = false;
                 self.mode = Mode::Window;
                 let (cw, ch) = self.client();
@@ -957,6 +983,15 @@ impl App {
                 }
             }
             Mode::Window => {
+                // 进入全屏前保存窗口位置/大小/最大化状态，回来时原样恢复。
+                let mut placement = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { GetWindowPlacement(self.hwnd, &mut placement) }.is_ok() {
+                    self.windowed_placement = Some(placement);
+                    crate::log::line("toggle -> fullscreen saved placement");
+                }
                 let mon = crate::window::monitor_rect(self.hwnd);
                 enter_fullscreen(self.hwnd, mon);
                 self.pinned_hidden = false;
@@ -3548,7 +3583,7 @@ impl App {
         let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
         let factor = 1.1_f64.powf(delta as f64);
         self.zoom_anim = None;
-        self.zoom_target = (self.zoom_target * factor).clamp(min_zoom(fit), fit * 8.0);
+        self.zoom_target = (self.zoom_target * factor).clamp(min_zoom(fit), max_zoom(fit));
         self.zoom_anchor = (pt.x as f64, pt.y as f64);
         self.show_zoom_hint();
         unsafe {
@@ -3674,6 +3709,11 @@ fn min_zoom(fit: f64) -> f64 {
     (fit * 0.5).min(1.0)
 }
 
+fn max_zoom(fit: f64) -> f64 {
+    // 正常图保持 8×fit；超大图至少允许到 100%，否则 fit 很小时滚轮上不去。
+    (fit * 8.0).max(1.0)
+}
+
 
 fn draw_alpha_bg(
     r: &mut Renderer,
@@ -3700,6 +3740,16 @@ struct Layout {
 
 pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     match msg {
+        WM_CLOSE => {
+            let handled = with_app(|app| app.begin_close()).is_some();
+            if !handled {
+                crate::window::close(hwnd);
+                unsafe {
+                    PostQuitMessage(0);
+                }
+            }
+            Some(LRESULT(0))
+        }
         WM_PAINT => {
             with_app(|app| app.draw());
             unsafe {
@@ -3969,14 +4019,14 @@ fn on_key(app: &mut App, vk: u16) {
         v if v == VK_OEM_PLUS.0 || v == VK_ADD.0 => {
             let (vw, vh) = app.content();
             let fit = View::fit_zoom(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
-            app.zoom_target = (app.zoom_target * 1.1).clamp(min_zoom(fit), fit * 8.0);
+            app.zoom_target = (app.zoom_target * 1.1).clamp(min_zoom(fit), max_zoom(fit));
             app.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
             app.show_zoom_hint();
         }
         v if v == VK_OEM_MINUS.0 || v == VK_SUBTRACT.0 => {
             let (vw, vh) = app.content();
             let fit = View::fit_zoom(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
-            app.zoom_target = (app.zoom_target / 1.1).clamp(min_zoom(fit), fit * 8.0);
+            app.zoom_target = (app.zoom_target / 1.1).clamp(min_zoom(fit), max_zoom(fit));
             app.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
             app.show_zoom_hint();
         }
