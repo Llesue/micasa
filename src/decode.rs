@@ -325,6 +325,60 @@ fn open_decoder(
 }
 
 /// 从解码器的内嵌缩略图生成占位帧。失败返回 None（那就直接等主图）。
+/// 预览帧太小，直接放大是"大马赛克"。先做两遍盒式模糊再交给 GPU 拉伸。
+fn blur_preview(buf: &mut [u8], w: usize, h: usize, radius: i32) {
+    if radius <= 0 || w < 3 || h < 3 {
+        return;
+    }
+    let mut tmp = vec![0u8; buf.len()];
+    for _ in 0..2 {
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = [0u32; 3];
+                let mut n = 0u32;
+                for d in -radius..=radius {
+                    let xx = x as i32 + d;
+                    if xx < 0 || xx >= w as i32 {
+                        continue;
+                    }
+                    let i = (y * w + xx as usize) * 4;
+                    acc[0] += buf[i] as u32;
+                    acc[1] += buf[i + 1] as u32;
+                    acc[2] += buf[i + 2] as u32;
+                    n += 1;
+                }
+                let o = (y * w + x) * 4;
+                tmp[o] = (acc[0] / n) as u8;
+                tmp[o + 1] = (acc[1] / n) as u8;
+                tmp[o + 2] = (acc[2] / n) as u8;
+                tmp[o + 3] = 255;
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = [0u32; 3];
+                let mut n = 0u32;
+                for d in -radius..=radius {
+                    let yy = y as i32 + d;
+                    if yy < 0 || yy >= h as i32 {
+                        continue;
+                    }
+                    let i = (yy as usize * w + x) * 4;
+                    acc[0] += tmp[i] as u32;
+                    acc[1] += tmp[i + 1] as u32;
+                    acc[2] += tmp[i + 2] as u32;
+                    n += 1;
+                }
+                let o = (y * w + x) * 4;
+                buf[o] = (acc[0] / n) as u8;
+                buf[o + 1] = (acc[1] / n) as u8;
+                buf[o + 2] = (acc[2] / n) as u8;
+                buf[o + 3] = 255;
+            }
+        }
+    }
+}
+
 fn decode_preview(
     factory: &IWICImagingFactory,
     path: &std::path::Path,
@@ -369,7 +423,11 @@ fn decode_preview(
         let mut buf = vec![0u8; (stride * th) as usize];
         converter.CopyPixels(std::ptr::null(), stride, &mut buf).ok()?;
 
-        crate::log::line(&format!("preview {}x{} for {}x{}", tw, th, dw, dh));
+        // 按宽度取模糊半径：160px 的缩略图模糊 2-3 像素
+        let radius = ((tw / 64) as i32).clamp(1, 6);
+        blur_preview(&mut buf, tw as usize, th as usize, radius);
+
+        crate::log::line(&format!("preview {}x{} blur={} for {}x{}", tw, th, radius, dw, dh));
         Some(Frame {
             gen,
             refine: false,
