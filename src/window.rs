@@ -1,7 +1,10 @@
 use std::cell::RefCell;
 
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HINSTANCE, HWND, HANDLE, LPARAM, LRESULT, POINT, RECT, WPARAM, GENERIC_READ,
+    GENERIC_WRITE,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
     DWMWA_CLOAK, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -14,13 +17,17 @@ use windows::Win32::Graphics::Gdi::{
     UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HBRUSH,
     HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_TEMPORARY, FILE_SHARE_MODE, OPEN_ALWAYS,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
     GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    SendMessageTimeoutW, SetWindowPos, ShowWindow, SystemParametersInfoW, SMTO_ABORTIFHUNG,
+    TranslateMessage,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK,
     MSG, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOW,
     SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_COPYDATA, WM_DESTROY, WM_ERASEBKGND, WM_NCCALCSIZE,
@@ -115,8 +122,61 @@ pub fn message_loop() -> i32 {
     msg.wParam.0 as i32
 }
 
-/// 已有实例就返回它的窗口。用窗口查找而不是命名互斥量：
-/// windows crate 的 Result 封装会清掉 GetLastError，拿不到 ERROR_ALREADY_EXISTS。
+/// 进程级单实例锁。用 %TEMP% 下的独占打开文件，而不是窗口查找：
+/// 多个进程同时启动时窗口可能还没建出来，窗口查找会漏。
+pub struct InstanceLock {
+    handle: HANDLE,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+pub enum LockState {
+    #[allow(dead_code)] // 句柄只用来占锁，Drop 时释放
+    Primary(InstanceLock),
+    Secondary,
+    Unavailable,
+}
+
+pub fn acquire_instance_lock() -> LockState {
+    let class = std::env::var("MICASA_CLASS").unwrap_or_else(|_| "MicasaWindow".to_string());
+    let safe: String = class
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    let path = std::env::temp_dir().join(format!("micasa-{safe}.lock"));
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        match CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_MODE(0),
+            None,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_TEMPORARY,
+            None,
+        ) {
+            Ok(handle) => LockState::Primary(InstanceLock { handle }),
+            Err(e) if e.code().0 as u32 == 0x8007_0020 => LockState::Secondary,
+            Err(e) => {
+                crate::log::line(&format!("instance lock failed: {e}"));
+                LockState::Unavailable
+            }
+        }
+    }
+}
+
+/// 已有实例就返回它的窗口。
 pub fn find_existing() -> Option<HWND> {
     unsafe { FindWindowW(class_name(), None).ok() }
 }
@@ -133,6 +193,22 @@ pub fn send_open(hwnd: HWND, path: &std::path::Path) {
         cbData: (wide.len() * 2) as u32,
         lpData: wide.as_ptr() as *mut core::ffi::c_void,
     };
+    // 先确认目标窗口能处理消息；卡死的实例不要让我们跟着一起挂
+    let alive = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            0, // WM_NULL
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            1500,
+            None,
+        )
+    };
+    if alive.0 == 0 {
+        crate::log::line("send_open: target not responding");
+        return;
+    }
     unsafe {
         SendMessageW(
             hwnd,

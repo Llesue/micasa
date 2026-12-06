@@ -38,7 +38,25 @@ fn main() {
     }
 
     let path = path.unwrap();
-    // 给已经启动的实例一点时间把窗口建出来，避免同时双击时各开一个
+    let lock = window::acquire_instance_lock();
+    if matches!(lock, window::LockState::Secondary) {
+        // 主实例可能还在初始化，等它的窗口
+        log::line("instance: secondary");
+        let mut existing = None;
+        for _ in 0..60 {
+            existing = window::find_existing();
+            if existing.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        match existing {
+            Some(h) => window::send_open(h, &path),
+            None => log::line("instance: primary window not found"),
+        }
+        return;
+    }
+    // Primary 已拿到锁；Unavailable 时退回窗口查找
     let mut existing = window::find_existing();
     for _ in 0..3 {
         if existing.is_some() {

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Imaging::{
-    IWICImagingFactory, WICBitmapDitherTypeNone,
+    IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
     WICBitmapInterpolationModeHighQualityCubic, WICDecodeMetadataCacheOnDemand,
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat32bppPBGRA,
 };
@@ -294,9 +294,13 @@ pub(crate) fn open_decoder(
         .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
         .unwrap_or(0);
 
-    let weird = jpeg_component_ids(&head[..n])
-        .map(|ids| ids != (1..=ids.len() as u8).collect::<Vec<_>>())
-        .unwrap_or(false);
+    // 只有 JPEG 才做组件 ID 修补。PNG 压缩数据里也可能出现 0xFFC0，
+    // 误判会把图片字节改坏（snakeRoyale-17.png 就是一例）。
+    let is_jpeg = n >= 2 && head[0] == 0xFF && head[1] == 0xD8;
+    let weird = is_jpeg
+        && jpeg_component_ids(&head[..n])
+            .map(|ids| ids != (1..=ids.len() as u8).collect::<Vec<_>>())
+            .unwrap_or(false);
 
     unsafe {
         if weird {
@@ -685,9 +689,14 @@ fn decode_one(
         let is_cmyk =
             frame.GetPixelFormat().map(|g| g == GUID_WICPixelFormat32bppCMYK).unwrap_or(false);
         let icc = if is_cmyk { extract_icc(path) } else { None };
+        let is_jpeg = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "jpe" | "jfif"))
+            .unwrap_or(false);
 
-        // 非 CMYK：优先让解码器按 DCT 分级直接出目标尺寸，跳过全分辨率 IDCT
-        if !is_cmyk {
+        // DCT 分级解码只对 JPEG 有意义，其他格式走通用缩放路径
+        if !is_cmyk && is_jpeg {
             if let Ok(t) = frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>() {
                 let (mut w, mut h) = (tw, th);
                 if t.GetClosestSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
@@ -816,11 +825,6 @@ fn decode_one(
             }
         }
 
-        let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
-        scaler
-            .Initialize(&frame, tw, th, WICBitmapInterpolationModeHighQualityCubic)
-            .map_err(|e| format!("缩放失败: {e}"))?;
-
         let t_scale = t_all.elapsed();
         crate::log::line(&format!(
             "decode src={}x{} orient={} scale={:.4} out={}x{} max={}",
@@ -831,6 +835,10 @@ fn decode_one(
         let mut buf = vec![0u8; (stride * th) as usize];
 
         if is_cmyk {
+            let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
+            scaler
+                .Initialize(&frame, tw, th, WICBitmapInterpolationModeHighQualityCubic)
+                .map_err(|e| format!("缩放失败: {e}"))?;
             let stride = tw * 4;
             let mut raw = vec![0u8; (stride * th) as usize];
             if scaler.CopyPixels(std::ptr::null(), stride, &mut raw).is_err() {
@@ -857,10 +865,22 @@ fn decode_one(
                 }
             }
         } else {
+            // 尺寸没变就别过 scaler，省一次全图拷贝
+            let source: IWICBitmapSource = if tw == sw && th == sh {
+                frame.cast::<IWICBitmapSource>().map_err(|e| e.to_string())?
+            } else {
+                let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
+                scaler
+                    .Initialize(&frame, tw, th, WICBitmapInterpolationModeHighQualityCubic)
+                    .map_err(|e| format!("缩放失败: {e}"))?;
+                scaler
+                    .cast::<IWICBitmapSource>()
+                    .map_err(|e| e.to_string())?
+            };
             let converter = factory.CreateFormatConverter().map_err(|e| e.to_string())?;
             converter
                 .Initialize(
-                    &scaler,
+                    &source,
                     &GUID_WICPixelFormat32bppPBGRA,
                     WICBitmapDitherTypeNone,
                     None,
