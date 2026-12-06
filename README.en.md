@@ -18,7 +18,7 @@ The name comes from **mi casa** ("my home" in Spanish). Photos should live in yo
 - **Big images don't blow up memory.** Decoded at display resolution, not at source resolution.
 - **Zoom follows the cursor.** When you stop, a higher-resolution decode fades in.
 - **Two modes:** fullscreen and window. Double-click the title strip to switch; the window supports Aero Snap.
-- **Bottom filmstrip:** optional. Floats over the bottom of the image, fades to translucent when the mouse is away, wheel scrolls horizontally, click to switch.
+- **Bottom filmstrip:** optional. Collapses to a thick line at the bottom; slides out when the mouse approaches the bottom edge, wheel scrolls horizontally, click to switch.
 - **Single instance.** Opening another photo reuses the existing window.
 
 ## Usage
@@ -56,7 +56,7 @@ Click the gear in the top-right corner. Changes apply immediately:
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
 | Wheel action | Zoom / paging |
 | Wrap navigation | On / off |
-| Navigation bar | On / off (bottom filmstrip) |
+| Navigation bar | On / off (bottom filmstrip, reveals near the bottom) |
 | Zoom on open | Fit / 100% |
 | Fullscreen background | Blurred desktop / solid black |
 

@@ -79,8 +79,8 @@ enum ThumbState {
 }
 
 struct Filmstrip {
-    alpha: f32,
-    hovered: bool,
+    reveal: f32,
+    near: bool,
     scroll: f32,
     target: f32,
     center_pending: bool,
@@ -92,8 +92,8 @@ impl Filmstrip {
     fn new() -> Self {
         let zero = rect(0.0, 0.0, 0.0, 0.0);
         Self {
-            alpha: 0.0,
-            hovered: false,
+            reveal: 0.0,
+            near: false,
             scroll: 0.0,
             target: 0.0,
             center_pending: true,
@@ -1078,7 +1078,7 @@ impl App {
         if self.settings.nav_bar {
             self.film.center_pending = true;
         } else {
-            self.film.hovered = false;
+            self.film.near = false;
         }
         let (folder, index) = files::siblings(&self.path, &self.settings);
         self.folder = folder;
@@ -1133,16 +1133,16 @@ impl App {
 
     fn film_metrics(&self, cw: f32, ch: f32) -> (windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, f32, f32, f32, f32) {
         let d = self.dpi;
-        let bar_h = 88.0 * d;
-        let m = 14.0 * d;
-        let pad = 10.0 * d;
-        let text_w = 64.0 * d;
-        let slot_w = 84.0 * d;
+        let bar_h = 44.0 * d;
+        let m = 12.0 * d;
+        let pad = 3.0 * d;
+        let text_w = 54.0 * d;
+        let slot_w = 56.0 * d;
         let slot_h = bar_h - 2.0 * pad;
-        // 图少的时候把胶囊收窄并居中，避免一条空荡荡的长条
+        // 图少的时候把胶囊收窄并居中；最多占屏幕 70%
         let content = self.folder.len() as f32 * slot_w;
         let want = content + 2.0 * pad + text_w + 8.0 * d;
-        let bar_w = want.min(cw - 2.0 * m);
+        let bar_w = want.min(cw * 0.70).min(cw - 2.0 * m);
         let bar_x = (cw - bar_w) * 0.5;
         let bar = rect(bar_x, ch - m - bar_h, bar_w, bar_h);
         let area_l = bar.left + pad;
@@ -1166,7 +1166,7 @@ impl App {
 
     fn draw_filmstrip(&mut self, cw: f32, ch: f32) {
         let visible = self.film_visible();
-        if !visible && self.film.alpha <= 0.001 {
+        if !visible && self.film.reveal <= 0.001 {
             self.film.slots.clear();
             return;
         }
@@ -1175,8 +1175,7 @@ impl App {
             return;
         }
         let d = self.dpi;
-        let (bar, area_l, area_r, slot_w, slot_h) = self.film_metrics(cw, ch);
-        self.film.bar = bar;
+        let (target, area_l, area_r, slot_w, slot_h) = self.film_metrics(cw, ch);
         if self.film.center_pending {
             self.film_center_selected();
         }
@@ -1186,20 +1185,32 @@ impl App {
         self.film.target = self.film.target.clamp(0.0, max_scroll);
         self.film.scroll = self.film.scroll.clamp(0.0, max_scroll);
 
-        let a = self.film.alpha;
-        if a <= 0.001 {
+        let e = ease_out_cubic(self.film.reveal);
+        // 收起时留一条粗线，提示这里可以拉出导航栏
+        if visible && e < 0.99 {
+            let lw = 80.0 * d;
+            let lh = 6.0 * d;
+            self.renderer.fill_round(
+                rect((cw - lw) * 0.5, ch - 10.0 * d, lw, lh),
+                lh * 0.5,
+                Color::rgba(255, 255, 255, 0.35 * (1.0 - e)),
+            );
+        }
+        if e <= 0.001 {
             self.film.slots.clear();
             return;
         }
-        self.renderer.fill_round(
-            bar,
-            12.0 * d,
-            Color::rgba(16, 16, 18, 0.62 * a),
-        );
+
+        // 从屏幕下方滑上来
+        let y = (ch + 2.0 * d) + (target.top - (ch + 2.0 * d)) * e;
+        let bar = rect(target.left, y, target.right - target.left, target.bottom - target.top);
+        self.film.bar = bar;
+
+        self.renderer.fill_round(bar, 10.0 * d, Color::rgba(16, 16, 18, 0.92));
         self.renderer.stroke_round(
             bar,
-            12.0 * d,
-            Color::rgba(255, 255, 255, 0.12 * a),
+            10.0 * d,
+            Color::rgba(255, 255, 255, 0.14),
             1.0,
         );
 
@@ -1208,56 +1219,45 @@ impl App {
         let last = (((self.film.scroll + view) / slot_w).ceil() as isize + 1)
             .min(self.folder.len() as isize)
             .max(0) as usize;
-        let target_px = (slot_h * 1.8).clamp(96.0, 320.0) as u32;
+        let target_px = (slot_h * 2.0).clamp(96.0, 320.0) as u32;
         let mut missing: Vec<PathBuf> = Vec::new();
-        let pad = 3.0 * d;
+        let pad = 2.5 * d;
+        let gap = 2.0 * d;
 
         for i in first..last {
             let x = area_l + i as f32 * slot_w - self.film.scroll;
-            let gap = 3.0 * d;
-            let slot = rect(x + gap * 0.5, bar.top + 10.0 * d, slot_w - gap, slot_h);
+            let slot = rect(x + gap * 0.5, bar.top + 3.0 * d, slot_w - gap, slot_h);
             let selected = i == self.index;
-            if selected {
-                self.renderer.fill_round(
-                    slot,
-                    6.0 * d,
-                    Color::rgba(255, 255, 255, 0.12 * a),
-                );
-            } else {
-                self.renderer.fill_round(
-                    slot,
-                    6.0 * d,
-                    Color::rgba(255, 255, 255, 0.05 * a),
-                );
-            }
+            self.renderer.fill_round(
+                slot,
+                4.0 * d,
+                Color::rgba(255, 255, 255, if selected { 0.13 } else { 0.05 }),
+            );
 
             let path = self.folder[i].clone();
             match self.thumbs.get(&path) {
                 Some(ThumbState::Ready { bmp, w, h }) => {
                     let max_w = (slot.right - slot.left - pad * 2.0).max(1.0);
                     let max_h = (slot.bottom - slot.top - pad * 2.0).max(1.0);
-                    let s = (max_w / *w as f32).min(max_h / *h as f32);
-                    let iw = *w as f32 * s;
-                    let ih = *h as f32 * s;
+                    let sc = (max_w / *w as f32).min(max_h / *h as f32);
+                    let iw = *w as f32 * sc;
+                    let ih = *h as f32 * sc;
                     let dst = rect(
                         slot.left + (slot.right - slot.left - iw) * 0.5,
                         slot.top + (slot.bottom - slot.top - ih) * 0.5,
                         iw,
                         ih,
                     );
-                    let op = a * if selected { 1.0 } else { 0.78 };
-                    self.renderer.image(bmp, dst, op, false);
+                    self.renderer.image(bmp, dst, 1.0, false);
                 }
-                _ => {
-                    missing.push(path);
-                }
+                _ => missing.push(path),
             }
             if selected {
                 self.renderer.stroke_round(
                     slot,
-                    6.0 * d,
-                    Color::rgba(255, 255, 255, 0.78 * a),
-                    2.0 * d,
+                    4.0 * d,
+                    Color::rgba(255, 255, 255, 0.82),
+                    1.5 * d,
                 );
             }
             self.film.slots.push((i, slot));
@@ -1267,9 +1267,9 @@ impl App {
         self.renderer
             .text(
                 &idx,
-                rect(area_r + 4.0 * d, bar.top, bar.right - area_r - 8.0 * d, bar.bottom - bar.top),
-                11.0 * d,
-                Color::rgba(255, 255, 255, 0.55 * a),
+                rect(area_r + 3.0 * d, bar.top, bar.right - area_r - 6.0 * d, bar.bottom - bar.top),
+                10.0 * d,
+                Color::rgba(255, 255, 255, 0.62),
                 Align::Center,
             )
             .ok();
@@ -1282,7 +1282,10 @@ impl App {
     }
 
     fn film_slot_at(&self, x: f32, y: f32) -> Option<usize> {
-        if !self.film_visible() || !rect_contains(self.film.bar, x, y) {
+        if !self.film_visible()
+            || self.film.reveal < 0.5
+            || !rect_contains(self.film.bar, x, y)
+        {
             return None;
         }
         self.film
@@ -1613,14 +1616,13 @@ impl App {
             }
         }
 
-        let film_target = if self.film_visible() {
-            if self.film.hovered { 1.0 } else { 0.38 }
-        } else {
-            0.0
-        };
-        if (self.film.alpha - film_target).abs() > 0.002 {
-            let k = 1.0 - (-dt * 15.0).exp();
-            self.film.alpha += (film_target - self.film.alpha) * k;
+        let film_target = if self.film_visible() && self.film.near { 1.0 } else { 0.0 };
+        if (self.film.reveal - film_target).abs() > 0.002 {
+            let k = 1.0 - (-dt * 18.0).exp();
+            self.film.reveal += (film_target - self.film.reveal) * k;
+            if (self.film.reveal - film_target).abs() <= 0.002 {
+                self.film.reveal = film_target;
+            }
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
@@ -1720,14 +1722,15 @@ impl App {
             return;
         }
         if self.film_visible() {
-            let over = rect_contains(self.film.bar, x, y);
-            if over != self.film.hovered {
-                self.film.hovered = over;
+            let (_, ch) = self.client();
+            let near = y >= ch - 64.0 * self.dpi && self.drag.is_none();
+            if near != self.film.near {
+                self.film.near = near;
                 unsafe {
                     let _ = InvalidateRect(Some(self.hwnd), None, false);
                 }
             }
-            if over && self.drag.is_none() {
+            if near && self.drag.is_none() {
                 let hand = self.film_slot_at(x, y).is_some();
                 let cur = if hand {
                     windows::Win32::UI::WindowsAndMessaging::IDC_HAND
@@ -1743,8 +1746,8 @@ impl App {
                 }
                 return;
             }
-        } else if self.film.hovered {
-            self.film.hovered = false;
+        } else if self.film.near {
+            self.film.near = false;
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
@@ -1906,7 +1909,10 @@ impl App {
             }
             return;
         }
-        if self.film_visible() && rect_contains(self.film.bar, x, y) {
+        if self.film_visible()
+            && self.film.reveal > 0.5
+            && rect_contains(self.film.bar, x, y)
+        {
             if let Some(i) = self.film_slot_at(x, y) {
                 self.open_index(i);
             }
@@ -1959,7 +1965,10 @@ impl App {
         if self.settings_ui.open {
             return;
         }
-        if self.film_visible() && rect_contains(self.film.bar, x, y) {
+        if self.film_visible()
+            && self.film.reveal > 0.5
+            && rect_contains(self.film.bar, x, y)
+        {
             return;
         }
         if self.title_drag.take().is_some() {
@@ -2079,7 +2088,10 @@ impl App {
             }
             return;
         }
-        if self.film_visible() && rect_contains(self.film.bar, pt.x as f32, pt.y as f32) {
+        if self.film_visible()
+            && self.film.reveal > 0.5
+            && rect_contains(self.film.bar, pt.x as f32, pt.y as f32)
+        {
             let (cw, ch) = self.client();
             let (_bar, al, ar, sw, _sh) = self.film_metrics(cw, ch);
             let view = (ar - al).max(1.0);
@@ -2087,7 +2099,7 @@ impl App {
             let max_scroll = (content - view).max(0.0);
             self.film.target =
                 (self.film.target - delta * 140.0 * self.dpi).clamp(0.0, max_scroll);
-            self.film.hovered = true;
+            self.film.near = true;
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
