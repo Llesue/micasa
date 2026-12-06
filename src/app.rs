@@ -141,6 +141,58 @@ enum LoadMark {
     Failed,
 }
 
+/// 缺系统 codec 时的安装提示。按钮是（文案，Store 产品 ID）。
+struct CodecPrompt {
+    title: &'static str,
+    hint: &'static str,
+    note: &'static str,
+    buttons: &'static [(&'static str, &'static str)],
+}
+
+const WEBP_PROMPT: CodecPrompt = CodecPrompt {
+    title: "需要安装 WebP Image Extension",
+    hint: "安装后请重启 micasa，再打开图片",
+    note: "产品 ID 9PG2DK419DRG",
+    buttons: &[("打开 Microsoft Store", "9PG2DK419DRG")],
+};
+
+const HEIC_PROMPT: CodecPrompt = CodecPrompt {
+    title: "需要 HEIF 图像扩展",
+    hint: "HEVC 解码器可能也要装，装完重启 micasa",
+    note: "HEIF 9PMMSR1CGPWG · HEVC 9NMZLZ57R3T7",
+    buttons: &[
+        ("安装 HEIF 扩展", "9PMMSR1CGPWG"),
+        ("安装 HEVC 扩展", "9NMZLZ57R3T7"),
+    ],
+};
+
+const AVIF_PROMPT: CodecPrompt = CodecPrompt {
+    title: "需要 AV1 Video Extension",
+    hint: "安装后请重启 micasa，再打开图片",
+    note: "产品 ID 9MVZQVXJBQ9V",
+    buttons: &[("打开 Microsoft Store", "9MVZQVXJBQ9V")],
+};
+
+fn codec_prompt_for(
+    path: &std::path::Path,
+    message: &str,
+) -> Option<&'static CodecPrompt> {
+    if !(message.contains("0x88982F50") || message.contains("0x88982F8B")) {
+        return None;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "webp" => Some(&WEBP_PROMPT),
+        "heic" | "heif" => Some(&HEIC_PROMPT),
+        "avif" => Some(&AVIF_PROMPT),
+        _ => None,
+    }
+}
+
 struct ZoomAnim {
     z0: f64,
     z1: f64,
@@ -225,8 +277,11 @@ struct App {
     details_show_gps: bool,
     hist_bmp: Option<Bitmap>,
     gif: Option<GifPlayback>,
-    webp_missing: bool,
-    codec_btn: Option<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F>,
+    codec_prompt: Option<&'static CodecPrompt>,
+    codec_buttons: Vec<(
+        windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+        &'static str,
+    )>,
     zoom_hint: Option<(f64, Instant)>,
     details_copy_hit: Option<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F>,
     details_copied: Option<Instant>,
@@ -349,8 +404,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         details_show_gps: false,
         hist_bmp: None,
         gif: None,
-        webp_missing: false,
-        codec_btn: None,
+        codec_prompt: None,
+        codec_buttons: Vec::new(),
         zoom_hint: None,
         details_copy_hit: None,
         details_copied: None,
@@ -538,8 +593,8 @@ impl App {
         self.details_copy_hit = None;
         self.hist_bmp = None;
         self.gif = None;
-        self.webp_missing = false;
-        self.codec_btn = None;
+        self.codec_prompt = None;
+        self.codec_buttons.clear();
         self.appear = 0.0;
         self.last_input = Instant::now();
         self.overlay_alpha = 1.0;
@@ -703,8 +758,8 @@ impl App {
                     self.ensure_details();
                 }
                 self.error = None;
-                self.webp_missing = false;
-                self.codec_btn = None;
+                self.codec_prompt = None;
+                self.codec_buttons.clear();
                 crate::log::line("uploaded");
                 if self.start_in_window && !self.toggled_once {
                     self.toggled_once = true;
@@ -1037,16 +1092,15 @@ impl App {
         self.details_copied = Some(Instant::now());
     }
 
-    fn open_webp_store(&mut self) {
-        let store = "ms-windows-store://pdp/?ProductId=9PG2DK419DRG";
-        let ok = shell_open(store);
-        if !ok {
-            let web = "https://apps.microsoft.com/detail/9PG2DK419DRG";
-            let _ = shell_open(web);
-            log::line("store link fallback to web");
-        } else {
-            log::line("store link opened");
+    fn open_store(&mut self, product: &str) {
+        let store = format!("ms-windows-store://pdp/?ProductId={product}");
+        if shell_open(&store) {
+            log::line(&format!("store link opened {product}"));
+            return;
         }
+        let web = format!("https://apps.microsoft.com/detail/{product}");
+        let _ = shell_open(&web);
+        log::line(&format!("store link fallback to web {product}"));
     }
 
     fn toggle_details(&mut self) {
@@ -1072,8 +1126,8 @@ impl App {
         self.details_copy_hit = None;
         self.hist_bmp = None;
         self.gif = None;
-        self.webp_missing = false;
-        self.codec_btn = None;
+        self.codec_prompt = None;
+        self.codec_buttons.clear();
         let (vw, vh) = self.content();
         if self.frame.is_some() {
             if was_fit {
@@ -1441,9 +1495,9 @@ impl App {
             );
         }
 
-        self.codec_btn = None;
+        self.codec_buttons.clear();
         if let Some(err) = &self.error {
-            if self.webp_missing {
+            if let Some(prompt) = self.codec_prompt {
                 let card_w = 560.0_f32.min(cw - 80.0);
                 let card_h = 164.0;
                 let card = rect((cw - card_w) * 0.5, (ch - card_h) * 0.5, card_w, card_h);
@@ -1451,7 +1505,7 @@ impl App {
                 self.renderer.stroke_round(card, 12.0, Color::rgba(255, 255, 255, 0.10), 1.0);
                 self.renderer
                     .text(
-                        "需要安装 WebP Image Extension",
+                        prompt.title,
                         rect(card.left, card.top + 18.0, card_w, 22.0),
                         14.0,
                         Color::rgba(255, 255, 255, 0.92),
@@ -1460,27 +1514,37 @@ impl App {
                     .ok();
                 self.renderer
                     .text(
-                        "安装后请重启 micasa，再打开图片",
+                        prompt.hint,
                         rect(card.left, card.top + 44.0, card_w, 18.0),
                         11.5,
                         Color::rgba(255, 255, 255, 0.52),
                         Align::Center,
                     )
                     .ok();
-                let btn = rect(card.left + (card_w - 236.0) * 0.5, card.top + 70.0, 236.0, 32.0);
-                self.renderer.fill_round(btn, 8.0, Color::rgba(255, 255, 255, 0.92));
+                let btn_w = 220.0_f32;
+                let gap = 12.0;
+                let total = prompt.buttons.len() as f32 * btn_w
+                    + (prompt.buttons.len() as f32 - 1.0).max(0.0) * gap;
+                let mut bx = card.left + (card_w - total) * 0.5;
+                for &(label, id) in prompt.buttons {
+                    let btn = rect(bx, card.top + 70.0, btn_w, 32.0);
+                    self.renderer
+                        .fill_round(btn, 8.0, Color::rgba(255, 255, 255, 0.92));
+                    self.renderer
+                        .text(
+                            label,
+                            rect(btn.left, btn.top, btn.right - btn.left, btn.bottom - btn.top),
+                            12.0,
+                            Color::rgba(20, 20, 23, 0.92),
+                            Align::Center,
+                        )
+                        .ok();
+                    self.codec_buttons.push((btn, id));
+                    bx += btn_w + gap;
+                }
                 self.renderer
                     .text(
-                        "打开 Microsoft Store",
-                        rect(btn.left, btn.top, btn.right - btn.left, btn.bottom - btn.top),
-                        12.0,
-                        Color::rgba(20, 20, 23, 0.92),
-                        Align::Center,
-                    )
-                    .ok();
-                self.renderer
-                    .text(
-                        "ms-windows-store://pdp/?ProductId=9PG2DK419DRG",
+                        prompt.note,
                         rect(card.left, card.top + 108.0, card_w, 16.0),
                         9.5,
                         Color::rgba(255, 255, 255, 0.40),
@@ -1496,7 +1560,6 @@ impl App {
                         Align::Center,
                     )
                     .ok();
-                self.codec_btn = Some(btn);
                 let _ = err;
             } else {
                 let card_w = 420.0_f32.min(cw - 80.0);
@@ -2515,20 +2578,22 @@ impl App {
             }
             return;
         }
-        if let Some(btn) = self.codec_btn {
-            if rect_contains(btn, x, y) {
-                unsafe {
-                    if let Ok(h) =
-                        windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
-                            None,
-                            windows::Win32::UI::WindowsAndMessaging::IDC_HAND,
-                        )
-                    {
-                        SetCursor(Some(h));
-                    }
+        if self
+            .codec_buttons
+            .iter()
+            .any(|(r, _)| rect_contains(*r, x, y))
+        {
+            unsafe {
+                if let Ok(h) =
+                    windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                        None,
+                        windows::Win32::UI::WindowsAndMessaging::IDC_HAND,
+                    )
+                {
+                    SetCursor(Some(h));
                 }
-                return;
             }
+            return;
         }
         if self.details_open {
             let (cw, _) = self.client();
@@ -2745,12 +2810,15 @@ impl App {
             }
             return;
         }
-        if let Some(btn) = self.codec_btn {
-            if rect_contains(btn, x, y) {
-                self.open_webp_store();
-                self.modal_click_swallow = true;
-                return;
-            }
+        let store_id = self
+            .codec_buttons
+            .iter()
+            .find(|(r, _)| rect_contains(*r, x, y))
+            .map(|(_, id)| *id);
+        if let Some(id) = store_id {
+            self.open_store(id);
+            self.modal_click_swallow = true;
+            return;
         }
         if self.details_open {
             let (cw, _) = self.client();
@@ -3229,18 +3297,10 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                         Event::Error { gen, message } => {
                             crate::log::line(&format!("decode error gen={gen}: {message}"));
                             if gen == app.gen {
-                                let webp = app
-                                    .path
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .map(|e| e.eq_ignore_ascii_case("webp"))
-                                    .unwrap_or(false)
-                                    && (message.contains("0x88982F50")
-                                        || message.contains("0x88982F8B"));
-                                if webp {
-                                    app.webp_missing = true;
-                                    app.error =
-                                        Some("需要安装 WebP Image Extension".into());
+                                if let Some(prompt) = codec_prompt_for(&app.path, &message) {
+                                    app.codec_prompt = Some(prompt);
+                                    app.error = Some(prompt.title.into());
+                                    log::line(&format!("codec prompt: {}", prompt.title));
                                 } else {
                                     app.error = Some(message);
                                 }
@@ -3407,7 +3467,7 @@ fn on_key(app: &mut App, vk: u16) {
         app.toggle_details();
         return;
     }
-    if vk == VK_ESCAPE.0 && app.webp_missing {
+    if vk == VK_ESCAPE.0 && app.codec_prompt.is_some() {
         app.begin_close();
         return;
     }
