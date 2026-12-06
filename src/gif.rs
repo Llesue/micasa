@@ -208,7 +208,6 @@ pub fn decode(path: &Path, max_side: u32) -> Result<Anim, String> {
     let mut canvas = vec![0u8; (sw * sh * 4) as usize];
     let mut frames: Vec<Vec<u8>> = Vec::new();
     let mut delays: Vec<u32> = Vec::new();
-    let mut has_alpha = false;
     let mut loops: u16 = 1;
     let target = max_side.max(64);
     let (ow, oh) = scaled_dims(sw, sh, target);
@@ -313,7 +312,6 @@ pub fn decode(path: &Path, max_side: u32) -> Result<Anim, String> {
                         }
                         let idx = indices[(ri as u32 * fw + x) as usize] as usize;
                         if transparent && idx as u8 == trans_idx {
-                            has_alpha = true;
                             continue;
                         }
                         let c = pal.get(idx).copied().unwrap_or([0, 0, 0]);
@@ -367,6 +365,10 @@ pub fn decode(path: &Path, max_side: u32) -> Result<Anim, String> {
     if frames.is_empty() {
         return Err("GIF 没有可解码的帧".into());
     }
+    // 透明区域可能来自初始画布或 disposal 清除，光看源像素会漏判
+    let has_alpha = frames
+        .iter()
+        .any(|f| f.chunks_exact(4).any(|p| p[3] != 255));
     Ok(Anim {
         frames,
         delays,

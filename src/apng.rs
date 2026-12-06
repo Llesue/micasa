@@ -190,7 +190,6 @@ pub fn decode(path: &Path, max_side: u32) -> Result<Anim, String> {
     let mut canvas = vec![0u8; (sw as usize * sh as usize * 4).max(4)];
     let mut out_frames: Vec<Vec<u8>> = Vec::new();
     let mut delays: Vec<u32> = Vec::new();
-    let mut has_alpha = false;
     let limit = frames.len().min(num_frames.max(1) as usize).min(512);
 
     for def in frames.iter().take(limit) {
@@ -216,9 +215,6 @@ pub fn decode(path: &Path, max_side: u32) -> Result<Anim, String> {
                 let si = (y * fw as usize + x) * bpp;
                 let px = pixel(&pixels[si..si + bpp], h.color, &palette);
                 let a = px[3] as u32;
-                if a < 255 {
-                    has_alpha = true;
-                }
                 let src = [
                     ((px[2] as u32 * a + 127) / 255) as u8,
                     ((px[1] as u32 * a + 127) / 255) as u8,
@@ -271,6 +267,9 @@ pub fn decode(path: &Path, max_side: u32) -> Result<Anim, String> {
     if out_frames.is_empty() {
         return Err("APNG 没有可解码的帧".into());
     }
+    let has_alpha = out_frames
+        .iter()
+        .any(|f| f.chunks_exact(4).any(|p| p[3] != 255));
     Ok(Anim {
         frames: out_frames,
         delays,

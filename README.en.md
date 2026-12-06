@@ -16,7 +16,8 @@ The name comes from **mi casa** ("my home" in Spanish). Photos should live in yo
 - **Opens instantly.** Fullscreen, blurred desktop behind the photo, image centred and not stretched to the edges.
 - **Everything the OS can decode:** JPEG / PNG / TIFF / BMP / GIF / WebP / HEIC and more, with EXIF orientation applied.
 - **SVG / SVGZ:** built-in renderer for simple vector files: path / rect / circle / ellipse / line / polyline / polygon, viewBox, transforms and opacity. Text, gradients and filters are ignored.
-- **GIF animation:** plays automatically, pauses when unfocused/minimized, honours the loop count, and keeps playing after zoom.
+- **GIF / APNG animation:** plays automatically, pauses when unfocused/minimized, honours the loop count, and keeps playing after zoom.
+- **Multi-page TIFF:** use the arrow keys to turn pages; the current page is shown in the title.
 - **Big images don't blow up memory.** Decoded at display resolution, not at source resolution.
 - **Zoom follows the cursor.** When you stop, a higher-resolution decode fades in.
 - **Two modes:** fullscreen and window. Double-click the title strip to switch; the window supports Aero Snap.
