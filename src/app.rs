@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTOPLEFT, HTTOPRIGHT,
     HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
-    WM_COPYDATA, WM_DROPFILES, WM_DPICHANGED, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
+    WM_COPYDATA, WM_DROPFILES, WM_DPICHANGED, WM_SIZE, WM_TIMER,
 };
 
 use crate::decode::{Decoder, Event, Frame, WM_FRAME_READY};
@@ -1201,20 +1201,6 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
             }
             Some(LRESULT(0))
         }
-        WM_SYSCOMMAND => {
-            const SC_MAXIMIZE: usize = 0xF030;
-            let cmd = wparam.0 & 0xFFF0;
-            if cmd == SC_MAXIMIZE {
-                // 没有"最大化"这个状态：窗口模式下 Win+↑ 直接进全屏
-                with_app(|app| {
-                    if app.mode == Mode::Window {
-                        app.toggle_mode();
-                    }
-                });
-                return Some(LRESULT(0));
-            }
-            None
-        }
         WM_NCLBUTTONDBLCLK => {
             with_app(|app| {
                 if app.mode == Mode::Window {
@@ -1265,7 +1251,9 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 if in_title {
                     return Some(LRESULT(HTCAPTION as isize));
                 }
-                None
+                // 显式返回 HTCLIENT：不让 DefWindowProc 用自己的 caption 高度
+                // （125% DPI 下比我们的 36px 条更高）去接管双击
+                Some(LRESULT(HTCLIENT as isize))
             })
             .flatten()
         }

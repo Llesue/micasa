@@ -17,7 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
     ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
     IDC_ARROW, MB_ICONERROR, MB_OK, MSG, SW_SHOW, WINDOW_EX_STYLE, WM_COPYDATA,
-    WM_DESTROY, WM_NCCALCSIZE, WNDCLASSW, WINDOW_STYLE, WS_POPUP, WS_THICKFRAME,
+    WM_DESTROY, WM_NCCALCSIZE, WNDCLASSW, WINDOW_STYLE, WS_MAXIMIZEBOX, WS_POPUP,
+    WS_THICKFRAME,
 };
 
 static CLASS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
@@ -58,7 +59,9 @@ pub fn create(fullscreen: bool, rect: RECT) -> Result<HWND> {
     // 不要 WS_CAPTION：否则 DWM 会画最小化/最大化/关闭三颗按钮和一圈边框。
     // 阴影和 resize 命中我们自己处理（WM_NCHITTEST）。
     let _ = fullscreen;
-    let style = WINDOW_STYLE(WS_POPUP.0 | WS_THICKFRAME.0);
+    // WS_MAXIMIZEBOX 是为了让 Aero Snap（拖顶、Win+↑）生效，
+    // 双击标题条由 WM_NCLBUTTONDBLCLK 拦掉，不会走系统最大化。
+    let style = WINDOW_STYLE(WS_POPUP.0 | WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0);
     // WS_EX_NOREDIRECTIONBITMAP：DWM 不再分配重定向表面，交给 DComp
     let ex = WINDOW_EX_STYLE(0x0020_0000);
     unsafe {
