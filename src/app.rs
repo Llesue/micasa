@@ -97,6 +97,8 @@ struct App {
     pin_anchor: (f32, f32),
     zoom_test: bool,
     toggle_at: Option<Instant>,
+    flow: Option<(Instant, u8)>,
+    last_capsule: (f32, f32, f32, f32),
     shot_path: Option<String>,
     shot_done: bool,
     start_in_window: bool,
@@ -178,6 +180,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         pin_anchor: (0.0, 0.0),
         zoom_test: std::env::var_os("MICASA_ZOOMTEST").is_some(),
         toggle_at: None,
+        flow: std::env::var_os("MICASA_FLOW").map(|_| (Instant::now(), 0)),
+        last_capsule: (0.0, 0.0, 0.0, 0.0),
         shot_path: std::env::var("MICASA_SHOT").ok(),
         shot_done: false,
         start_in_window: std::env::var_os("MICASA_WINMODE").is_some(),
@@ -219,6 +223,17 @@ pub fn run(path: PathBuf) -> Result<()> {
 
 fn enter_fullscreen(hwnd: HWND, mon: RECT) {
     crate::window::set_chrome(hwnd, true);
+    unsafe {
+        // 如果窗口当前是最大化状态，先还原：最大化会带 8px 边框偏移，
+        // 直接 SetWindowPos 不会退出该状态，浮层就会贴到屏幕角落。
+        if windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool() {
+            crate::log::line("was maximized -> restore");
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+            );
+        }
+    }
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -581,6 +596,23 @@ impl App {
         }
 
         let layout = self.layout();
+        let cap = (
+            layout.capsule.left,
+            layout.capsule.top,
+            layout.capsule.right,
+            layout.capsule.bottom,
+        );
+        if cap != self.last_capsule {
+            self.last_capsule = cap;
+            log::line(&format!(
+                "capsule l={:.1} t={:.1} r={:.1} b={:.1}  client={:.0}x{:.0} dpi={:.2} mode={}",
+                cap.0, cap.1, cap.2, cap.3,
+                layout.capsule.right + 12.0 * self.dpi,
+                layout.capsule.bottom + 6.0 * self.dpi,
+                self.dpi,
+                if self.mode == Mode::Window { "win" } else { "fs" }
+            ));
+        }
         let a = self.overlay_alpha;
         if a > 0.01 {
             // 顶部渐变遮罩：窗口模式下照片铺满，文字需要底衬
@@ -728,6 +760,30 @@ impl App {
             }
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+
+        if let Some((t0, step)) = self.flow {
+            let el = now.duration_since(t0).as_secs_f32();
+            if step == 0 && el > 1.5 {
+                self.flow = Some((t0, 1));
+                self.toggle_mode();
+            } else if step == 1 && el > 2.5 {
+                self.flow = Some((t0, 2));
+                unsafe {
+                    // 模拟用户把窗口最大化，再切回全屏
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        self.hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE,
+                    );
+                }
+            } else if step == 2 && el > 4.0 {
+                self.flow = None;
+                self.toggle_mode();
+                if let Some(p) = std::env::var_os("MICASA_SHOT2") {
+                    self.shot_path = Some(p.to_string_lossy().to_string());
+                    self.shot_done = false;
+                }
             }
         }
 
