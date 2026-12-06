@@ -66,8 +66,6 @@ struct Loaded {
     bitmap: Bitmap,
     width: u32,
     height: u32,
-    disp_w: f64,
-    disp_h: f64,
     full_side: u32,
     is_preview: bool,
 }
@@ -434,8 +432,6 @@ impl App {
                     bitmap,
                     width: frame.width,
                     height: frame.height,
-                    disp_w: disp.0,
-                    disp_h: disp.1,
                     full_side: frame.full_side,
                     is_preview: frame.preview,
                 });
@@ -1070,23 +1066,27 @@ impl App {
         }
         // 放大后请求更高分辨率的解码
         if (self.zoom_target - self.view.zoom).abs() < 0.01 {
-        if let Some(loaded) = &self.frame {
-            let (vw, vh) = self.client();
-            let want = ((vw.max(vh) as f64) * self.view.zoom * 1.2).min(8192.0) as u32;
-            let decoded = loaded.width.max(loaded.height);
-            // 已经解到原图尺寸就不再请求，否则小图会被反复重解
-            if want <= loaded.full_side
-                && want > decoded * 5 / 4
-                && want > self.requested_side + 256
-            {
-                log::line(&format!(
-                    "refine request want={want} zoom={:.4} target={:.4} decoded={decoded}",
-                    self.view.zoom, self.zoom_target
-                ));
-                self.requested_side = want;
-                self.decoder.refine(self.path.clone(), self.gen, want);
+            if let Some(loaded) = &self.frame {
+                // 预览帧只是占位，不要为它触发精修，否则会和主图解码打架
+                if !loaded.is_preview {
+                    let (vw, vh) = self.client();
+                    let want =
+                        ((vw.max(vh) as f64) * self.view.zoom * 1.2).min(8192.0) as u32;
+                    let decoded = loaded.width.max(loaded.height);
+                    // 已经解到原图尺寸就不再请求，否则小图会被反复重解
+                    if want <= loaded.full_side
+                        && want > decoded * 5 / 4
+                        && want > self.requested_side + 256
+                    {
+                        log::line(&format!(
+                            "refine request want={want} zoom={:.4} target={:.4} decoded={decoded}",
+                            self.view.zoom, self.zoom_target
+                        ));
+                        self.requested_side = want;
+                        self.decoder.refine(self.path.clone(), self.gen, want);
+                    }
+                }
             }
-        }
         }
     }
 

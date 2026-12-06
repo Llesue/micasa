@@ -325,6 +325,56 @@ fn open_decoder(
 }
 
 /// 从解码器的内嵌缩略图生成占位帧。失败返回 None（那就直接等主图）。
+/// 检测并裁掉缩略图里烘焙的黑边（相机常见：4:3 画布 + 3:2 图像）。
+fn crop_bars(buf: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let dark_row = |y: u32| -> bool {
+        (0..w).all(|x| {
+            let i = ((y * w + x) * 4) as usize;
+            buf[i] < 40 && buf[i + 1] < 40 && buf[i + 2] < 40
+        })
+    };
+    let dark_col = |x: u32| -> bool {
+        (0..h).all(|y| {
+            let i = ((y * w + x) * 4) as usize;
+            buf[i] < 40 && buf[i + 1] < 40 && buf[i + 2] < 40
+        })
+    };
+
+    let mut top = 0;
+    while top < h / 2 && dark_row(top) {
+        top += 1;
+    }
+    let mut bottom = h;
+    while bottom > h / 2 && dark_row(bottom - 1) {
+        bottom -= 1;
+    }
+    let mut left = 0;
+    while left < w / 2 && dark_col(left) {
+        left += 1;
+    }
+    let mut right = w;
+    while right > w / 2 && dark_col(right - 1) {
+        right -= 1;
+    }
+
+    let (bw, bh) = (right - left, bottom - top);
+    if bw < w / 3 || bh < h / 3 {
+        // 裁得太狠，说明判断错了，保持原样
+        return (buf.to_vec(), w, h);
+    }
+    if bw == w && bh == h {
+        return (buf.to_vec(), w, h);
+    }
+
+    let mut out = vec![0u8; (bw * bh * 4) as usize];
+    for y in 0..bh {
+        let src = (((top + y) * w + left) * 4) as usize;
+        let dst = (y * bw * 4) as usize;
+        out[dst..dst + (bw * 4) as usize].copy_from_slice(&buf[src..src + (bw * 4) as usize]);
+    }
+    (out, bw, bh)
+}
+
 /// 预览帧太小，直接放大是"大马赛克"。先做两遍盒式模糊再交给 GPU 拉伸。
 fn blur_preview(buf: &mut [u8], w: usize, h: usize, radius: i32) {
     if radius <= 0 || w < 3 || h < 3 {
@@ -423,11 +473,20 @@ fn decode_preview(
         let mut buf = vec![0u8; (stride * th) as usize];
         converter.CopyPixels(std::ptr::null(), stride, &mut buf).ok()?;
 
+        // EXIF 缩略图同样带方向标记，先转正
+        let (buf, ow, oh) = apply_orientation(buf, tw, th, orientation);
+
+        // 相机缩略图常见 4:3 画布 + 3:2 图像 + 黑边
+        let (mut buf, tw, th) = crop_bars(&buf, ow, oh);
+
         // 按宽度取模糊半径：160px 的缩略图模糊 2-3 像素
         let radius = ((tw / 64) as i32).clamp(1, 6);
         blur_preview(&mut buf, tw as usize, th as usize, radius);
 
-        crate::log::line(&format!("preview {}x{} blur={} for {}x{}", tw, th, radius, dw, dh));
+        crate::log::line(&format!(
+            "preview {}x{} (crop {}x{}) blur={} for {}x{}",
+            tw, th, ow, oh, radius, dw, dh
+        ));
         Some(Frame {
             gen,
             refine: false,
@@ -479,6 +538,18 @@ fn decode_one(
             if let Ok(t) = frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>() {
                 let (mut w, mut h) = (tw, th);
                 if t.GetClosestSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
+                    // 如果返回的尺寸比请求大很多（JPEG 只会给 1/1、1/2、1/4、1/8），
+                    // 往下问一档，避免为了接近 2880 而解全尺寸
+                    if w > tw + tw / 2 {
+                        let (mut w2, mut h2) = (tw * 3 / 4, th * 3 / 4);
+                        if t.GetClosestSize(&mut w2, &mut h2).is_ok()
+                            && w2 > 0
+                            && w2 < w
+                        {
+                            w = w2;
+                            h = h2;
+                        }
+                    }
                     let stride = w * 4;
                     let mut buf = vec![0u8; (stride * h) as usize];
                     let fmt = GUID_WICPixelFormat32bppPBGRA;
@@ -525,6 +596,16 @@ fn decode_one(
                 let (mut w, mut h) = (tw, th);
                 let mut fmt = GUID_WICPixelFormat32bppCMYK;
                 if t.GetClosestSize(&mut w, &mut h).is_ok()
+                    && {
+                        if w > tw + tw / 2 {
+                            let (mut w2, mut h2) = (tw * 3 / 4, th * 3 / 4);
+                            if t.GetClosestSize(&mut w2, &mut h2).is_ok() && w2 > 0 && w2 < w {
+                                w = w2;
+                                h = h2;
+                            }
+                        }
+                        true
+                    }
                     && t.GetClosestPixelFormat(&mut fmt).is_ok()
                     && fmt == GUID_WICPixelFormat32bppCMYK
                     && w > 0
