@@ -7,7 +7,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, GetStockObject, MonitorFromWindow, BLACK_BRUSH, HBRUSH, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -44,6 +45,8 @@ pub fn register_class() -> Result<()> {
         lpfnWndProc: Some(wndproc),
         hInstance: hinstance(),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+        // 任何 GDI 擦除都用黑色，避免窗口刚出现时露白
+        hbrBackground: unsafe { HBRUSH(GetStockObject(BLACK_BRUSH).0) },
         lpszClassName: class_name(),
         ..Default::default()
     };

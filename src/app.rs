@@ -265,7 +265,7 @@ pub fn run(path: PathBuf) -> Result<()> {
     APP.with(|slot| *slot.borrow_mut() = Some(app));
 
     enter_fullscreen(hwnd, mon);
-    log::line("window shown");
+    log::line("fullscreen set");
     let acrylic = crate::window::enable_acrylic(hwnd);
     log::line(if acrylic { "acrylic on" } else { "acrylic off" });
     APP.with(|slot| {
@@ -280,6 +280,14 @@ pub fn run(path: PathBuf) -> Result<()> {
             log::line(&format!("startup client {cw}x{ch} dpi={}", app.dpi));
         }
     });
+    // 先把背景帧推上屏幕再显示窗口。窗口一显示 DWM 就会合成 DComp 表面，
+    // 而交换链在第一次 Present 之前是空表面——那就是打开瞬间的白闪。
+    APP.with(|slot| {
+        if let Some(app) = slot.borrow_mut().as_mut() {
+            app.draw();
+        }
+    });
+    log::line("first frame presented");
     crate::window::show(hwnd);
     unsafe {
         timeBeginPeriod(1);
@@ -693,22 +701,26 @@ impl App {
 
     fn draw(&mut self) {
         let (cw, ch) = self.client();
+        let (sw, sh) = self.renderer.size();
+        // 背景按交换链尺寸铺满，而不是 client：窗口刚显示时 GetClientRect
+        // 可能短暂返回错误高度（实测 48px），漏掉的区域会被 DWM 显示成白色。
+        let (fw, fh) = (sw as f32, sh as f32);
         if let Err(_e) = self.renderer.begin() {
             return;
         }
 
         // 全屏：不透明底 + 桌面快照；窗口：亚克力失败时用不透明底
         if self.mode == Mode::Fullscreen || !self.acrylic {
-            self.renderer.fill(rect(0.0, 0.0, cw, ch), BG);
+            self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
         }
         if self.mode == Mode::Fullscreen {
             if let Some(bd) = &self.backdrop {
-                self.renderer.image(bd, rect(0.0, 0.0, cw, ch), 1.0, true);
+                self.renderer.image(bd, rect(0.0, 0.0, fw, fh), 1.0, true);
             }
         }
         // 两种形态统一压暗，避免全屏和窗口的底色不一致
         self.renderer
-            .fill(rect(0.0, 0.0, cw, ch), Color::rgba(0, 0, 0, 0.45));
+            .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.45));
 
         let (ix, iy, iw, ih) =
             self.view
@@ -774,8 +786,8 @@ impl App {
             log::line(&format!(
                 "capsule l={:.1} t={:.1} r={:.1} b={:.1}  client={:.0}x{:.0} dpi={:.2} mode={}",
                 cap.0, cap.1, cap.2, cap.3,
-                layout.capsule.right + 12.0 * self.dpi,
-                layout.capsule.bottom + 6.0 * self.dpi,
+                cw,
+                ch,
                 self.dpi,
                 if self.mode == Mode::Window { "win" } else { "fs" }
             ));

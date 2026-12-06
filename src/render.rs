@@ -176,6 +176,10 @@ impl Renderer {
         }
     }
 
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         if width == 0 || height == 0 || (width == self.width && height == self.height) {
             return Ok(());
