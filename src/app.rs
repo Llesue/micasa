@@ -166,6 +166,13 @@ const HEIC_PROMPT: CodecPrompt = CodecPrompt {
     ],
 };
 
+const HEVC_PROMPT: CodecPrompt = CodecPrompt {
+    title: "需要 HEVC 视频扩展",
+    hint: "HEIF 扩展已装好，还缺 HEVC 解码器",
+    note: "产品 ID 9NMZLZ57R3T7",
+    buttons: &[("安装 HEVC 扩展", "9NMZLZ57R3T7")],
+};
+
 const AVIF_PROMPT: CodecPrompt = CodecPrompt {
     title: "需要 AV1 Video Extension",
     hint: "安装后请重启 micasa，再打开图片",
@@ -177,9 +184,17 @@ fn codec_prompt_for(
     path: &std::path::Path,
     message: &str,
 ) -> Option<&'static CodecPrompt> {
-    if !(message.contains("0x88982F50") || message.contains("0x88982F8B")) {
+    // WIC 缺组件；0xC00D5212 是装了解析器但缺底层 codec（如 HEIF 已装、HEVC 未装）
+    let m = message.to_ascii_uppercase();
+    if !["0X88982F50", "0X88982F8B", "0XC00D5212"]
+        .iter()
+        .any(|code| m.contains(code))
+    {
         return None;
     }
+    // 0xC00D5212：容器解析器在，但底层视频 codec 缺失。
+    // HEIC 走到这里说明 HEIF 扩展已经装了，只差 HEVC。
+    let codec_missing = m.contains("0XC00D5212");
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -187,6 +202,7 @@ fn codec_prompt_for(
         .to_ascii_lowercase();
     match ext.as_str() {
         "webp" => Some(&WEBP_PROMPT),
+        "heic" | "heif" if codec_missing => Some(&HEVC_PROMPT),
         "heic" | "heif" => Some(&HEIC_PROMPT),
         "avif" => Some(&AVIF_PROMPT),
         _ => None,
