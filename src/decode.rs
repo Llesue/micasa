@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
+use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Imaging::{
     IWICBitmapSource, IWICColorContext, IWICImagingFactory, WICBitmapDitherTypeNone,
@@ -136,13 +137,83 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
     }
 }
 
-fn decode_one(
+
+/// 有些编码器（例如微信导出）把 JPEG 组件 ID 写成 0/1/2，
+/// WIC 会因此跳过 YCbCr 转换，画面变暗发绿。这里把 ID 改回 1/2/3。
+fn jpeg_component_ids(buf: &[u8]) -> Option<Vec<u8>> {
+    let mut i = 2usize;
+    while i + 10 < buf.len() {
+        if buf[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let m = buf[i + 1];
+        if m == 0xD8 || m == 0x01 || (0xD0..=0xD7).contains(&m) {
+            i += 2;
+            continue;
+        }
+        if m == 0xDA || m == 0xD9 {
+            return None;
+        }
+        let len = u16::from_be_bytes([buf[i + 2], buf[i + 3]]) as usize;
+        if len < 2 {
+            return None;
+        }
+        if (0xC0..=0xC2).contains(&m) {
+            let n = buf[i + 9] as usize;
+            let base = i + 10;
+            if n == 0 || base + n * 3 > buf.len() {
+                return None;
+            }
+            return Some((0..n).map(|k| buf[base + k * 3]).collect());
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+fn patch_component_ids(buf: &mut [u8]) -> bool {
+    let mut i = 2usize;
+    while i + 10 < buf.len() {
+        if buf[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let m = buf[i + 1];
+        if m == 0xD8 || m == 0x01 || (0xD0..=0xD7).contains(&m) {
+            i += 2;
+            continue;
+        }
+        if m == 0xDA || m == 0xD9 {
+            return false;
+        }
+        let len = u16::from_be_bytes([buf[i + 2], buf[i + 3]]) as usize;
+        if len < 2 {
+            return false;
+        }
+        if (0xC0..=0xC2).contains(&m) {
+            let n = buf[i + 9] as usize;
+            let base = i + 10;
+            let mut changed = false;
+            for k in 0..n {
+                let id = base + k * 3;
+                if id < buf.len() && buf[id] != (k as u8 + 1) {
+                    buf[id] = k as u8 + 1;
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        i += 2 + len;
+    }
+    false
+}
+
+/// 如果组件 ID 不标准，读入整个文件、修正后从内存解码。
+fn open_decoder(
     factory: &IWICImagingFactory,
     path: &std::path::Path,
-    gen: u64,
-    max_side: u32,
-    refine: bool,
-) -> std::result::Result<Frame, String> {
+) -> std::result::Result<(windows::Win32::Graphics::Imaging::IWICBitmapDecoder, Option<windows::Win32::Graphics::Imaging::IWICStream>), String> {
     let wide: Vec<u16> = path
         .as_os_str()
         .to_string_lossy()
@@ -150,16 +221,56 @@ fn decode_one(
         .chain(std::iter::once(0))
         .collect();
 
+    let mut head = [0u8; 4096];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+        .unwrap_or(0);
+
+    let weird = jpeg_component_ids(&head[..n])
+        .map(|ids| ids != (1..=ids.len() as u8).collect::<Vec<_>>())
+        .unwrap_or(false);
+
+    unsafe {
+        if weird {
+            let mut bytes = std::fs::read(path).map_err(|e| format!("读取失败: {e}"))?;
+            patch_component_ids(&mut bytes);
+            crate::log::line("jpeg component ids patched");
+            let stream = factory.CreateStream().map_err(|e| e.to_string())?;
+            stream
+                .InitializeFromMemory(&bytes)
+                .map_err(|e| format!("流初始化失败: {e}"))?;
+            let decoder = factory
+                .CreateDecoderFromStream(
+                    &stream,
+                    std::ptr::null(),
+                    WICDecodeMetadataCacheOnDemand,
+                )
+                .map_err(|e| format!("打开失败: {e}"))?;
+            Ok((decoder, Some(stream)))
+        } else {
+            let decoder = factory
+                .CreateDecoderFromFilename(
+                    windows::core::PCWSTR(wide.as_ptr()),
+                    None,
+                    windows::Win32::Foundation::GENERIC_READ,
+                    WICDecodeMetadataCacheOnDemand,
+                )
+                .map_err(|e| format!("打开失败: {e}"))?;
+            Ok((decoder, None))
+        }
+    }
+}
+
+fn decode_one(
+    factory: &IWICImagingFactory,
+    path: &std::path::Path,
+    gen: u64,
+    max_side: u32,
+    refine: bool,
+) -> std::result::Result<Frame, String> {
     let t_all = std::time::Instant::now();
     unsafe {
-        let decoder = factory
-            .CreateDecoderFromFilename(
-                windows::core::PCWSTR(wide.as_ptr()),
-                None,
-                windows::Win32::Foundation::GENERIC_READ,
-                WICDecodeMetadataCacheOnDemand,
-            )
-            .map_err(|e| format!("打开失败: {e}"))?;
+        let (decoder, _stream) = open_decoder(factory, path)?;
 
         let frame = decoder.GetFrame(0).map_err(|e| format!("读取帧失败: {e}"))?;
         let t_open = t_all.elapsed();
@@ -178,6 +289,51 @@ fn decode_one(
         let tw = ((sw as f64 * scale).round() as u32).max(1);
         let th = ((sh as f64 * scale).round() as u32).max(1);
 
+        let is_cmyk =
+            frame.GetPixelFormat().map(|g| g == GUID_WICPixelFormat32bppCMYK).unwrap_or(false);
+
+        // 非 CMYK：优先让解码器按 DCT 分级直接出目标尺寸，跳过全分辨率 IDCT
+        if !is_cmyk {
+            if let Ok(t) = frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>() {
+                let (mut w, mut h) = (tw, th);
+                if t.GetClosestSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
+                    let stride = w * 4;
+                    let mut buf = vec![0u8; (stride * h) as usize];
+                    let fmt = GUID_WICPixelFormat32bppPBGRA;
+                    if t.CopyPixels(
+                        std::ptr::null(),
+                        w,
+                        h,
+                        &fmt,
+                        windows::Win32::Graphics::Imaging::WICBitmapTransformRotate0,
+                        stride,
+                        &mut buf,
+                    )
+                    .is_ok()
+                    {
+                        crate::log::line(&format!(
+                            "decode src={}x{} orient={} dct={}x{} max={}",
+                            sw, sh, orientation, w, h, max_side
+                        ));
+                        let (buf, dw, dh) = apply_orientation(buf, w, h, orientation);
+                        crate::log::line(&format!(
+                            "timing open={:?} dct total={:?}",
+                            t_open,
+                            t_all.elapsed()
+                        ));
+                        return Ok(Frame {
+                            gen,
+                            refine,
+                            width: dw,
+                            height: dh,
+                            full_side: sw.max(sh),
+                            pixels: buf,
+                        });
+                    }
+                }
+            }
+        }
+
         let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
         scaler
             .Initialize(&frame, tw, th, WICBitmapInterpolationModeHighQualityCubic)
@@ -191,9 +347,6 @@ fn decode_one(
 
         let stride = tw * 4;
         let mut buf = vec![0u8; (stride * th) as usize];
-
-        let is_cmyk =
-            frame.GetPixelFormat().map(|g| g == GUID_WICPixelFormat32bppCMYK).unwrap_or(false);
 
         if is_cmyk {
             match cmyk_to_bgra(factory, &frame, &scaler, tw, th) {
