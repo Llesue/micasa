@@ -13,8 +13,8 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_ADD, VK_CONTROL, VK_ESCAPE,
-    VK_F11, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RIGHT, VK_SUBTRACT,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_ADD, VK_CONTROL, VK_DOWN,
+    VK_ESCAPE, VK_F11, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RIGHT, VK_SUBTRACT, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP,
@@ -1480,6 +1480,16 @@ impl App {
 
     fn show_zoom_hint(&mut self) {
         self.zoom_hint = Some((self.zoom_target, Instant::now()));
+    }
+
+    fn zoom_step(&mut self, factor: f64) {
+        let (vw, vh) = self.content();
+        let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+        self.zoom_anim = None;
+        self.zoom_target = (self.zoom_target * factor).clamp(min_zoom(fit), max_zoom(fit));
+        self.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
+        self.show_zoom_hint();
+        self.invalidate();
     }
 
     fn advance_gif(&mut self, now: Instant) {
@@ -4726,6 +4736,8 @@ fn on_key(app: &mut App, vk: u16) {
         v if v == VK_ESCAPE.0 => app.begin_close(),
         v if v == VK_LEFT.0 => app.navigate(-1),
         v if v == VK_RIGHT.0 => app.navigate(1),
+        v if v == VK_UP.0 => app.zoom_step(1.1),
+        v if v == VK_DOWN.0 => app.zoom_step(1.0 / 1.1),
         v if v == VK_F11.0 => app.toggle_mode(),
         v if v == VK_OEM_PLUS.0 || v == VK_ADD.0 => {
             let (vw, vh) = app.content();
