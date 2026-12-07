@@ -14,7 +14,8 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_ADD, VK_CONTROL, VK_DOWN,
-    VK_ESCAPE, VK_F11, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RIGHT, VK_SUBTRACT, VK_UP,
+    VK_ESCAPE, VK_F1, VK_F11, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RIGHT, VK_SUBTRACT,
+    VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP,
@@ -412,6 +413,9 @@ struct App {
     about_panel: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
     about_link: Option<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F>,
     about_close: Option<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F>,
+    help_open: bool,
+    help_panel: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+    help_close: Option<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F>,
     load_mark: LoadMark,
     animations: bool,
     image_anim: bool,
@@ -614,6 +618,9 @@ pub fn run(path: PathBuf) -> Result<()> {
         about_panel: rect(0.0, 0.0, 0.0, 0.0),
         about_link: None,
         about_close: None,
+        help_open: false,
+        help_panel: rect(0.0, 0.0, 0.0, 0.0),
+        help_close: None,
         load_mark: LoadMark::Idle,
         animations,
         image_anim,
@@ -1326,6 +1333,7 @@ impl App {
         self.gif = None;
         self.codec_prompt = None;
         self.codec_buttons.clear();
+        self.help_open = false;
         self.page = 0;
         self.pages = 1;
         self.appear = 0.0;
@@ -2800,7 +2808,7 @@ impl App {
                     .ok();
                 self.renderer
                     .text(
-                        crate::i18n::t("按 Esc 关闭", "Press Esc to close"),
+                        crate::i18n::t("按 Esc 或 F1 关闭", "Press Esc or F1 to close"),
                         rect(card.left, card.top + 134.0, card_w, 18.0),
                         11.0,
                         Color::rgba(255, 255, 255, 0.42),
@@ -2827,7 +2835,7 @@ impl App {
                     .ok();
                 self.renderer
                     .text(
-                        crate::i18n::t("按 Esc 关闭", "Press Esc to close"),
+                        crate::i18n::t("按 Esc 或 F1 关闭", "Press Esc or F1 to close"),
                         rect(card.left, card.top + 54.0, card_w, 18.0),
                         12.0,
                         Color::rgba(255, 255, 255, 0.45),
@@ -2842,6 +2850,7 @@ impl App {
             .draw(&mut self.renderer, ui_settings, self.dpi, cw, ch);
         self.draw_menu(cw, ch);
         self.draw_about(cw, ch);
+        self.draw_help(cw, ch);
 
         if !self.shot_done {
             if let Some(path) = &self.shot_path {
@@ -2865,7 +2874,7 @@ impl App {
         let w = 220.0 * d;
         let rows_h = 42.0 * d;
         let show_pano = self.pano_available || self.pano_active;
-        let rows_n = if show_pano { 4.0 } else { 3.0 };
+        let rows_n = if show_pano { 5.0 } else { 4.0 };
         let h = rows_h * rows_n + 12.0 * d;
         let x = (layout.capsule.right - w).max(8.0 * d);
         let y = (layout.capsule.bottom + 8.0 * d).min(ch - h - 8.0 * d);
@@ -2880,6 +2889,7 @@ impl App {
         let mut rows: Vec<(&str, u8)> = vec![
             (crate::i18n::t("设置", "Settings"), 0),
             (crate::i18n::t("语言", "Language"), 255),
+            (crate::i18n::t("快捷键帮助", "Keyboard shortcuts"), 8),
             (crate::i18n::t("关于", "About"), 3),
         ];
         if show_pano {
@@ -3074,7 +3084,7 @@ impl App {
         self.renderer
             .text(
                 crate::i18n::t(
-                    crate::i18n::t("按 Esc 关闭", "Press Esc to close"),
+                    crate::i18n::t("按 Esc 或 F1 关闭", "Press Esc or F1 to close"),
                     "Press Esc to close",
                 ),
                 rect(x + pad, y + h - 24.0 * d, w - pad * 2.0, 16.0 * d),
@@ -3105,6 +3115,111 @@ impl App {
         self.invalidate();
     }
 
+    fn draw_help(&mut self, cw: f32, ch: f32) {
+        if !self.help_open {
+            return;
+        }
+        let d = self.dpi;
+        let a = 1.0;
+        self.renderer
+            .fill(rect(0.0, 0.0, cw, ch), Color::rgba(0, 0, 0, 0.55 * a));
+        let w = (760.0 * d).min(cw - 40.0 * d);
+        let h = (500.0 * d).min(ch - 40.0 * d);
+        let x = (cw - w) * 0.5;
+        let y = (ch - h) * 0.5;
+        let panel = rect(x, y, w, h);
+        self.help_panel = panel;
+        self.renderer
+            .fill_round(panel, 14.0 * d, Color::rgba(20, 20, 23, 0.98 * a));
+        self.renderer
+            .stroke_round(panel, 14.0 * d, Color::rgba(255, 255, 255, 0.12 * a), 1.0);
+
+        let pad = 32.0 * d;
+        self.renderer
+            .text(
+                crate::i18n::t("快捷键", "Keyboard shortcuts"),
+                rect(x + pad, y + 24.0 * d, w - pad * 2.0, 28.0 * d),
+                20.0 * d,
+                Color::rgba(255, 255, 255, 0.98 * a),
+                Align::Left,
+            )
+            .ok();
+        self.renderer
+            .text(
+                crate::i18n::t("按 Esc 或 F1 关闭", "Press Esc or F1 to close"),
+                rect(x + pad, y + h - 34.0 * d, w - pad * 2.0, 18.0 * d),
+                10.5 * d,
+                Color::rgba(255, 255, 255, 0.48 * a),
+                Align::Left,
+            )
+            .ok();
+
+        let close = rect(x + w - pad - 30.0 * d, y + 16.0 * d, 30.0 * d, 30.0 * d);
+        let cc = Color::rgba(255, 255, 255, 0.55 * a);
+        let cx = close.left + 15.0 * d;
+        let cy = close.top + 15.0 * d;
+        let e = 5.0 * d;
+        self.renderer.line(cx - e, cy - e, cx + e, cy + e, cc, 1.4 * d);
+        self.renderer.line(cx + e, cy - e, cx - e, cy + e, cc, 1.4 * d);
+        self.help_close = Some(close);
+
+        let rows: [(&str, &str, &str, &str); 14] = [
+            ("← / →", "上一张 / 下一张", "Previous / next", "按住约 2 秒加速"),
+            ("↑ / ↓", "放大 / 缩小", "Zoom in / out", "每次 1.1×"),
+            ("0 / 1", "适应窗口 / 100%", "Fit / 100%", ""),
+            ("滚轮", "缩放 / 翻页", "Zoom / page", "看设置"),
+            ("双击图片", "fit ↔ 100%", "fit ↔ 100%", ""),
+            ("按住 ← / →", "加速切换", "Fast navigation", "2 秒最快"),
+            ("R / Shift+R", "旋转 90°", "Rotate 90°", "写 EXIF"),
+            ("I", "详情面板", "Details", ""),
+            ("M", "圆形放大镜", "Magnifier", "2×/4×/8×"),
+            ("P", "360° 全景", "360° panorama", "2:1 图"),
+            ("Ctrl+P", "打印", "Print", "当前页"),
+            ("F11", "窗口 / 全屏", "Window / fullscreen", ""),
+            ("Esc", "关闭面板 / 退出", "Close / exit", ""),
+            ("Ctrl+I", "反色显示", "Invert colours", "隐藏功能"),
+        ];
+        let col_w = (w - pad * 2.0 - 16.0 * d) * 0.5;
+        let row_h = 38.0 * d;
+        let start_y = y + 80.0 * d;
+        for (i, (key, zh, en, note)) in rows.iter().enumerate() {
+            let col = i / 7;
+            let row = i % 7;
+            let rx = x + pad + col as f32 * (col_w + 16.0 * d);
+            let ry = start_y + row as f32 * row_h;
+            self.renderer
+                .text(
+                    key,
+                    rect(rx, ry, 108.0 * d, 22.0 * d),
+                    13.5 * d,
+                    Color::rgba(255, 255, 255, 1.0 * a),
+                    Align::Left,
+                )
+                .ok();
+            let desc = crate::i18n::t(zh, en);
+            self.renderer
+                .text(
+                    desc,
+                    rect(rx + 114.0 * d, ry, col_w - 114.0 * d, 22.0 * d),
+                    13.0 * d,
+                    Color::rgba(255, 255, 255, 0.84 * a),
+                    Align::Left,
+                )
+                .ok();
+            if !note.is_empty() {
+                self.renderer
+                    .text(
+                        note,
+                        rect(rx, ry + 19.0 * d, col_w, 16.0 * d),
+                        10.0 * d,
+                        Color::rgba(255, 255, 255, 0.55 * a),
+                        Align::Left,
+                    )
+                    .ok();
+            }
+        }
+    }
+
     fn menu_click(&mut self, x: f32, y: f32) {
         let hit = self
             .menu_rects
@@ -3125,6 +3240,11 @@ impl App {
             Some(7) => {
                 self.menu_open = false;
                 self.toggle_panorama();
+            }
+            Some(8) => {
+                self.menu_open = false;
+                self.help_open = true;
+                self.last_input = Instant::now();
             }
             _ => {
                 if !rect_contains(self.menu_panel, x, y) {
@@ -4247,7 +4367,10 @@ impl App {
             Some(t) => self.last_input.elapsed() > t,
             None => false,
         };
-        let modal = self.settings_ui.is_active() || self.menu_open || self.about_open;
+        let modal = self.settings_ui.is_active()
+            || self.menu_open
+            || self.about_open
+            || self.help_open;
         let target = if modal {
             1.0
         } else if self.pinned_hidden || idle {
@@ -4269,6 +4392,7 @@ impl App {
             && !self.settings_ui.is_active()
             && !self.menu_open
             && !self.about_open
+            && !self.help_open
         {
             unsafe {
                 ShowCursor(false);
@@ -4348,6 +4472,23 @@ impl App {
                     .about_close
                     .map(|r| rect_contains(r, x, y))
                     .unwrap_or(false);
+            let cur = if hand {
+                windows::Win32::UI::WindowsAndMessaging::IDC_HAND
+            } else {
+                windows::Win32::UI::WindowsAndMessaging::IDC_ARROW
+            };
+            unsafe {
+                if let Ok(h) = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, cur) {
+                    SetCursor(Some(h));
+                }
+            }
+            return;
+        }
+        if self.help_open {
+            let hand = self
+                .help_close
+                .map(|r| rect_contains(r, x, y))
+                .unwrap_or(false);
             let cur = if hand {
                 windows::Win32::UI::WindowsAndMessaging::IDC_HAND
             } else {
@@ -4591,6 +4732,12 @@ impl App {
             self.modal_click_swallow = true;
             return;
         }
+        if self.help_open {
+            self.help_open = false;
+            self.modal_click_swallow = true;
+            self.invalidate();
+            return;
+        }
         if self.settings_ui.open {
             let action = self.settings_ui.on_down(x, y, &mut self.settings);
             self.modal_click_swallow = true;
@@ -4805,7 +4952,7 @@ impl App {
     }
 
     fn on_double_click(&mut self, x: f32, y: f32) {
-        if self.settings_ui.open {
+        if self.settings_ui.open || self.help_open {
             return;
         }
         if self.details_open && self.title_drag.is_none() {
@@ -5404,6 +5551,19 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
                 let _ = InvalidateRect(Some(app.hwnd), None, false);
             }
         }
+        return;
+    }
+    if app.help_open {
+        if vk == VK_ESCAPE.0 || vk == VK_F1.0 {
+            app.help_open = false;
+            app.invalidate();
+        }
+        return;
+    }
+    if vk == VK_F1.0 {
+        app.help_open = true;
+        app.last_input = Instant::now();
+        app.invalidate();
         return;
     }
     if vk == 0x4D {

@@ -111,12 +111,13 @@ You can also drag an image onto the window or the exe.
 | Ctrl+P | Print the current image / page |
 | 0 / 1 | Fit / 100% |
 | I | Toggle the details panel |
+| F1 | Open / close keyboard shortcuts |
 | F11 | Window / fullscreen |
 | Esc | Close menus / panels layer by layer, then the app |
 
 ### Settings
 
-Click the three-dot menu in the top-right: **Settings / Language (中文 / English) / About**; printing is in the capsule. Changes apply immediately.
+Click the three-dot menu in the top-right: **Settings / Keyboard shortcuts / Language (中文 / English) / About**; printing is in the capsule. Changes apply immediately.
 
 | Setting | Options |
 |---|---|

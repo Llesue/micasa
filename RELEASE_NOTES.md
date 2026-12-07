@@ -11,7 +11,8 @@
 - **上下键缩放**：↑ 放大、↓ 缩小，每次 1.1×，以视口中心为锚点。
 - **圆形放大镜**：`M` 开关，跟随鼠标，圆形裁剪、描边和十字准星；2× / 4× / 8× 用滚轮切换；不重解整图。
 - **背景模式**：亚克力（默认）/ Mica / Mica Alt / 带色亚克力 / 当前图片模糊。Win10 不支持 Mica 时自动回退亚克力。
-- **打印按钮移到胶囊**：菜单恢复为设置 / 语言 / 关于；`Ctrl+P` 保留。
+- **打印按钮移到胶囊**：菜单恢复为设置 / 快捷键帮助 / 语言 / 关于；`Ctrl+P` 保留。
+- **快捷键帮助**：三点菜单或 `F1` 打开，列出导航、缩放、全景、放大镜、打印等快捷键。
 - **隐藏快捷键 `Ctrl+I`**：当前图片反色，再按恢复；切图自动恢复正常。
 - **底片条缩略图优化**：优先使用内嵌缩略图；请求从当前项向两侧扩散；滚动时不堆积旧请求。冷文件夹 12 张缩略图 0.4 秒内出现。
 - **目录缓存与首帧**：大文件夹首次打开先显示当前图，目录后台扫描；再次打开命中本地列表缓存。2951 个文件的目录扫描约 10–35 ms。
@@ -45,7 +46,8 @@ A beta that rounds out the viewing experience.
 - **Up / Down zoom:** 1.1× per step, anchored at the viewport centre.
 - **Circular magnifier:** `M` toggles a mouse-following loupe with a circular clip, border and crosshair; wheel switches 2× / 4× / 8× without re-decoding the full image.
 - **Background modes:** Acrylic (default) / Mica / Mica Alt / tinted acrylic / blurred current image. Mica falls back to Acrylic on Windows 10.
-- **Print moved into the capsule:** the menu is Settings / Language / About again; `Ctrl+P` remains.
+- **Print moved into the capsule:** the menu is Settings / Keyboard shortcuts / Language / About again; `Ctrl+P` remains.
+- **Keyboard shortcut help:** open it from the three-dot menu or `F1`.
 - **Hidden `Ctrl+I`:** inverts the current image; press again to restore; switching images resets it.
 - **Filmstrip thumbnail improvements:** embedded thumbnails are used first; requests spread from the current item; scrolling no longer queues stale work. A cold 12-image folder fills in under 0.4 s.
 - **Folder cache and first frame:** large folders show the current image first and scan in the background; reopening hits the local list cache. A 2951-file folder scans in about 10–35 ms.
