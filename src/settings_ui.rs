@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use crate::i18n::t;
 use crate::render::{rect, Align, Color, Renderer};
 use crate::settings::{
-    AlphaBg, BackgroundMode, FullscreenBg, ImageAnim, OpenZoom, OverlayIdle, Settings, WheelMode,
+    AlphaBg, BackgroundMode, ImageAnim, OpenZoom, OverlayIdle, Settings, TintColor, WheelMode,
     FORMAT_GROUPS,
 };
 
@@ -189,9 +189,14 @@ impl SettingsUi {
         let header_h = 54.0 * d;
         let footer_h = 58.0 * d;
         let formats_rows = FORMAT_GROUPS.len().div_ceil(3) as f32;
+        let tint_row = if s.background == BackgroundMode::TintedAcrylic {
+            1.0
+        } else {
+            0.0
+        };
         let content_h = 10.0 * d
             + sec_h
-            + 4.0 * row_h
+            + (3.0 + tint_row) * row_h
             + gap
             + sec_h
             + 6.0 * row_h
@@ -301,8 +306,9 @@ impl SettingsUi {
                 t("亚克力", "Acrylic"),
                 "Mica",
                 "Mica Alt",
-                t("带色亚克力", "Tinted acrylic"),
-                t("图片模糊", "Image blur"),
+                t("带色", "Tint"),
+                t("图片模糊", "Blur"),
+                t("纯黑", "Black"),
             ],
             match s.background {
                 BackgroundMode::Acrylic => 0,
@@ -310,20 +316,35 @@ impl SettingsUi {
                 BackgroundMode::MicaAlt => 2,
                 BackgroundMode::TintedAcrylic => 3,
                 BackgroundMode::ImageBlur => 4,
+                BackgroundMode::Black => 5,
             },
             9, left, right, cy, row_h, d, a,
         );
         cy += row_h;
-        self.row_segment(
-            r, t("全屏背景", "Fullscreen backdrop"),
-            &[t("桌面模糊", "Blurred desktop"), t("纯黑", "Black")],
-            match s.fs_bg {
-                FullscreenBg::Backdrop => 0,
-                FullscreenBg::Black => 1,
-            },
-            2, left, right, cy, row_h, d, a,
-        );
-        cy += row_h + gap;
+        if s.background == BackgroundMode::TintedAcrylic {
+            self.row_segment(
+                r, t("颜色", "Colour"),
+                &[
+                    t("自动", "Auto"),
+                    t("蓝", "Blue"),
+                    t("紫", "Purple"),
+                    t("绿", "Green"),
+                    t("橙", "Orange"),
+                    t("粉", "Pink"),
+                ],
+                match s.tint {
+                    TintColor::Auto => 0,
+                    TintColor::Blue => 1,
+                    TintColor::Purple => 2,
+                    TintColor::Green => 3,
+                    TintColor::Orange => 4,
+                    TintColor::Pink => 5,
+                },
+                10, left, right, cy, row_h, d, a,
+            );
+            cy += row_h;
+        }
+        cy += gap;
 
         self.section(r, t("交互", "Interaction"), left, right, cy, d, a);
         cy += sec_h;
@@ -883,9 +904,6 @@ fn set_segment(s: &mut Settings, slot: usize, opt: usize) {
         1 => {
             s.image_anim = [ImageAnim::System, ImageAnim::On, ImageAnim::Off][opt];
         }
-        2 => {
-            s.fs_bg = [FullscreenBg::Backdrop, FullscreenBg::Black][opt];
-        }
         3 => {
             s.overlay_idle =
                 [OverlayIdle::S1, OverlayIdle::S2_5, OverlayIdle::S5, OverlayIdle::Never][opt];
@@ -903,6 +921,17 @@ fn set_segment(s: &mut Settings, slot: usize, opt: usize) {
                 BackgroundMode::MicaAlt,
                 BackgroundMode::TintedAcrylic,
                 BackgroundMode::ImageBlur,
+                BackgroundMode::Black,
+            ][opt];
+        }
+        10 => {
+            s.tint = [
+                TintColor::Auto,
+                TintColor::Blue,
+                TintColor::Purple,
+                TintColor::Green,
+                TintColor::Orange,
+                TintColor::Pink,
             ][opt];
         }
         _ => {}

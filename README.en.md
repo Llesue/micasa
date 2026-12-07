@@ -35,7 +35,7 @@ The name is Spanish **mi casa** ("my home"). Photos should live in your folders,
 - **Rotation:** writes only EXIF orientation; already-decoded images rotate in memory, so huge files do not wait for a re-decode; rotate buttons hide when unsupported.
 - **Printing:** Ctrl+P or the print button in the capsule, single image/current page, system print dialog, A4/Letter/PDF, aspect-fit and centred.
 - **Circular magnifier:** `M` toggles a mouse-following loupe at 2× / 4× / 8× without re-decoding the full image.
-- **Background modes:** Acrylic / Mica / Mica Alt / tinted acrylic / blurred current image; Acrylic by default.
+- **Background modes:** Acrylic / Mica / Mica Alt / tinted acrylic / blurred current image / Black; Acrylic by default. Window and fullscreen use the same mode.
 - **GIF / APNG animation:** plays automatically, pauses when unfocused/minimized, honours loop counts, and keeps playing after zoom.
 - **Multi-page TIFF:** use the arrow keys to turn pages.
 - **SVG / SVGZ:** built-in lightweight renderer for path / rect / circle / ellipse / line / polyline / polygon, viewBox, transform, opacity and simple CSS.
@@ -123,7 +123,8 @@ Click the three-dot menu in the top-right: **Settings / Keyboard shortcuts / Lan
 |---|---|
 | Transparent background | None / light checker / dark checker / solid black / solid white |
 | Image animations | Follow system / on / off |
-| Background | Acrylic / Mica / Mica Alt / tinted acrylic / blurred image; Acrylic by default |
+| Background | Acrylic / Mica / Mica Alt / tinted acrylic / blurred image / Black; Acrylic by default |
+| Tinted acrylic colour | Auto (dominant image colour) / Blue / Purple / Green / Orange / Pink |
 | Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / RAW preview; WebP animation / HEIC / AVIF need system extensions; RAW is off by default |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
 | Wheel action | Zoom / paging |
@@ -131,7 +132,6 @@ Click the three-dot menu in the top-right: **Settings / Keyboard shortcuts / Lan
 | Always show navigation bar | On / off |
 | Details open by default | Open the panel on launch |
 | Zoom on open | Smart / fit / 100% |
-| Fullscreen background | Blurred desktop / solid black |
 
 Settings are stored in `%APPDATA%\micasa\settings.ini`; portable mode uses `micasa.ini` next to the exe.
 
@@ -221,7 +221,7 @@ fit:  about 90–100 MB (base only, no full-image re-decode)
 ### Rendering details
 
 - Per-monitor DPI V2; multi-monitor fullscreen; window position/size/maximized state restored when leaving fullscreen.
-- Fullscreen background: desktop snapshot, downscale to 1/8, three CPU box-blur passes (under 1 ms), then D2D upscaling.
+- Background: DWM materials in a window and a desktop snapshot in fullscreen; image blur is downscaled to 48 px on the long side and scaled proportionally.
 - Transparent images: checkerboard drawn by a GPU bitmap brush.
 - Closing the window calls `TerminateProcess` directly to avoid hangs in D3D/DComp/DLL detach.
 

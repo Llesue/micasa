@@ -36,7 +36,7 @@ use crate::files;
 use crate::log;
 use crate::render::{rect, Align, Bitmap, Color, Renderer, BG};
 use crate::scan::{ScanResult, Scanner, WM_SCAN_READY};
-use crate::settings::{AlphaBg, BackgroundMode, FullscreenBg, OpenZoom, Settings, WheelMode};
+use crate::settings::{AlphaBg, BackgroundMode, OpenZoom, Settings, WheelMode};
 use crate::settings_ui::{Action as SettingsAction, SettingsUi};
 use crate::thumbs::{ThumbWorker, WM_THUMB_READY};
 use crate::view::View;
@@ -383,6 +383,7 @@ struct App {
     pressed_button: Option<u8>,
     system_bg: bool,
     bg_blur: Option<Bitmap>,
+    bg_blur_dims: (u32, u32),
     bg_tint: Option<(u8, u8, u8)>,
     prev: Option<Loaded>,
     transition: f32,
@@ -588,6 +589,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         pressed_button: None,
         system_bg: false,
         bg_blur: None,
+        bg_blur_dims: (0, 0),
         bg_tint: None,
         prev: None,
         transition: 1.0,
@@ -827,7 +829,7 @@ impl App {
         {
             return;
         }
-        let max = 96u32;
+        let max = 48u32;
         let scale = (max as f64 / w.max(h) as f64).min(1.0);
         let bw = ((w as f64 * scale).round() as u32).max(1);
         let bh = ((h as f64 * scale).round() as u32).max(1);
@@ -864,6 +866,7 @@ impl App {
         if mode == BackgroundMode::ImageBlur {
             if let Ok(bmp) = self.renderer.upload(bw, bh, &buf) {
                 self.bg_blur = Some(bmp);
+                self.bg_blur_dims = (bw, bh);
             }
         }
     }
@@ -1299,7 +1302,15 @@ impl App {
 
     fn open_current(&mut self) {
         self.gen += 1;
-        self.frame = None;
+        // 翻页时保留上一帧，避免解码跟不上时整张图消失。
+        if let Some(frame) = self.frame.take() {
+            self.prev = Some(frame);
+            self.prev_refine = true;
+            self.transition = 1.0;
+            self.appear = 1.0;
+        } else {
+            self.appear = 0.0;
+        }
         self.crop = None;
         self.crop_pending = false;
         self.crop_failed = false;
@@ -1308,6 +1319,7 @@ impl App {
         self.rot_anim = None;
         self.inverted = false;
         self.bg_blur = None;
+        self.bg_blur_dims = (0, 0);
         self.bg_tint = None;
         self.loupe_active = false;
         self.loupe_view = None;
@@ -1336,7 +1348,6 @@ impl App {
         self.help_open = false;
         self.page = 0;
         self.pages = 1;
-        self.appear = 0.0;
         self.last_input = Instant::now();
         self.overlay_alpha = 1.0;
         log::line(&format!(
@@ -1401,6 +1412,12 @@ impl App {
         self.page = frame.page;
         self.pages = frame.pages.max(1);
         let anim = frame.anim.take();
+        // 长按连翻时，预览帧只有 192×90，铺满屏幕就是一团糊；
+        // 保留上一张清晰的图，等主图到达再替换。
+        if frame.preview && self.nav_hold.is_some() && self.prev.is_some() {
+            log::line("skip preview during nav hold");
+            return;
+        }
         // 预览帧只是占位，主图/精修帧才算加载完成
         let settles_load = !frame.preview && !frame.refine;
         let first = self.frame.is_none();
@@ -2322,6 +2339,77 @@ impl App {
         true
     }
 
+    fn draw_background(&mut self, fw: f32, fh: f32) {
+        let mode = self.settings.background;
+        match mode {
+            BackgroundMode::Black => {
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgb(6, 6, 8));
+                return;
+            }
+            BackgroundMode::ImageBlur => {
+                self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
+                if let Some(bd) = &self.bg_blur {
+                    let (bw, bh) = self.bg_blur_dims;
+                    if bw > 0 && bh > 0 {
+                        let dst = cover_rect(fw, fh, bw as f32, bh as f32);
+                        self.renderer.image(bd, dst, 1.0, false);
+                    }
+                }
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.34));
+                return;
+            }
+            _ => {}
+        }
+
+        // 窗口和全屏都优先用 DWM 材质；系统材质不可用时才退回桌面快照。
+        if !self.system_bg {
+            self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
+            if let Some(bd) = &self.backdrop {
+                let alpha = match mode {
+                    BackgroundMode::Acrylic => 0.92,
+                    BackgroundMode::Mica => 0.36,
+                    BackgroundMode::MicaAlt => 0.46,
+                    BackgroundMode::TintedAcrylic => 0.60,
+                    _ => 0.92,
+                };
+                self.renderer
+                    .image(bd, rect(0.0, 0.0, fw, fh), alpha, true);
+            }
+        }
+
+        match mode {
+            BackgroundMode::Acrylic => {
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.16));
+            }
+            BackgroundMode::Mica => {
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(235, 219, 199, 0.14));
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.38));
+            }
+            BackgroundMode::MicaAlt => {
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(168, 189, 230, 0.14));
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.30));
+            }
+            BackgroundMode::TintedAcrylic => {
+                if let Some((r, g, b)) = self.settings.tint.rgb().or(self.bg_tint) {
+                    self.renderer.fill(
+                        rect(0.0, 0.0, fw, fh),
+                        Color::rgba(r, g, b, 0.42),
+                    );
+                }
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.12));
+            }
+            _ => {}
+        }
+    }
+
     fn draw(&mut self) {
         let (cw, ch) = self.client();
         let (vw, vh) = self.content();
@@ -2336,6 +2424,7 @@ impl App {
                 self.pano_pitch,
                 self.pano_fov,
                 (vw / vh.max(1.0)).max(0.1),
+                vw,
             );
         if !pano_begun {
             if let Err(_e) = self.renderer.begin() {
@@ -2344,49 +2433,7 @@ impl App {
         }
 
         if !pano_begun {
-        if self.mode == Mode::Fullscreen {
-            if self.settings.background == BackgroundMode::ImageBlur {
-                self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
-                if let Some(bd) = &self.bg_blur {
-                    self.renderer.image(bd, rect(0.0, 0.0, fw, fh), 1.0, false);
-                }
-                self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.45));
-            } else if self.settings.fs_bg == FullscreenBg::Backdrop {
-                self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
-                if let Some(bd) = &self.backdrop {
-                    self.renderer.image(bd, rect(0.0, 0.0, fw, fh), 1.0, true);
-                }
-                // 压暗，避免全屏和窗口的底色不一致
-                self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.45));
-            } else {
-                self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgb(0, 0, 0));
-            }
-        } else {
-            if self.settings.background == BackgroundMode::ImageBlur {
-                self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
-                if let Some(bd) = &self.bg_blur {
-                    self.renderer.image(bd, rect(0.0, 0.0, fw, fh), 1.0, false);
-                }
-                self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.45));
-            } else {
-                if !self.system_bg {
-                    self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
-                }
-                if self.settings.background == BackgroundMode::TintedAcrylic {
-                    if let Some((r, g, b)) = self.bg_tint {
-                        self.renderer.fill(
-                            rect(0.0, 0.0, fw, fh),
-                            Color::rgba(r, g, b, 0.18),
-                        );
-                    }
-                }
-                self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.45));
-            }
+            self.draw_background(fw, fh);
         }
 
         let (ix, iy, iw, ih) =
@@ -2497,7 +2544,6 @@ impl App {
         }
         if rot_angle.is_some() {
             self.renderer.reset_transform();
-        }
         }
 
         self.draw_loupe(vw, vh);
@@ -4185,7 +4231,7 @@ impl App {
             }
         }
 
-        if self.prev.is_some() {
+        if self.prev.is_some() && self.frame.is_some() {
             self.transition = (self.transition + dt / self.transition_dur).min(1.0);
             if self.transition >= 1.0 {
                 self.prev = None;
@@ -5602,9 +5648,6 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
         }
     }
     if vk == 0x49 {
-        if app.pano_active {
-            return;
-        }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0
             || (unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
         if ctrl {
@@ -5713,6 +5756,16 @@ fn post_nc_click(hwnd: HWND) {
         use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
         let _ = PostMessageW(Some(hwnd), WM_LBUTTONDBLCLK, WPARAM(0), LPARAM(lp));
     }
+}
+
+fn cover_rect(fw: f32, fh: f32, iw: f32, ih: f32) -> windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+    if iw <= 0.0 || ih <= 0.0 {
+        return rect(0.0, 0.0, fw, fh);
+    }
+    let scale = (fw / iw).max(fh / ih);
+    let w = iw * scale;
+    let h = ih * scale;
+    rect((fw - w) * 0.5, (fh - h) * 0.5, w, h)
 }
 
 fn mouse_xy(l: LPARAM) -> (f32, f32) {

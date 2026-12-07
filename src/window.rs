@@ -420,7 +420,7 @@ pub fn set_backdrop(hwnd: HWND, mode: crate::settings::BackgroundMode) -> bool {
             BackgroundMode::MicaAlt => 4,     // DWMSBT_TABBEDWINDOW
             BackgroundMode::Acrylic
             | BackgroundMode::TintedAcrylic => 3, // DWMSBT_TRANSIENTWINDOW
-            BackgroundMode::ImageBlur => 1,   // DWMSBT_NONE
+            BackgroundMode::ImageBlur | BackgroundMode::Black => 1, // DWMSBT_NONE
         };
         if DwmSetWindowAttribute(
             hwnd,
@@ -430,11 +430,11 @@ pub fn set_backdrop(hwnd: HWND, mode: crate::settings::BackgroundMode) -> bool {
         )
         .is_ok()
         {
-            return !matches!(mode, BackgroundMode::ImageBlur);
+            return !matches!(mode, BackgroundMode::ImageBlur | BackgroundMode::Black);
         }
 
         // Win10 1809+：没有 Mica，统一回退到亚克力
-        if matches!(mode, BackgroundMode::ImageBlur) {
+        if matches!(mode, BackgroundMode::ImageBlur | BackgroundMode::Black) {
             let _ = set_accent(hwnd, 0);
             return false;
         }

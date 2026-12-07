@@ -51,9 +51,26 @@ pub enum OpenZoom {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum FullscreenBg {
-    Backdrop,
-    Black,
+pub enum TintColor {
+    Auto,
+    Blue,
+    Purple,
+    Green,
+    Orange,
+    Pink,
+}
+
+impl TintColor {
+    pub fn rgb(self) -> Option<(u8, u8, u8)> {
+        match self {
+            TintColor::Auto => None,
+            TintColor::Blue => Some((58, 120, 255)),
+            TintColor::Purple => Some((146, 92, 255)),
+            TintColor::Green => Some((52, 190, 138)),
+            TintColor::Orange => Some((255, 148, 72)),
+            TintColor::Pink => Some((255, 94, 154)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,6 +80,7 @@ pub enum BackgroundMode {
     MicaAlt,
     TintedAcrylic,
     ImageBlur,
+    Black,
 }
 
 pub struct FormatGroup {
@@ -107,8 +125,8 @@ pub struct Settings {
     pub nav_bar: bool,
     pub details_default: bool,
     pub open_zoom: OpenZoom,
-    pub fs_bg: FullscreenBg,
     pub background: BackgroundMode,
+    pub tint: TintColor,
 }
 
 impl Default for Settings {
@@ -124,8 +142,8 @@ impl Default for Settings {
             nav_bar: false,
             details_default: false,
             open_zoom: OpenZoom::Smart,
-            fs_bg: FullscreenBg::Backdrop,
             background: BackgroundMode::Acrylic,
+            tint: TintColor::Auto,
         }
     }
 }
@@ -160,6 +178,7 @@ impl Settings {
             return s;
         };
         let mut version = 0u32;
+        let mut legacy_fs_black = false;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -232,7 +251,7 @@ impl Settings {
                     };
                 }
                 "fs_bg" => {
-                    s.fs_bg = if value == "black" { FullscreenBg::Black } else { FullscreenBg::Backdrop };
+                    legacy_fs_black = value == "black";
                 }
                 "background" => {
                     s.background = match value {
@@ -240,7 +259,18 @@ impl Settings {
                         "mica_alt" => BackgroundMode::MicaAlt,
                         "tinted_acrylic" => BackgroundMode::TintedAcrylic,
                         "image_blur" => BackgroundMode::ImageBlur,
+                        "black" => BackgroundMode::Black,
                         _ => BackgroundMode::Acrylic,
+                    };
+                }
+                "tint" => {
+                    s.tint = match value {
+                        "blue" => TintColor::Blue,
+                        "purple" => TintColor::Purple,
+                        "green" => TintColor::Green,
+                        "orange" => TintColor::Orange,
+                        "pink" => TintColor::Pink,
+                        _ => TintColor::Auto,
                     };
                 }
                 _ => {}
@@ -302,6 +332,14 @@ impl Settings {
             }
             migrated = true;
         }
+        if version < 9 {
+            // v9：合并“全屏背景”到统一背景模式；旧的纯黑全屏迁移为纯黑背景
+            if legacy_fs_black {
+                s.background = BackgroundMode::Black;
+                crate::log::line("settings migrate: fullscreen black -> background black");
+            }
+            migrated = true;
+        }
         crate::i18n::set(s.lang);
         if migrated {
             s.save();
@@ -315,7 +353,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=8\n");
+        let mut out = String::from("# micasa settings\nversion=9\n");
         out.push_str(&format!("lang={}\n", match self.lang {
             crate::i18n::Lang::Zh => "zh",
             crate::i18n::Lang::En => "en",
@@ -360,16 +398,21 @@ impl Settings {
             OpenZoom::Fit => "fit",
             OpenZoom::Actual => "actual",
         }));
-        out.push_str(&format!("fs_bg={}\n", match self.fs_bg {
-            FullscreenBg::Backdrop => "backdrop",
-            FullscreenBg::Black => "black",
-        }));
         out.push_str(&format!("background={}\n", match self.background {
             BackgroundMode::Acrylic => "acrylic",
             BackgroundMode::Mica => "mica",
             BackgroundMode::MicaAlt => "mica_alt",
             BackgroundMode::TintedAcrylic => "tinted_acrylic",
             BackgroundMode::ImageBlur => "image_blur",
+            BackgroundMode::Black => "black",
+        }));
+        out.push_str(&format!("tint={}\n", match self.tint {
+            TintColor::Auto => "auto",
+            TintColor::Blue => "blue",
+            TintColor::Purple => "purple",
+            TintColor::Green => "green",
+            TintColor::Orange => "orange",
+            TintColor::Pink => "pink",
         }));
         if let Err(e) = std::fs::write(&path, out) {
             crate::log::line(&format!("settings save failed: {e}"));

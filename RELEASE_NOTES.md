@@ -4,13 +4,14 @@
 
 ## 本次新增
 
+- **交互修正**：全景详情面板打开时取景中心同步左移；长按方向键连翻时保留上一张清晰图，不再整张消失；背景模式合并纯黑并统一窗口/全屏效果。
 - **360° 全景浏览**：2:1 equirectangular 图自动进入，窗口/全屏都支持；鼠标拖动转向，滚轮调 FOV，`0` 复位，`P` / `Esc` 退出；右上角显示 360°，双击在 75° 与 35° FOV 之间切换。全景纹理按 4096 长边单独解码。
 - **常见 RAW 预览**：CR2 / CR3 / NEF / NRW / ARW / SR2 / SRF / RAF / DNG / ORF / RW2 / RWL / PEF / SRW 统一按内嵌 JPEG 预览支持，只读预览、不做完整 RAW 解码；默认不在目录里跟踪，可在设置里勾选“RAW 预览”。
 - **RAW 预览不提供旋转**：胶囊里的旋转按钮在 RAW 上隐藏，避免写坏容器。
 - **长按方向键加速**：第一次立即切一张，之后逐渐加快，约 2 秒达到最快；切换动画同步缩短，2 秒后直接瞬时切换。松开、失焦、菜单或到边界都会停止。
 - **上下键缩放**：↑ 放大、↓ 缩小，每次 1.1×，以视口中心为锚点。
 - **圆形放大镜**：`M` 开关，跟随鼠标，圆形裁剪、描边和十字准星；2× / 4× / 8× 用滚轮切换；不重解整图。
-- **背景模式**：亚克力（默认）/ Mica / Mica Alt / 带色亚克力 / 当前图片模糊。Win10 不支持 Mica 时自动回退亚克力。
+- **背景模式**：亚克力（默认）/ Mica / Mica Alt / 带色亚克力 / 当前图片模糊 / 纯黑。窗口和全屏使用同一套背景；带色亚克力可选自动、蓝、紫、绿、橙、粉；图片模糊加大并按比例铺满，不再拉伸。Win10 不支持 Mica 时自动回退亚克力。
 - **打印按钮移到胶囊**：菜单恢复为设置 / 快捷键帮助 / 语言 / 关于；`Ctrl+P` 保留。
 - **快捷键帮助**：三点菜单或 `F1` 打开，列出导航、缩放、全景、放大镜、打印等快捷键。
 - **隐藏快捷键 `Ctrl+I`**：当前图片反色，再按恢复；切图自动恢复正常。
@@ -39,13 +40,14 @@ A beta that rounds out the viewing experience.
 
 ## New
 
+- **Interaction fixes:** the panorama centre shifts with the details panel; holding an arrow key keeps the last sharp image visible instead of blanking; background modes include Black and apply consistently in window and fullscreen.
 - **360° panorama:** 2:1 equirectangular images enter the sphere automatically in window or fullscreen; drag to look around, wheel to change FOV, `0` to reset, `P` / `Esc` to exit, with a 360° badge in the top-right and double-click toggling 75° / 35° FOV. The panorama texture is decoded separately at 4096 long side.
 - **Common RAW previews:** CR2 / CR3 / NEF / NRW / ARW / SR2 / SRF / RAF / DNG / ORF / RW2 / RWL / PEF / SRW show the embedded JPEG preview only; no full RAW decoding. RAW files are not tracked in folders by default; enable “RAW preview” in Settings.
 - **No rotation for RAW previews:** rotate buttons are hidden for RAW to avoid writing into the container.
 - **Hold arrow keys to accelerate:** the first press switches immediately, then speed ramps up and peaks around 2 seconds; the transition shortens and becomes instantaneous. Release, focus loss, menus or folder edges stop it.
 - **Up / Down zoom:** 1.1× per step, anchored at the viewport centre.
 - **Circular magnifier:** `M` toggles a mouse-following loupe with a circular clip, border and crosshair; wheel switches 2× / 4× / 8× without re-decoding the full image.
-- **Background modes:** Acrylic (default) / Mica / Mica Alt / tinted acrylic / blurred current image. Mica falls back to Acrylic on Windows 10.
+- **Background modes:** Acrylic (default) / Mica / Mica Alt / tinted acrylic / blurred current image / Black. Window and fullscreen share the same background; tinted acrylic offers Auto, Blue, Purple, Green, Orange and Pink; image blur is stronger and scaled proportionally instead of stretched. Mica falls back to Acrylic on Windows 10.
 - **Print moved into the capsule:** the menu is Settings / Keyboard shortcuts / Language / About again; `Ctrl+P` remains.
 - **Keyboard shortcut help:** open it from the three-dot menu or `F1`.
 - **Hidden `Ctrl+I`:** inverts the current image; press again to restore; switching images resets it.

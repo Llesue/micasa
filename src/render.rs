@@ -734,6 +734,7 @@ float4 ps_main(VSOut i) : SV_Target {
         pitch: f32,
         fov: f32,
         aspect: f32,
+        viewport_w: f32,
     ) -> bool {
         if !self.ensure_pano() {
             return false;
@@ -766,7 +767,7 @@ float4 ps_main(VSOut i) : SV_Target {
             let vp = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
-                Width: self.width as f32,
+                Width: viewport_w.clamp(1.0, self.width as f32),
                 Height: self.height as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
