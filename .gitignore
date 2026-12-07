@@ -14,3 +14,6 @@
 .env
 *.secret
 *.log
+
+# 本地 Agent 指令（含本机路径/内网信息，不公开）
+/AGENTS.md
