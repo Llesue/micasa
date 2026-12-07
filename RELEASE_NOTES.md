@@ -4,7 +4,7 @@
 
 ## 本次新增
 
-- **交互修正**：全景详情面板打开时取景中心同步左移；长按方向键连翻按解码节奏推进；360° / RAW 预览徽标跟随控制层一起隐藏；100% 大图 crop 期间复用加载动画；背景模式合并纯黑并统一窗口/全屏效果。
+- **交互修正**：全景详情面板打开时取景中心同步左移；长按方向键连翻按解码节奏推进；360° / RAW 预览徽标跟随控制层一起隐藏；任意倍率 crop / refine / 100% 大图加载都复用加载动画；背景模式合并纯黑并统一窗口/全屏效果。
 - **360° 全景浏览**：2:1 equirectangular 图自动进入，窗口/全屏都支持；鼠标拖动转向，滚轮调 FOV，`0` 复位，`P` / `Esc` 退出；右上角显示 360°，双击在 75° 与 35° FOV 之间切换。全景纹理按 4096 长边单独解码。
 - **常见 RAW 预览**：CR2 / CR3 / NEF / NRW / ARW / SR2 / SRF / RAF / DNG / ORF / RW2 / RWL / PEF / SRW 统一按内嵌 JPEG 预览支持，只读预览、不做完整 RAW 解码；默认不在目录里跟踪，可在设置里勾选“RAW 预览”。
 - **RAW 预览不提供旋转**：胶囊里的旋转按钮在 RAW 上隐藏，避免写坏容器。
@@ -40,7 +40,7 @@ A beta that rounds out the viewing experience.
 
 ## New
 
-- **Interaction fixes:** the panorama centre shifts with the details panel; hold navigation advances at the decoder’s pace; the 360° / RAW preview badges hide with the controls; a large image’s 100% crop reuses the loading animation; background modes include Black and apply consistently in window and fullscreen.
+- **Interaction fixes:** the panorama centre shifts with the details panel; hold navigation advances at the decoder’s pace; the 360° / RAW preview badges hide with the controls; any crop, refine or 100% large-image load reuses the loading animation; background modes include Black and apply consistently in window and fullscreen.
 - **360° panorama:** 2:1 equirectangular images enter the sphere automatically in window or fullscreen; drag to look around, wheel to change FOV, `0` to reset, `P` / `Esc` to exit, with a 360° badge in the top-right and double-click toggling 75° / 35° FOV. The panorama texture is decoded separately at 4096 long side.
 - **Common RAW previews:** CR2 / CR3 / NEF / NRW / ARW / SR2 / SRF / RAF / DNG / ORF / RW2 / RWL / PEF / SRW show the embedded JPEG preview only; no full RAW decoding. RAW files are not tracked in folders by default; enable “RAW preview” in Settings.
 - **No rotation for RAW previews:** rotate buttons are hidden for RAW to avoid writing into the container.

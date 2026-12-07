@@ -1301,12 +1301,7 @@ impl App {
         }
         self.crop_key = Some(key);
         self.crop_pending = true;
-        if self.zoom_target >= 0.999 {
-            // 100% 时主图可能只有屏幕分辨率，crop 到位前先复用加载动画。
-            self.load_mark = LoadMark::Pending {
-                since: Instant::now(),
-            };
-        }
+        self.begin_load();
         crate::log::line(&format!(
             "crop request at {},{} {}x{} target={} zoom={:.3}",
             cx0 as u32, cy0 as u32, cw, ch, target_long, z
@@ -1538,7 +1533,7 @@ impl App {
         }
         self.note_nav_frame();
         // 预览帧只是占位，主图/精修帧才算加载完成
-        let settles_load = !frame.preview && !frame.refine;
+        let settles_load = !frame.preview;
         let first = self.frame.is_none();
         let was_preview = self.frame.as_ref().map(|f| f.is_preview).unwrap_or(false);
 
@@ -2876,12 +2871,15 @@ impl App {
                 let d = self.dpi;
                 let w = self.renderer.measure(&text, 10.5 * d) + 18.0 * d;
                 let h = 22.0 * d;
-                let pill = rect(
-                    layout.capsule.right - w,
-                    layout.capsule.bottom + 6.0 * d,
-                    w,
-                    h,
-                );
+                // 详情面板打开时，把徽标放到面板左上角的空白“额头”里；
+                // 否则保持在胶囊下方。
+                let (bx, by) = if self.details_open {
+                    let pw = self.details_width_for(cw);
+                    (cw - pw + 18.0 * d, 12.0 * d)
+                } else {
+                    (layout.capsule.right - w, layout.capsule.bottom + 6.0 * d)
+                };
+                let pill = rect(bx, by, w, h);
                 self.renderer
                     .fill_round(pill, 11.0 * d, Color::rgba(16, 16, 18, 0.62 * ba));
                 self.renderer.stroke_round(
@@ -3527,6 +3525,17 @@ impl App {
         log::line("settings changed");
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn begin_load(&mut self) {
+        if matches!(
+            self.load_mark,
+            LoadMark::Idle | LoadMark::Done { .. } | LoadMark::Failed
+        ) {
+            self.load_mark = LoadMark::Pending {
+                since: Instant::now(),
+            };
         }
     }
 
@@ -4629,6 +4638,7 @@ impl App {
                             self.view.zoom, self.zoom_target
                         ));
                         self.requested_side = want;
+                        self.begin_load();
                         self.decoder
                             .refine(self.path.clone(), self.gen, want, self.page);
                     }
