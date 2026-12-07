@@ -78,6 +78,8 @@ const LOAD_CHECK_FADE: f32 = 0.18;
 const NAV_HOLD_RAMP: f32 = 2.0;
 const NAV_INTERVAL_START: f32 = 0.22;
 const NAV_INTERVAL_END: f32 = 0.045;
+// 长按期间最多等这么久让当前图的主帧上屏；超时则继续，避免坏图卡死。
+const NAV_WAIT_TIMEOUT: Duration = Duration::from_millis(300);
 const NAV_TRANSITION_BASE: f32 = 0.18;
 const NAV_TRANSITION_PREVIEW: f32 = 0.22;
 const NAV_TRANSITION_MIN: f32 = 0.05;
@@ -90,6 +92,8 @@ struct NavHold {
     dir: isize,
     start: Instant,
     next: Instant,
+    awaiting_frame: bool,
+    wait_since: Instant,
 }
 
 fn nav_hold_interval(elapsed: f32) -> Duration {
@@ -1444,6 +1448,7 @@ impl App {
             log::line("skip preview during nav hold");
             return;
         }
+        self.note_nav_frame();
         // 预览帧只是占位，主图/精修帧才算加载完成
         let settles_load = !frame.preview && !frame.refine;
         let first = self.frame.is_none();
@@ -1934,9 +1939,17 @@ impl App {
             return;
         }
         let now = Instant::now();
-        self.nav_hold = Some(NavHold { dir, start: now, next: now });
+        self.nav_hold = Some(NavHold {
+            dir,
+            start: now,
+            next: now,
+            awaiting_frame: false,
+            wait_since: now,
+        });
         if self.navigate(dir) {
             if let Some(h) = &mut self.nav_hold {
+                h.awaiting_frame = true;
+                h.wait_since = now;
                 h.next = now + nav_hold_interval(0.0);
             }
         } else {
@@ -1959,14 +1972,30 @@ impl App {
         if now < h.next {
             return;
         }
+        // 上一张的主帧还没上屏时先不切，否则每次都会把解码中的 gen 作废，
+        // 解码器永远追不上，画面就会停住。超时后放行，避免坏图卡死。
+        if h.awaiting_frame {
+            if now.duration_since(h.wait_since) < NAV_WAIT_TIMEOUT {
+                return;
+            }
+            log::line("nav hold frame timeout");
+        }
         let dir = h.dir;
         let start = h.start;
         if self.navigate(dir) {
             if let Some(h) = &mut self.nav_hold {
+                h.awaiting_frame = true;
+                h.wait_since = now;
                 h.next = now + nav_hold_interval(now.duration_since(start).as_secs_f32());
             }
         } else {
             self.nav_hold = None;
+        }
+    }
+
+    fn note_nav_frame(&mut self) {
+        if let Some(h) = &mut self.nav_hold {
+            h.awaiting_frame = false;
         }
     }
 
