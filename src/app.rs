@@ -829,7 +829,9 @@ impl App {
         {
             return;
         }
-        let max = 48u32;
+        // 192 px 长边 + 三次盒式模糊，再放大；比直接缩到 48 px 再用线性采样
+        // 平滑得多，也不会出现一块块的色斑。
+        let max = 192u32;
         let scale = (max as f64 / w.max(h) as f64).min(1.0);
         let bw = ((w as f64 * scale).round() as u32).max(1);
         let bh = ((h as f64 * scale).round() as u32).max(1);
@@ -837,15 +839,31 @@ impl App {
         let mut sum = [0u64; 3];
         let mut n = 0u64;
         for y in 0..bh {
+            let y0 = y as u64 * h as u64 / bh as u64;
+            let y1 = ((y as u64 + 1) * h as u64 / bh as u64).max(y0 + 1);
             for x in 0..bw {
-                let sx = (x as u64 * w as u64 / bw as u64) as u32;
-                let sy = (y as u64 * h as u64 / bh as u64) as u32;
-                let si = ((sy * w + sx) * 4) as usize;
-                let a = pixels[si + 3] as u32;
-                let bg = ((255 - a) / 255) as u32;
-                let r = (pixels[si + 2] as u32 + 20 * bg).min(255) as u8;
-                let g = (pixels[si + 1] as u32 + 20 * bg).min(255) as u8;
-                let b = (pixels[si] as u32 + 22 * bg).min(255) as u8;
+                let x0 = x as u64 * w as u64 / bw as u64;
+                let x1 = ((x as u64 + 1) * w as u64 / bw as u64).max(x0 + 1);
+                let mut acc = [0u64; 3];
+                let mut count = 0u64;
+                // 每个目标像素取 4×4 个源采样点做平均，避免最近邻的锯齿。
+                for j in 0..4u64 {
+                    let sy = y0 + (y1 - y0) * j / 4;
+                    for i in 0..4u64 {
+                        let sx = x0 + (x1 - x0) * i / 4;
+                        let si = ((sy * w as u64 + sx) * 4) as usize;
+                        let a = pixels[si + 3] as u32;
+                        let bg = (255 - a) / 255;
+                        acc[0] += (pixels[si + 2] as u32 + 20 * bg).min(255) as u64;
+                        acc[1] += (pixels[si + 1] as u32 + 20 * bg).min(255) as u64;
+                        acc[2] += (pixels[si] as u32 + 22 * bg).min(255) as u64;
+                        count += 1;
+                    }
+                }
+                let count = count.max(1);
+                let r = (acc[0] / count) as u8;
+                let g = (acc[1] / count) as u8;
+                let b = (acc[2] / count) as u8;
                 let o = ((y * bw + x) * 4) as usize;
                 buf[o] = b;
                 buf[o + 1] = g;
@@ -864,6 +882,15 @@ impl App {
             (sum[2] / n) as u8,
         ));
         if mode == BackgroundMode::ImageBlur {
+            for _ in 0..3 {
+                crate::backdrop::box_blur(&mut buf, bw as usize, bh as usize, 6);
+            }
+            // 模糊后再压暗，避免背景比主图还亮。
+            for px in buf.as_chunks_mut::<4>().0 {
+                px[0] = (px[0] as u32 * 55 / 100) as u8;
+                px[1] = (px[1] as u32 * 55 / 100) as u8;
+                px[2] = (px[2] as u32 * 55 / 100) as u8;
+            }
             if let Ok(bmp) = self.renderer.upload(bw, bh, &buf) {
                 self.bg_blur = Some(bmp);
                 self.bg_blur_dims = (bw, bh);
@@ -1308,7 +1335,9 @@ impl App {
             self.prev_refine = true;
             self.transition = 1.0;
             self.appear = 1.0;
-        } else {
+        } else if self.prev.is_none() {
+            // 连翻速度超过解码速度时 frame 可能还是空的；
+            // 只要上一帧还在，就不要把 appear 归零，否则整张图会淡没。
             self.appear = 0.0;
         }
         self.crop = None;
@@ -1318,9 +1347,6 @@ impl App {
         self.rotate_support = crate::rotate::Support::Unknown;
         self.rot_anim = None;
         self.inverted = false;
-        self.bg_blur = None;
-        self.bg_blur_dims = (0, 0);
-        self.bg_tint = None;
         self.loupe_active = false;
         self.loupe_view = None;
         self.loupe_req = None;
@@ -2241,6 +2267,7 @@ impl App {
                     }
                     self.prev = None;
                     self.transition = 1.0;
+                    self.refresh_background_art();
                     if self.details_open {
                         self.ensure_details();
                     }
@@ -2353,24 +2380,30 @@ impl App {
                     let (bw, bh) = self.bg_blur_dims;
                     if bw > 0 && bh > 0 {
                         let dst = cover_rect(fw, fh, bw as f32, bh as f32);
-                        self.renderer.image(bd, dst, 1.0, false);
+                        self.renderer.image(bd, dst, 1.0, true);
                     }
                 }
                 self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.34));
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.20));
                 return;
             }
             _ => {}
         }
 
-        // 窗口和全屏都优先用 DWM 材质；系统材质不可用时才退回桌面快照。
-        if !self.system_bg {
+        // Mica / Mica Alt 用桌面快照做半透明底，保证能看见背景；
+        // 其余系统材质优先交给 DWM，失败时才退回快照。
+        if matches!(mode, BackgroundMode::Mica | BackgroundMode::MicaAlt) {
+            self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
+            if let Some(bd) = &self.backdrop {
+                let alpha = if mode == BackgroundMode::Mica { 0.48 } else { 0.58 };
+                self.renderer
+                    .image(bd, rect(0.0, 0.0, fw, fh), alpha, true);
+            }
+        } else if !self.system_bg {
             self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
             if let Some(bd) = &self.backdrop {
                 let alpha = match mode {
                     BackgroundMode::Acrylic => 0.92,
-                    BackgroundMode::Mica => 0.36,
-                    BackgroundMode::MicaAlt => 0.46,
                     BackgroundMode::TintedAcrylic => 0.60,
                     _ => 0.92,
                 };
@@ -2386,15 +2419,15 @@ impl App {
             }
             BackgroundMode::Mica => {
                 self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(235, 219, 199, 0.14));
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(235, 219, 199, 0.12));
                 self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.38));
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.06));
             }
             BackgroundMode::MicaAlt => {
                 self.renderer
                     .fill(rect(0.0, 0.0, fw, fh), Color::rgba(168, 189, 230, 0.14));
                 self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.30));
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.06));
             }
             BackgroundMode::TintedAcrylic => {
                 if let Some((r, g, b)) = self.settings.tint.rgb().or(self.bg_tint) {
@@ -2434,116 +2467,116 @@ impl App {
 
         if !pano_begun {
             self.draw_background(fw, fh);
-        }
 
-        let (ix, iy, iw, ih) =
-            self.view
-                .image_rect(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
-        // 打开/关闭：0.86 -> 1.0，ease-out（关闭时 ease-in）
-        let e = if self.closing.is_some() {
-            ease_in_cubic(self.appear)
-        } else {
-            ease_out_cubic(self.appear)
-        };
-        let s = (0.86 + 0.14 * e) as f64;
-        let cx0 = vw as f64 * 0.5;
-        let cy0 = vh as f64 * 0.5;
-        let ix2 = cx0 + (ix - cx0) * s;
-        let iy2 = cy0 + (iy - cy0) * s;
-        let iw2 = iw * s;
-        let ih2 = ih * s;
-        let dst = rect(ix2 as f32, iy2 as f32, iw2 as f32, ih2 as f32);
-
-        // 动画期间用线性采样，稳定后用高质量
-        let rot_angle = self.rot_anim.map(|a| {
-            let p = ease_out_cubic(a.start.elapsed().as_secs_f32() / 0.20);
-            let from = if a.clockwise { -90.0 } else { 90.0 };
-            from * (1.0 - p)
-        });
-        let moving = self.appear < 0.999
-            || self.prev.is_some()
-            || rot_angle.is_some()
-            || (self.zoom_target - self.view.zoom).abs() > 0.002;
-        if let Some(angle) = rot_angle {
-            self.renderer
-                .push_rotation(angle, (ix2 + iw2 * 0.5) as f32, (iy2 + ih2 * 0.5) as f32);
-        }
-
-        if let Some(prev) = &self.prev {
-            let t = ease_out_cubic(self.transition);
-            // 旧图保持不透明，新图从 0 淡入覆盖。
-            // 如果两张都半透明，背景会按 t(1-t) 透出来，看起来像闪一下。
-            let a = e;
-            let p_dst = if self.prev_refine {
-                // 精修：同一矩形，交叉淡入
-                dst
+            let (ix, iy, iw, ih) =
+                self.view
+                    .image_rect(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+            // 打开/关闭：0.86 -> 1.0，ease-out（关闭时 ease-in）
+            let e = if self.closing.is_some() {
+                ease_in_cubic(self.appear)
             } else {
-                // 翻页：旧图按自身比例居中，并沿翻页方向偏移
-                let pw = prev.width as f64 * self.view.zoom;
-                let ph = prev.height as f64 * self.view.zoom;
-                let dx = self.prev_dir * 14.0 * (1.0 - t) * self.dpi;
-                rect(
-                    (vw as f64 * 0.5 - pw * 0.5) as f32 + dx,
-                    (vh as f64 * 0.5 - ph * 0.5) as f32,
-                    pw as f32,
-                    ph as f32,
-                )
+                ease_out_cubic(self.appear)
             };
-            if self.inverted {
-                self.renderer.image_inverted(&prev.bitmap, p_dst, a, false, !moving);
-            } else {
-                self.renderer.image(&prev.bitmap, p_dst, a, !moving);
+            let s = (0.86 + 0.14 * e) as f64;
+            let cx0 = vw as f64 * 0.5;
+            let cy0 = vh as f64 * 0.5;
+            let ix2 = cx0 + (ix - cx0) * s;
+            let iy2 = cy0 + (iy - cy0) * s;
+            let iw2 = iw * s;
+            let ih2 = ih * s;
+            let dst = rect(ix2 as f32, iy2 as f32, iw2 as f32, ih2 as f32);
+
+            // 动画期间用线性采样，稳定后用高质量
+            let rot_angle = self.rot_anim.map(|a| {
+                let p = ease_out_cubic(a.start.elapsed().as_secs_f32() / 0.20);
+                let from = if a.clockwise { -90.0 } else { 90.0 };
+                from * (1.0 - p)
+            });
+            let moving = self.appear < 0.999
+                || self.prev.is_some()
+                || rot_angle.is_some()
+                || (self.zoom_target - self.view.zoom).abs() > 0.002;
+            if let Some(angle) = rot_angle {
+                self.renderer
+                    .push_rotation(angle, (ix2 + iw2 * 0.5) as f32, (iy2 + ih2 * 0.5) as f32);
             }
-        }
-        if let Some(loaded) = &self.frame {
-            let a = if self.prev.is_some() {
-                self.transition
-            } else {
-                1.0
-            } * e;
-            let hq = !moving && !loaded.is_preview;
-            if loaded.has_alpha {
-                draw_alpha_bg(&mut self.renderer, self.settings.alpha_bg, dst, a);
+
+            if let Some(prev) = &self.prev {
+                let t = ease_out_cubic(self.transition);
+                // 旧图保持不透明，新图从 0 淡入覆盖。
+                // 如果两张都半透明，背景会按 t(1-t) 透出来，看起来像闪一下。
+                let a = e;
+                let p_dst = if self.prev_refine {
+                    // 精修：同一矩形，交叉淡入
+                    dst
+                } else {
+                    // 翻页：旧图按自身比例居中，并沿翻页方向偏移
+                    let pw = prev.width as f64 * self.view.zoom;
+                    let ph = prev.height as f64 * self.view.zoom;
+                    let dx = self.prev_dir * 14.0 * (1.0 - t) * self.dpi;
+                    rect(
+                        (vw as f64 * 0.5 - pw * 0.5) as f32 + dx,
+                        (vh as f64 * 0.5 - ph * 0.5) as f32,
+                        pw as f32,
+                        ph as f32,
+                    )
+                };
+                if self.inverted {
+                    self.renderer.image_inverted(&prev.bitmap, p_dst, a, false, !moving);
+                } else {
+                    self.renderer.image(&prev.bitmap, p_dst, a, !moving);
+                }
             }
-            let bmp = match &self.gif {
-                Some(g) => g.frames.get(g.index).unwrap_or(&loaded.bitmap),
-                None => &loaded.bitmap,
-            };
-            let pixelated = self.pixelated();
-            if self.inverted {
-                self.renderer.image_inverted(bmp, dst, a, pixelated, hq);
-            } else if pixelated {
-                self.renderer.image_pixelated(bmp, dst, a);
-            } else {
-                self.renderer.image(bmp, dst, a, hq);
+            if let Some(loaded) = &self.frame {
+                let a = if self.prev.is_some() {
+                    self.transition
+                } else {
+                    1.0
+                } * e;
+                let hq = !moving && !loaded.is_preview;
+                if loaded.has_alpha {
+                    draw_alpha_bg(&mut self.renderer, self.settings.alpha_bg, dst, a);
+                }
+                let bmp = match &self.gif {
+                    Some(g) => g.frames.get(g.index).unwrap_or(&loaded.bitmap),
+                    None => &loaded.bitmap,
+                };
+                let pixelated = self.pixelated();
+                if self.inverted {
+                    self.renderer.image_inverted(bmp, dst, a, pixelated, hq);
+                } else if pixelated {
+                    self.renderer.image_pixelated(bmp, dst, a);
+                } else {
+                    self.renderer.image(bmp, dst, a, hq);
+                }
             }
-        }
-        if let Some(c) = &self.crop {
-            let img_w = self.image_dims.0.max(1.0);
-            let img_h = self.image_dims.1.max(1.0);
-            let cdst = rect(
-                (ix2 + c.x / img_w * iw2) as f32,
-                (iy2 + c.y / img_h * ih2) as f32,
-                (c.w / img_w * iw2) as f32,
-                (c.h / img_h * ih2) as f32,
-            );
-            let a = if self.prev.is_some() {
-                self.transition
-            } else {
-                1.0
-            } * e;
-            let hq = !moving;
-            let pixelated = self.pixelated();
-            if self.inverted {
-                self.renderer.image_inverted(&c.bitmap, cdst, a, pixelated, hq);
-            } else if pixelated {
-                self.renderer.image_pixelated(&c.bitmap, cdst, a);
-            } else {
-                self.renderer.image(&c.bitmap, cdst, a, hq);
+            if let Some(c) = &self.crop {
+                let img_w = self.image_dims.0.max(1.0);
+                let img_h = self.image_dims.1.max(1.0);
+                let cdst = rect(
+                    (ix2 + c.x / img_w * iw2) as f32,
+                    (iy2 + c.y / img_h * ih2) as f32,
+                    (c.w / img_w * iw2) as f32,
+                    (c.h / img_h * ih2) as f32,
+                );
+                let a = if self.prev.is_some() {
+                    self.transition
+                } else {
+                    1.0
+                } * e;
+                let hq = !moving;
+                let pixelated = self.pixelated();
+                if self.inverted {
+                    self.renderer.image_inverted(&c.bitmap, cdst, a, pixelated, hq);
+                } else if pixelated {
+                    self.renderer.image_pixelated(&c.bitmap, cdst, a);
+                } else {
+                    self.renderer.image(&c.bitmap, cdst, a, hq);
+                }
             }
-        }
-        if rot_angle.is_some() {
-            self.renderer.reset_transform();
+            if rot_angle.is_some() {
+                self.renderer.reset_transform();
+            }
         }
 
         self.draw_loupe(vw, vh);
@@ -2713,35 +2746,43 @@ impl App {
             }
         }
 
-        if self.pano_active {
-            let d = self.dpi;
-            let text = "360°";
-            let w = self.renderer.measure(text, 10.5 * d) + 18.0 * d;
-            let h = 22.0 * d;
-            let ba = self.overlay_alpha.max(0.45);
-            let pill = rect(
-                layout.capsule.right - w,
-                layout.capsule.bottom + 6.0 * d,
-                w,
-                h,
-            );
-            self.renderer
-                .fill_round(pill, 11.0 * d, Color::rgba(16, 16, 18, 0.62 * ba));
-            self.renderer.stroke_round(
-                pill,
-                11.0 * d,
-                Color::rgba(255, 255, 255, 0.16 * ba),
-                1.0,
-            );
-            self.renderer
-                .text(
-                    text,
-                    rect(pill.left, pill.top, w, h),
-                    10.5 * d,
-                    Color::rgba(255, 255, 255, 0.90 * ba),
-                    Align::Center,
-                )
-                .ok();
+        let badge = if self.pano_active {
+            Some("360°".to_string())
+        } else if crate::raw::is_raw(&self.path) {
+            Some(crate::i18n::t("RAW 预览", "RAW preview").to_string())
+        } else {
+            None
+        };
+        if let Some(text) = badge {
+            let ba = self.overlay_alpha;
+            if ba > 0.01 {
+                let d = self.dpi;
+                let w = self.renderer.measure(&text, 10.5 * d) + 18.0 * d;
+                let h = 22.0 * d;
+                let pill = rect(
+                    layout.capsule.right - w,
+                    layout.capsule.bottom + 6.0 * d,
+                    w,
+                    h,
+                );
+                self.renderer
+                    .fill_round(pill, 11.0 * d, Color::rgba(16, 16, 18, 0.62 * ba));
+                self.renderer.stroke_round(
+                    pill,
+                    11.0 * d,
+                    Color::rgba(255, 255, 255, 0.16 * ba),
+                    1.0,
+                );
+                self.renderer
+                    .text(
+                        &text,
+                        rect(pill.left, pill.top, w, h),
+                        10.5 * d,
+                        Color::rgba(255, 255, 255, 0.90 * ba),
+                        Align::Center,
+                    )
+                    .ok();
+            }
         }
         self.draw_load_mark();
         self.draw_status_pills(vw, vh);

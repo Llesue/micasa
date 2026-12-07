@@ -221,7 +221,7 @@ fit:  about 90–100 MB (base only, no full-image re-decode)
 ### Rendering details
 
 - Per-monitor DPI V2; multi-monitor fullscreen; window position/size/maximized state restored when leaving fullscreen.
-- Background: DWM materials in a window and a desktop snapshot in fullscreen; image blur is downscaled to 48 px on the long side and scaled proportionally.
+- Background: Mica / Mica Alt use a translucent desktop snapshot, the rest use DWM materials; image blur is downscaled to 192 px on the long side, box-blurred three times, darkened, then scaled proportionally.
 - Transparent images: checkerboard drawn by a GPU bitmap brush.
 - Closing the window calls `TerminateProcess` directly to avoid hangs in D3D/DComp/DLL detach.
 

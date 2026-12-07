@@ -109,7 +109,7 @@ fn downscale(src: &[u8], w: usize, h: usize, factor: usize) -> Snapshot {
     Snapshot { width: ow as u32, height: oh as u32, pixels: out }
 }
 
-fn box_blur(buf: &mut [u8], w: usize, h: usize, radius: i32) {
+pub(crate) fn box_blur(buf: &mut [u8], w: usize, h: usize, radius: i32) {
     let mut tmp = buf.to_vec();
 
     // 横向
