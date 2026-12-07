@@ -3,7 +3,7 @@
 //! 只做三件事：画一张位图、画矩形/圆角矩形/线、画文字。
 //! 不追求通用，够这个程序用就行。
 
-use windows::core::Result;
+use windows::core::{Interface, Result};
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -21,6 +21,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     ID2D1BitmapBrush1, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     D2D1_PROPERTY_TYPE_MATRIX_5X4, ID2D1Effect, CLSID_D2D1ColorMatrix,
+    D2D1_ELLIPSE, D2D1_LAYER_OPTIONS1, D2D1_LAYER_PARAMETERS1,
+    ID2D1Geometry, ID2D1Layer,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -78,6 +80,7 @@ pub struct Renderer {
     context: ID3D11DeviceContext,
     swap: IDXGISwapChain1,
     d2d: ID2D1DeviceContext,
+    d2d_factory: ID2D1Factory1,
     dwrite: IDWriteFactory,
     text_small: IDWriteTextFormat,
     icon_format: IDWriteTextFormat,
@@ -91,6 +94,7 @@ pub struct Renderer {
     checker_light: Option<ID2D1BitmapBrush1>,
     checker_dark: Option<ID2D1BitmapBrush1>,
     invert_effect: Option<ID2D1Effect>,
+    layer: Option<ID2D1Layer>,
     pub snapshot: Option<String>,
 }
 
@@ -170,6 +174,7 @@ impl Renderer {
                 context,
                 swap,
                 d2d,
+                d2d_factory,
                 dwrite,
                 text_small,
                 icon_format,
@@ -183,6 +188,7 @@ impl Renderer {
                 checker_light: None,
                 checker_dark: None,
                 invert_effect,
+                layer: None,
                 snapshot: None,
             })
         }
@@ -495,6 +501,44 @@ impl Renderer {
             self.checker_light = Some(brush.clone());
         }
         Some(brush)
+    }
+
+    /// 圆形裁剪：放大镜和圆形转场共用。
+    pub fn push_circle_clip(&mut self, cx: f32, cy: f32, r: f32) -> bool {
+        unsafe {
+            let Ok(layer) = self.d2d.CreateLayer(None) else { return false };
+            let ellipse = D2D1_ELLIPSE {
+                point: Vector2 { x: cx, y: cy },
+                radiusX: r,
+                radiusY: r,
+            };
+            let Ok(geometry) = self.d2d_factory.CreateEllipseGeometry(&ellipse) else {
+                return false;
+            };
+            let Ok(geometry) = geometry.cast::<ID2D1Geometry>() else {
+                return false;
+            };
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rect(cx - r, cy - r, r * 2.0, r * 2.0),
+                geometricMask: core::mem::ManuallyDrop::new(Some(geometry)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: core::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1(0),
+            };
+            self.d2d.PushLayer(&params, &layer);
+            self.layer = Some(layer);
+            true
+        }
+    }
+
+    pub fn pop_circle_clip(&mut self) {
+        if self.layer.take().is_some() {
+            unsafe {
+                self.d2d.PopLayer();
+            }
+        }
     }
 
     /// 反色显示：用 D2D 颜色矩阵在预乘 BGRA 空间里反转 RGB，

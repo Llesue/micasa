@@ -81,6 +81,9 @@ const NAV_TRANSITION_BASE: f32 = 0.18;
 const NAV_TRANSITION_PREVIEW: f32 = 0.22;
 const NAV_TRANSITION_MIN: f32 = 0.05;
 
+// 圆形放大镜
+const LOUPE_DIAMETER: f32 = 220.0;
+
 #[derive(Clone, Copy)]
 struct NavHold {
     dir: isize,
@@ -174,6 +177,14 @@ struct CropLoaded {
 struct RotAnim {
     start: Instant,
     clockwise: bool,
+}
+
+struct LoupeView {
+    bitmap: Bitmap,
+    width: u32,
+    height: u32,
+    cursor: (f32, f32),
+    factor: f32,
 }
 
 /// 右上角加载指示的状态机。refine 不参与，避免每次缩放都转圈。
@@ -332,6 +343,7 @@ struct App {
     renderer: Renderer,
     backdrop: Option<Bitmap>,
     decoder: Decoder,
+    loupe_decoder: Decoder,
     scanner: Scanner,
     gen: u64,
     scan_gen: u64,
@@ -344,6 +356,13 @@ struct App {
     inverted: bool,
     nav_hold: Option<NavHold>,
     nav_anim_scale: f32,
+    loupe_active: bool,
+    loupe_factor: f32,
+    loupe_cursor: Option<(f32, f32)>,
+    loupe_view: Option<LoupeView>,
+    loupe_gen: u64,
+    loupe_next: Instant,
+    loupe_req: Option<((f32, f32), f32)>,
     print_status: Option<(String, Instant)>,
 
     overlay_alpha: f32,
@@ -490,6 +509,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         DragAcceptFiles(hwnd, true);
     }
     let decoder = Decoder::spawn(hwnd);
+    let loupe_decoder = Decoder::spawn(hwnd);
     let thumb_worker = ThumbWorker::spawn(hwnd);
     let scanner = Scanner::spawn(hwnd);
     let settings = Settings::load();
@@ -515,6 +535,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         renderer,
         backdrop,
         decoder,
+        loupe_decoder,
         scanner,
         gen: 0,
         scan_gen: 0,
@@ -527,6 +548,13 @@ pub fn run(path: PathBuf) -> Result<()> {
         inverted: false,
         nav_hold: None,
         nav_anim_scale: 1.0,
+        loupe_active: false,
+        loupe_factor: 2.0,
+        loupe_cursor: None,
+        loupe_view: None,
+        loupe_gen: 0,
+        loupe_next: Instant::now(),
+        loupe_req: None,
         print_status: None,
         overlay_alpha: 1.0,
         last_input: Instant::now(),
@@ -824,6 +852,138 @@ impl App {
         self.frame = Some(frame);
     }
 
+    fn tick_loupe(&mut self, now: Instant) {
+        if !self.loupe_active {
+            return;
+        }
+        let Some((x, y)) = self.loupe_cursor else { return };
+        let (vw, vh) = self.content();
+        let (ix, iy, iw, ih) = self.view.image_rect(
+            self.image_dims.0,
+            self.image_dims.1,
+            vw as f64,
+            vh as f64,
+        );
+        if iw <= 0.0 || ih <= 0.0 || self.view.zoom <= 0.0 {
+            return;
+        }
+        if (x as f64) < ix || (x as f64) > ix + iw || (y as f64) < iy || (y as f64) > iy + ih {
+            return;
+        }
+        let img_x = (x as f64 - ix) / self.view.zoom;
+        let img_y = (y as f64 - iy) / self.view.zoom;
+        let (img_w, img_h) = self.image_dims;
+        let source = (LOUPE_DIAMETER / self.loupe_factor) as f64;
+        let cw = source.min(img_w).max(2.0);
+        let ch = source.min(img_h).max(2.0);
+        let cx = (img_x - cw * 0.5).clamp(0.0, (img_w - cw).max(0.0));
+        let cy = (img_y - ch * 0.5).clamp(0.0, (img_h - ch).max(0.0));
+        if let Some(v) = &self.loupe_view {
+            if (v.factor - self.loupe_factor).abs() < 0.01
+                && (v.cursor.0 - x).abs() < 3.0
+                && (v.cursor.1 - y).abs() < 3.0
+            {
+                return;
+            }
+        }
+        if now < self.loupe_next {
+            return;
+        }
+        self.loupe_next = now + Duration::from_millis(40);
+        self.loupe_gen += 1;
+        log::line(&format!(
+            "loupe cur={:.0},{:.0} dims={:.0}x{:.0} img={:.0},{:.0} crop={:.0},{:.0} {:.0}x{:.0} f={}",
+            x, y, img_w, img_h, img_x, img_y, cx, cy, cw, ch, self.loupe_factor
+        ));
+        self.loupe_req = Some(((x, y), self.loupe_factor));
+        let target = (LOUPE_DIAMETER * self.dpi).round() as u32;
+        self.loupe_decoder.crop(
+            self.path.clone(),
+            self.loupe_gen,
+            CropRect {
+                x: cx.round() as u32,
+                y: cy.round() as u32,
+                w: cw.round().max(1.0) as u32,
+                h: ch.round().max(1.0) as u32,
+            },
+            target,
+            self.page,
+        );
+    }
+
+    fn apply_loupe_frame(&mut self, frame: Frame) {
+        if frame.gen != self.loupe_gen {
+            return;
+        }
+        if frame.crop.is_none() {
+            return;
+        }
+        let Some((cursor, factor)) = self.loupe_req else {
+            return;
+        };
+        match self
+            .renderer
+            .upload(frame.width, frame.height, &frame.pixels)
+        {
+            Ok(bitmap) => {
+                self.loupe_view = Some(LoupeView {
+                    bitmap,
+                    width: frame.width,
+                    height: frame.height,
+                    cursor,
+                    factor,
+                });
+                self.invalidate();
+            }
+            Err(e) => log::line(&format!("loupe upload failed: {e}")),
+        }
+    }
+
+    fn draw_loupe(&mut self, vw: f32, vh: f32) {
+        if !self.loupe_active {
+            return;
+        }
+        let Some((x, y)) = self.loupe_cursor else { return };
+        let d = self.dpi;
+        let r = LOUPE_DIAMETER * 0.5 * d;
+        let margin = 8.0 * d;
+        let cx = x.clamp(r + margin, (vw - r - margin).max(r + margin));
+        let cy = y.clamp(r + margin, (vh - r - margin).max(r + margin));
+        let circle = rect(cx - r, cy - r, r * 2.0, r * 2.0);
+        self.renderer.fill_round(
+            rect(cx - r + 2.0 * d, cy - r + 3.0 * d, r * 2.0, r * 2.0),
+            r,
+            Color::rgba(0, 0, 0, 0.35),
+        );
+        self.renderer
+            .fill_round(circle, r, Color::rgba(12, 12, 15, 0.72));
+        if let Some(v) = &self.loupe_view {
+            if v.width > 0 && v.height > 0 {
+                let scale = (r * 2.0 / v.width as f32).min(r * 2.0 / v.height as f32);
+                let dw = v.width as f32 * scale;
+                let dh = v.height as f32 * scale;
+                let dst = rect(cx - dw * 0.5, cy - dh * 0.5, dw, dh);
+                if self.renderer.push_circle_clip(cx, cy, r) {
+                    self.renderer.image(&v.bitmap, dst, 1.0, true);
+                    self.renderer.pop_circle_clip();
+                }
+            }
+        }
+        self.renderer.stroke_round(
+            circle,
+            r,
+            Color::rgba(255, 255, 255, 0.58),
+            1.5 * d,
+        );
+        let gap = 5.0 * d;
+        let arm = 2.0 * d;
+        let cc = Color::rgba(255, 255, 255, 0.88);
+        self.renderer.line(cx - gap - arm, cy, cx - gap, cy, cc, 1.0 * d);
+        self.renderer.line(cx + gap, cy, cx + gap + arm, cy, cc, 1.0 * d);
+        self.renderer.line(cx, cy - gap - arm, cx, cy - gap, cc, 1.0 * d);
+        self.renderer.line(cx, cy + gap, cx, cy + gap + arm, cc, 1.0 * d);
+    }
+
     fn release_crop(&mut self, reason: &str) {
         if self.crop.take().is_some() {
             crate::log::line(reason);
@@ -1030,6 +1190,10 @@ impl App {
         self.inverted = false;
         self.bg_blur = None;
         self.bg_tint = None;
+        self.loupe_active = false;
+        self.loupe_view = None;
+        self.loupe_req = None;
+        self.loupe_gen += 1;
         self.error = None;
         self.load_mark = LoadMark::Pending {
             since: Instant::now(),
@@ -1630,6 +1794,10 @@ impl App {
         self.gen += 1;
         self.page = page;
         self.inverted = false;
+        self.loupe_active = false;
+        self.loupe_view = None;
+        self.loupe_req = None;
+        self.loupe_gen += 1;
         self.crop = None;
         self.crop_pending = false;
         self.crop_failed = false;
@@ -2173,6 +2341,7 @@ impl App {
             self.renderer.reset_transform();
         }
 
+        self.draw_loupe(vw, vh);
         self.draw_details(cw, ch);
 
         let layout = self.layout();
@@ -3600,6 +3769,7 @@ impl App {
             self.stop_nav_hold();
         } else {
             self.tick_nav_hold(now);
+            self.tick_loupe(now);
         }
         if let Some((_, at)) = self.zoom_hint {
             if at.elapsed().as_secs_f32() >= 1.0 {
@@ -3931,6 +4101,9 @@ impl App {
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
+        if self.loupe_active {
+            self.loupe_cursor = Some((x, y));
+        }
         if self.cursor_hidden {
             unsafe {
                 ShowCursor(true);
@@ -4477,6 +4650,18 @@ impl App {
             }
             return;
         }
+        if self.loupe_active {
+            self.loupe_factor = match self.loupe_factor as i32 {
+                2 => 4.0,
+                4 => 8.0,
+                _ => 2.0,
+            };
+            self.loupe_gen += 1;
+            self.loupe_view = None;
+            self.loupe_next = Instant::now();
+            self.invalidate();
+            return;
+        }
         if self.settings.wheel == WheelMode::Page && !ctrl {
             self.navigate(if delta > 0.0 { -1 } else { 1 });
             return;
@@ -4771,6 +4956,17 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                         }
                     }
                 }
+                while let Ok(ev) = app.loupe_decoder.events.try_recv() {
+                    match ev {
+                        Event::Frame(frame) => app.apply_loupe_frame(frame),
+                        Event::CropFailed { gen, message } => {
+                            log::line(&format!("loupe crop failed gen={gen}: {message}"));
+                        }
+                        Event::Error { gen, message } => {
+                            log::line(&format!("loupe decode error gen={gen}: {message}"));
+                        }
+                    }
+                }
             });
             Some(LRESULT(0))
         }
@@ -4951,6 +5147,23 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
         }
         return;
     }
+    if vk == 0x4D {
+        app.loupe_active = !app.loupe_active;
+        app.loupe_view = None;
+        app.loupe_req = None;
+        app.loupe_gen += 1;
+        app.loupe_next = Instant::now();
+        if app.loupe_active {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(app.hwnd, &mut pt);
+            }
+            app.loupe_cursor = Some((pt.x as f32, pt.y as f32));
+        }
+        app.invalidate();
+        return;
+    }
     if vk == 0x50 {
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0
             || (unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
@@ -4972,6 +5185,13 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
     }
     if vk == VK_ESCAPE.0 && app.codec_prompt.is_some() {
         app.begin_close();
+        return;
+    }
+    if vk == VK_ESCAPE.0 && app.loupe_active {
+        app.loupe_active = false;
+        app.loupe_view = None;
+        app.loupe_gen += 1;
+        app.invalidate();
         return;
     }
     if vk == VK_ESCAPE.0 && app.details_open {
