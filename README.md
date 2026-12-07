@@ -25,10 +25,14 @@
 - **一个 exe，约 1 MB**：无第三方 DLL、无运行时依赖；静态 CRT，不需要安装 Visual C++ 运行库
 - **全屏、无工具栏**：只保留悬浮胶囊和底部缩略图条，鼠标不动时自动隐去
 - **打开就看**：先出预览帧，再解码当前显示尺寸；大图不用等整张原图
+- **目录再大也不拖累首屏**：目录列表缓存在本地，首帧只解码当前图；文件多时后台扫描，底片条和左右键后补
 - **现代格式**：JPEG / PNG / APNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / HEIC / AVIF（取决于系统解码器）
-- **颜色正确**：CMYK 走 Little CMS，应用 ICC；EXIF 方向自动转正
+- **CR2 预览**：直接显示 Canon CR2 内嵌的 JPEG 预览，不做 RAW 解码、不去马赛克
+- **颜色正确**：CMYK 走 Little CMS，应用 ICC；TIFF 的 CMYK 不再被误当成 BGRA 发黑；EXIF 方向自动转正
 - **大图内存可控**：base + 视口裁剪，100 MP JPEG 在 fit 下约 90–100 MB，100% 约 130–150 MB（取决于屏幕尺寸）
-- **缩放跟手**：以光标为锚点，双击/滚轮/键盘都围绕锚点缩放；小图和大图都能自由拖动，不强制回中
+- **缩放跟手**：以光标为锚点，双击/滚轮/键盘都围绕锚点缩放；小图和大图都能自由拖动，不强制回中；最大 8×fit / 150%
+- **旋转**：只改 EXIF 方向；已解码的图在内存里转，大图不用等重新解码；不支持旋转时按钮会自动隐藏
+- **打印**：Ctrl+P 或菜单，单图/当前页；系统打印对话框，A4/Letter/PDF，等比居中
 - **GIF / APNG 动画**：自动播放，失焦/最小化暂停，循环次数遵循文件；缩放后不重置动画
 - **多页 TIFF**：左右键在文件内部翻页
 - **SVG / SVGZ**：内置轻量矢量渲染，支持 path / rect / circle / ellipse / line / polyline / polygon、viewBox、transform、透明度和简单 CSS
@@ -39,13 +43,14 @@
 
 ### 方式一：MSI 安装包（推荐）
 
-下载 `Micasa-0.1.0-x64.msi`，双击安装。默认安装到 `C:\Program Files\Micasa`，创建开始菜单快捷方式。
+下载 `Micasa-0.1.1-x64.msi`，双击安装。默认安装到 `C:\Program Files\Micasa`，创建开始菜单快捷方式。
 
 安装向导里可以选：
 
 - **桌面快捷方式**：默认不创建
 - **图片打开方式**：把 Micasa 注册到“打开方式”和 Windows“默认应用”，默认开启
 - **HEIC / AVIF 打开方式**：默认关闭；需要系统已安装 HEIF / HEVC / AV1 解码器
+- **CR2 打开方式**：默认关闭；只关联 CR2 内嵌预览，不做完整 RAW 解码
 
 安装后，Windows 10/11 **不会**允许安装包静默修改默认程序。请在 **设置 → 应用 → 默认应用** 中把 Micasa 设为默认；安装完成页也有提示。
 
@@ -55,7 +60,7 @@
 
 ### 方式二：便携版
 
-下载 `Micasa-0.1.0-portable-x64.zip`，解压到一个**可写**的文件夹（不要放在 `Program Files` 里）。
+下载 `Micasa-0.1.1-portable-x64.zip`，解压到一个**可写**的文件夹（不要放在 `Program Files` 里）。
 
 压缩包里的 `micasa.ini` 是一个**空文件**。Micasa 启动时如果发现 exe 旁边有这个文件，就会进入便携模式：所有设置写到这个 `micasa.ini`，不写 `%APPDATA%`。把这个 ini 留在 exe 旁边就是真正的绿色版；删掉它就会回到 `%APPDATA%\micasa\settings.ini`。
 
@@ -96,7 +101,8 @@ micasa.exe "D:\Photos\example.jpg"
 | 双击标题条 | 全屏 |
 | 拖动标题条 | 移动窗口 |
 | ← / → | 上一张 / 下一张 |
-| R / Shift+R | 顺时针 / 逆时针旋转 90°（写 EXIF 方向） |
+| R / Shift+R | 顺时针 / 逆时针旋转 90°（写 EXIF 方向；不支持时按钮隐藏） |
+| Ctrl+P | 打印当前图片 / 当前页 |
 | 0 / 1 | 适应窗口 / 100% |
 | I | 打开 / 关闭详情面板 |
 | F11 | 窗口 / 全屏 |
@@ -104,13 +110,13 @@ micasa.exe "D:\Photos\example.jpg"
 
 ### 设置
 
-点右上角三个点：**设置 / 语言（中文 / English）/ 关于**。修改立即生效。
+点右上角三个点：**设置 / 打印… / 语言（中文 / English）/ 关于**。修改立即生效。
 
 | 设置 | 选项 |
 |---|---|
 | 透明图片背景 | 无 / 白色棋盘 / 黑色棋盘 / 纯黑 / 纯白 |
 | 图像动画 | 跟随系统 / 开启 / 关闭 |
-| 默认浏览格式 | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP；WebP 动画 / HEIC / AVIF 需要系统扩展，单独控制 |
+| 默认浏览格式 | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / CR2 预览；WebP 动画 / HEIC / AVIF 需要系统扩展，单独控制 |
 | 工具栏自动隐藏 | 1 秒 / 2.5 秒 / 5 秒 / 从不 |
 | 滚轮行为 | 缩放 / 翻页 |
 | 首尾循环 | 开 / 关 |
@@ -142,7 +148,8 @@ micasa.exe "D:\Photos\example.jpg"
 | APNG | 内置解码器；支持 8-bit 灰度 / RGB / 调色板 / RGBA、非隔行；不支持时退回静态 PNG |
 | GIF | 支持静态和动画；动画帧会缓存到内存 |
 | BMP | 通过 WIC；未压缩，大文件读取和内存开销高 |
-| TIFF / TIF | 支持多页 TIFF；旋转图 / 多页 TIFF 的 100% 视口裁剪会退回 base |
+| TIFF / TIF | 支持多页 TIFF；CMYK TIFF 走 WIC 实际输出格式，不再整张发黑；100% 视口裁剪支持旋转图 |
+| CR2 | 只显示相机内嵌的 JPEG 预览；不做完整 RAW 解码、去马赛克或 RAW 编辑。没有可用预览时会明确提示 |
 | ICO | 支持；像素图标用最近邻整数倍放大 |
 | JPEG XR / JXR / WDP / HDP | 取决于系统 WIC 解码器 |
 | DDS | 取决于系统 WIC 解码器 |
@@ -153,24 +160,24 @@ micasa.exe "D:\Photos\example.jpg"
 
 ### 不支持或可能吃力的格式
 
-- **RAW**（CR2 / NEF / ARW / DNG / RAF 等）：**不支持，也不计划支持**。接入 LibRaw 会增加体积、依赖和维护面，不符合“一个轻量查看器”的定位。
+- **完整 RAW**（CR3 / NEF / ARW / DNG / RAF 等，以及 CR2 的传感器数据）：**不支持**。CR2 只读取相机写入的内嵌 JPEG 预览；接入 LibRaw 会增加体积、依赖和维护面，不符合“一个轻量查看器”的定位。
 - **视频**（MP4 / MOV / WebM 等）：不支持。视频解码/播放是另一个产品。
 - **PSD / AI / EPS / PDF**：不支持。这些是编辑/文档格式，不是看图格式。
 - **动画 WebP**：只显示第一帧。完整动画解码器会增加代码体积；WebP 动画本身也少见。
 - **SVG 的文本、渐变、滤镜、@media、伪类、var()、完整 CSS 级联**：不支持。内置渲染器只覆盖图标/插画常用子集；完整的 SVG/CSS 引擎会显著增加体积。
-- **10-bit / HDR / 广色域输出**：目前输出 sRGB 8-bit；CMYK 会转到 sRGB。D2D/DXGI 的 HDR/广色域管线复杂，0.1.0 不做。
+- **10-bit / HDR / 广色域输出**：目前输出 sRGB 8-bit；CMYK 会转到 sRGB。D2D/DXGI 的 HDR/广色域管线复杂，0.1.1 不做。
 - **BigTIFF、分块 TIFF、部分专业 TIFF**：依赖 WIC，支持范围不保证；不引入 libtiff 是为了保持体积。
 - **超大的 PNG / TIFF / BMP**：WIC 通常需要整帧解码，几个 GB 的文件可能很慢甚至内存不足。
 - **超大的 GIF / APNG**：动画帧会全部读入并缓存，几个 GB 的动画基本会爆内存。
 - **超大 JPEG**：fit 会走 DCT 1/8 解码，内存通常可控；但压缩码流仍要全部熵解码，1 GB 的 JPEG 可能需要十几秒。DCT 最小只能到 1/8，65535 px 的 JPEG 的 1/8 也有 8192 px，无法再小。
-- **旋转图 / 多页 TIFF 的 100% 裁剪**：为了保证方向/页数正确，会退回整图 base，不申请视口 crop。
+- **多页 TIFF 的 100% 裁剪**：为了按当前页正确处理，会退回整图 base，不申请视口 crop。旋转图的裁剪已支持。
 
 ### 为什么有这些取舍
 
 大多数“不做”都是为了**不增加体积和复杂度**：
 
 - 不捆绑 HEIF / AVIF / WebP 解码器，改用 Windows Store 扩展：exe 保持约 1 MB
-- 不引入 RAW / 视频 / PDF 解码库：每个都是几 MB 到几十 MB，且会带来新的安全问题
+- 不引入 RAW / 视频 / PDF 解码库：每个都是几 MB 到几十 MB，且会带来新的安全问题；CR2 只读内嵌 JPEG 预览
 - 不实现完整 SVG/CSS：一个完整的渲染器会比整个查看器还大
 - 不做图库 / 数据库 / 缩略图缓存：这是一个查看器，不是 Picasa 的替代品；设置用 INI 就够
 - 不做 HDR / 广色域 / 10-bit 输出：先把 sRGB 和 CMYK 做对
@@ -215,7 +222,7 @@ fit:  约 90–100 MB（只解 base，不再整图重解码）
 - 安装包和 exe 未签名；SmartScreen 可能提示未知发布者
 - Windows 10/11 x64；不支持 32 位
 - WebP / HEIC / AVIF 依赖系统解码器
-- 不支持 RAW、视频、PSD/AI/PDF、图库管理、图片编辑
+- 不支持完整 RAW 解码（CR2 仅内嵌 JPEG 预览）、视频、PSD/AI/PDF、图库管理、图片编辑
 - SVG 只支持常用子集
 - 超大 PNG/TIFF/动画受 WIC / 内存限制；超大 JPEG 受熵解码时间限制
 - 安装向导目前是英文（内置 UI 库的默认语言），应用本身支持中英双语

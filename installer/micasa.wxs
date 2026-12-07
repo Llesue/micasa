@@ -180,6 +180,14 @@
                Absent="allow">
         <ComponentGroupRef Id="HEIF" />
       </Feature>
+
+      <Feature Id="CR2"
+               Title="CR2 preview association"
+               Description="Add Micasa to Open with for Canon CR2. Requires the embedded JPEG preview; full RAW decoding is not included."
+               Level="2"
+               Absent="allow">
+        <ComponentGroupRef Id="CR2" />
+      </Feature>
     </Feature>
 
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
@@ -356,6 +364,14 @@
         <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.avif\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
         <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".avif" Type="string" Value="" />
         <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".avif" Type="string" Value="Micasa.Image" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="CR2" Directory="INSTALLFOLDER">
+      <Component Id="Assoc_cr2" Guid="*" Win64="yes">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.cr2\OpenWithProgids" Name="Micasa.Image" Type="string" Value="" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\micasa.exe\SupportedTypes" Name=".cr2" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Micasa\Capabilities\FileAssociations" Name=".cr2" Type="string" Value="Micasa.Image" />
       </Component>
     </ComponentGroup>
   </Fragment>

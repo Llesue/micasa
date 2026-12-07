@@ -25,10 +25,14 @@ The name is Spanish **mi casa** ("my home"). Photos should live in your folders,
 - **One exe, ~1 MB.** No third-party DLLs, no runtime. Static CRT, so no Visual C++ redistributable.
 - **Full screen, no toolbar.** Only a floating capsule and a bottom filmstrip; they fade away when the mouse is idle.
 - **Opens immediately.** A preview frame appears first, then the image is decoded at the size actually displayed.
+- **Large folders do not delay the first frame.** Folder lists are cached locally; the first frame only decodes the current image, while a background scan fills in the filmstrip and arrow navigation.
 - **Modern formats:** JPEG / PNG / APNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / HEIC / AVIF (depends on system codecs).
-- **Correct colours:** CMYK goes through Little CMS with the embedded ICC profile; EXIF orientation is applied.
+- **CR2 preview:** shows the JPEG preview embedded in Canon CR2 files; no RAW decoding or demosaicing.
+- **Correct colours:** CMYK goes through Little CMS with the embedded ICC profile; CMYK TIFF is no longer mistaken for BGRA and rendered black; EXIF orientation is applied.
 - **Bounded memory for huge images:** base + viewport crop. A 100 MP JPEG uses about 90–100 MB at fit and 130–150 MB at 100% (depending on screen size).
-- **Zoom follows the cursor.** Double-click, wheel and keyboard all zoom around the anchor; both large and small images can be dragged freely, with no forced recentring.
+- **Zoom follows the cursor.** Double-click, wheel and keyboard all zoom around the anchor; both large and small images can be dragged freely, with no forced recentring; maximum 8×fit / 150%.
+- **Rotation:** writes only EXIF orientation; already-decoded images rotate in memory, so huge files do not wait for a re-decode; rotate buttons hide when unsupported.
+- **Printing:** Ctrl+P or the menu, single image/current page, system print dialog, A4/Letter/PDF, aspect-fit and centred.
 - **GIF / APNG animation:** plays automatically, pauses when unfocused/minimized, honours loop counts, and keeps playing after zoom.
 - **Multi-page TIFF:** use the arrow keys to turn pages.
 - **SVG / SVGZ:** built-in lightweight renderer for path / rect / circle / ellipse / line / polyline / polygon, viewBox, transform, opacity and simple CSS.
@@ -39,13 +43,14 @@ The name is Spanish **mi casa** ("my home"). Photos should live in your folders,
 
 ### Option 1: MSI installer (recommended)
 
-Download `Micasa-0.1.0-x64.msi` and double-click it. It installs to `C:\Program Files\Micasa` and creates a Start Menu shortcut.
+Download `Micasa-0.1.1-x64.msi` and double-click it. It installs to `C:\Program Files\Micasa` and creates a Start Menu shortcut.
 
 The wizard lets you choose:
 
 - **Desktop shortcut:** off by default
 - **Image file associations:** registers Micasa in Open with and Windows Default Apps; on by default
 - **HEIC / AVIF associations:** off by default; requires the HEIF / HEVC / AV1 codecs
+- **CR2 association:** off by default; registers the embedded-preview viewer only, not full RAW decoding
 
 Windows 10/11 does **not** let an installer silently change the default viewer. After installation, set Micasa as the default in **Settings → Apps → Default apps**; the finish page reminds you.
 
@@ -55,7 +60,7 @@ Uninstall from **Settings → Apps → Installed apps → Micasa**, or from the 
 
 ### Option 2: Portable ZIP
 
-Download `Micasa-0.1.0-portable-x64.zip` and extract it to a **writable** folder (not `Program Files`).
+Download `Micasa-0.1.1-portable-x64.zip` and extract it to a **writable** folder (not `Program Files`).
 
 The ZIP contains an **empty `micasa.ini`**. When Micasa sees that file next to the exe it enters portable mode: all settings are written to `micasa.ini` instead of `%APPDATA%`. Keep that ini next to the exe for a true portable install; delete it to go back to `%APPDATA%\micasa\settings.ini`.
 
@@ -96,7 +101,8 @@ You can also drag an image onto the window or the exe.
 | Double-click title strip | Fullscreen |
 | Drag title strip | Move the window |
 | ← / → | Previous / next image |
-| R / Shift+R | Rotate 90° CW / CCW (writes EXIF orientation) |
+| R / Shift+R | Rotate 90° CW / CCW (writes EXIF orientation; buttons hide when unsupported) |
+| Ctrl+P | Print the current image / page |
 | 0 / 1 | Fit / 100% |
 | I | Toggle the details panel |
 | F11 | Window / fullscreen |
@@ -104,13 +110,13 @@ You can also drag an image onto the window or the exe.
 
 ### Settings
 
-Click the three-dot menu in the top-right: **Settings / Language (中文 / English) / About**. Changes apply immediately.
+Click the three-dot menu in the top-right: **Settings / Print… / Language (中文 / English) / About**. Changes apply immediately.
 
 | Setting | Options |
 |---|---|
 | Transparent background | None / light checker / dark checker / solid black / solid white |
 | Image animations | Follow system / on / off |
-| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP; WebP animation / HEIC / AVIF need system extensions and are controlled separately |
+| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / CR2 preview; WebP animation / HEIC / AVIF need system extensions and are controlled separately |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
 | Wheel action | Zoom / paging |
 | Wrap navigation | On / off |
@@ -142,7 +148,8 @@ When a codec is missing, the app shows an install prompt with a Store button. Re
 | APNG | Built-in decoder; 8-bit grayscale / RGB / palette / RGBA, non-interlaced; falls back to static PNG when unsupported |
 | GIF | Static and animated; animation frames are cached in memory |
 | BMP | Through WIC; uncompressed, so large files cost I/O and memory |
-| TIFF / TIF | Multi-page TIFF supported; 100% crop falls back to base for rotated / multi-page files |
+| TIFF / TIF | Multi-page TIFF supported; CMYK TIFF uses the actual WIC output format and no longer renders black; 100% crop works for rotated images |
+| CR2 | Shows only the camera's embedded JPEG preview; no full RAW decoding, demosaicing or RAW editing. A clear message appears when no preview is available |
 | ICO | Supported; pixel icons use integer nearest-neighbour scaling |
 | JPEG XR / JXR / WDP / HDP | Depends on the system WIC codec |
 | DDS | Depends on the system WIC codec |
@@ -153,7 +160,7 @@ When a codec is missing, the app shows an install prompt with a Store button. Re
 
 ### Unsupported or likely to struggle
 
-- **RAW** (CR2 / NEF / ARW / DNG / RAF etc.): **not supported and not planned.** LibRaw would add size, dependencies and maintenance for a feature that does not fit a lightweight viewer.
+- **Full RAW** (CR3 / NEF / ARW / DNG / RAF etc., and CR2 sensor data): **not supported.** CR2 only reads the embedded JPEG preview written by the camera. LibRaw would add size, dependencies and maintenance for a feature that does not fit a lightweight viewer.
 - **Video** (MP4 / MOV / WebM etc.): not supported. Video playback is a different product.
 - **PSD / AI / EPS / PDF:** not supported. These are editing/document formats, not image viewing formats.
 - **Animated WebP:** only the first frame. A full animation decoder would add code for a rarely used case.
@@ -163,14 +170,14 @@ When a codec is missing, the app shows an install prompt with a Store button. Re
 - **Very large PNG / TIFF / BMP:** WIC usually decodes the full frame, so multi-GB files may be very slow or run out of memory.
 - **Very large GIF / APNG:** all animation frames are read and cached, so multi-GB animations will likely exhaust memory.
 - **Very large JPEG:** fit uses DCT 1/8 decoding and memory is usually bounded, but the compressed bitstream still has to be entropy-decoded; a 1 GB JPEG may take tens of seconds. DCT goes no lower than 1/8, so a 65535 px JPEG still decodes to 8192 px at 1/8.
-- **100% crop on rotated / multi-page TIFF:** falls back to the full base to keep orientation and page handling correct.
+- **100% crop on multi-page TIFF:** falls back to the full base to keep page handling correct. Rotated images are supported.
 
 ### Why these trade-offs
 
 Most of the “no” is about **size and complexity**:
 
 - No bundled HEIF / AVIF / WebP codecs; use Windows Store extensions and keep the exe around 1 MB.
-- No RAW / video / PDF decoders; each adds several MB to tens of MB and new security surface.
+- No RAW / video / PDF decoders; each adds several MB to tens of MB and new security surface; CR2 reads only the embedded JPEG preview.
 - No full SVG/CSS engine; it would be larger than the whole viewer.
 - No library, database or thumbnail cache; this is a viewer, not a Picasa replacement. INI settings are enough.
 - No HDR / wide-gamut / 10-bit output; get sRGB and CMYK right first.
@@ -215,7 +222,7 @@ fit:  about 90–100 MB (base only, no full-image re-decode)
 - Installer and exe are unsigned; SmartScreen may warn.
 - Windows 10/11 x64 only.
 - WebP / HEIC / AVIF depend on system codecs.
-- No RAW, video, PSD/AI/PDF, library management or image editing.
+- No full RAW decoding (CR2 shows the embedded JPEG preview only), video, PSD/AI/PDF, library management or image editing.
 - SVG supports a common subset only.
 - Very large PNG/TIFF/animations are limited by WIC and memory; very large JPEGs by entropy-decoding time.
 - The installer wizard is in English; the application itself supports Chinese and English.

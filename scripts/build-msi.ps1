@@ -39,6 +39,9 @@ if (-not $Version) {
 } else {
     $version = $Version
 }
+# MSI ProductVersion must be numeric; keep the pre-release label in the file name.
+$fullVersion = $version
+$version = $version.Split('-')[0]
 
 $app = Join-Path $root "dist\micasa.exe"
 if (-not (Test-Path $app)) {
@@ -70,7 +73,7 @@ if (Test-Path $objDir) {
 }
 New-Item -ItemType Directory -Path $objDir | Out-Null
 
-$out = Join-Path $root "dist\Micasa-$version-x64.msi"
+$out = Join-Path $root "dist\Micasa-$fullVersion-x64.msi"
 if (Test-Path $out) {
     Remove-Item $out -Force
 }
