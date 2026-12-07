@@ -1189,6 +1189,9 @@ impl App {
             ids.push(1);
             ids.push(2);
         }
+        if self.frame.is_some() {
+            ids.push(6);
+        }
         ids.extend_from_slice(&[3, 4, 5]);
         ids
     }
@@ -2041,6 +2044,7 @@ impl App {
                     3 => '\u{E946}',
                     4 => '\0',
                     5 => '\u{E711}',
+                    6 => '\u{E749}',
                     _ => '\0',
                 };
                 let slot =
@@ -2292,7 +2296,7 @@ impl App {
         let layout = self.layout();
         let w = 220.0 * d;
         let rows_h = 42.0 * d;
-        let h = rows_h * 4.0 + 12.0 * d;
+        let h = rows_h * 3.0 + 12.0 * d;
         let x = (layout.capsule.right - w).max(8.0 * d);
         let y = (layout.capsule.bottom + 8.0 * d).min(ch - h - 8.0 * d);
         let panel = rect(x, y, w, h);
@@ -2305,7 +2309,6 @@ impl App {
         self.menu_rects.clear();
         let rows = [
             (crate::i18n::t("设置", "Settings"), 0u8),
-            (crate::i18n::t("打印…", "Print…"), 4u8),
             (crate::i18n::t("语言", "Language"), 255u8),
             (crate::i18n::t("关于", "About"), 3u8),
         ];
@@ -2535,10 +2538,6 @@ impl App {
             Some(3) => {
                 self.menu_open = false;
                 self.about_open = true;
-            }
-            Some(4) => {
-                self.menu_open = false;
-                self.print_current();
             }
             _ => {
                 if !rect_contains(self.menu_panel, x, y) {
@@ -4158,6 +4157,7 @@ impl App {
                         }
                     }
                     5 => self.begin_close(),
+                    6 => self.print_current(),
                     _ => {}
                 }
             }
