@@ -4,7 +4,7 @@
 
 ## 本次新增
 
-- **360° 全景浏览**：2:1 equirectangular 图自动进入，窗口/全屏都支持；鼠标拖动转向，滚轮调 FOV，`0` 复位，`P` / `Esc` 退出；右上角显示 360°。全景纹理按 4096 长边单独解码。
+- **360° 全景浏览**：2:1 equirectangular 图自动进入，窗口/全屏都支持；鼠标拖动转向，滚轮调 FOV，`0` 复位，`P` / `Esc` 退出；右上角显示 360°，双击在 75° 与 35° FOV 之间切换。全景纹理按 4096 长边单独解码。
 - **常见 RAW 预览**：CR2 / CR3 / NEF / NRW / ARW / SR2 / SRF / RAF / DNG / ORF / RW2 / RWL / PEF / SRW 统一按内嵌 JPEG 预览支持，只读预览、不做完整 RAW 解码；默认不在目录里跟踪，可在设置里勾选“RAW 预览”。
 - **RAW 预览不提供旋转**：胶囊里的旋转按钮在 RAW 上隐藏，避免写坏容器。
 - **长按方向键加速**：第一次立即切一张，之后逐渐加快，约 2 秒达到最快；切换动画同步缩短，2 秒后直接瞬时切换。松开、失焦、菜单或到边界都会停止。
@@ -38,7 +38,7 @@ A beta that rounds out the viewing experience.
 
 ## New
 
-- **360° panorama:** 2:1 equirectangular images enter the sphere automatically in window or fullscreen; drag to look around, wheel to change FOV, `0` to reset, `P` / `Esc` to exit, with a 360° badge in the top-right. The panorama texture is decoded separately at 4096 long side.
+- **360° panorama:** 2:1 equirectangular images enter the sphere automatically in window or fullscreen; drag to look around, wheel to change FOV, `0` to reset, `P` / `Esc` to exit, with a 360° badge in the top-right and double-click toggling 75° / 35° FOV. The panorama texture is decoded separately at 4096 long side.
 - **Common RAW previews:** CR2 / CR3 / NEF / NRW / ARW / SR2 / SRF / RAF / DNG / ORF / RW2 / RWL / PEF / SRW show the embedded JPEG preview only; no full RAW decoding. RAW files are not tracked in folders by default; enable “RAW preview” in Settings.
 - **No rotation for RAW previews:** rotate buttons are hidden for RAW to avoid writing into the container.
 - **Hold arrow keys to accelerate:** the first press switches immediately, then speed ramps up and peaks around 2 seconds; the transition shortens and becomes instantaneous. Release, focus loss, menus or folder edges stop it.

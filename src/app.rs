@@ -372,6 +372,7 @@ struct App {
     pano_yaw: f32,
     pano_pitch: f32,
     pano_fov: f32,
+    pano_fov_target: f32,
     print_status: Option<(String, Instant)>,
 
     overlay_alpha: f32,
@@ -574,6 +575,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         pano_yaw: 0.0,
         pano_pitch: 0.0,
         pano_fov: 75.0_f32.to_radians(),
+        pano_fov_target: 75.0_f32.to_radians(),
         print_status: None,
         overlay_alpha: 1.0,
         last_input: Instant::now(),
@@ -887,6 +889,7 @@ impl App {
         self.pano_yaw = 0.0;
         self.pano_pitch = 0.0;
         self.pano_fov = 75.0_f32.to_radians();
+        self.pano_fov_target = 75.0_f32.to_radians();
         self.pano_gen += 1;
         self.loupe_active = false;
         self.loupe_view = None;
@@ -4048,6 +4051,19 @@ impl App {
                 }
             }
         }
+        if self.pano_active {
+            let diff = self.pano_fov_target - self.pano_fov;
+            if diff.abs() > 0.0005 {
+                let k = 1.0 - (-dt * 16.0).exp();
+                self.pano_fov += diff * k;
+                if (self.pano_fov_target - self.pano_fov).abs() < 0.0005 {
+                    self.pano_fov = self.pano_fov_target;
+                }
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+        }
 
         if self.prev.is_some() {
             self.transition = (self.transition + dt / self.transition_dur).min(1.0);
@@ -4260,7 +4276,7 @@ impl App {
             self.cursor_hidden = true;
         }
         // 放大后请求视口裁剪；不支持裁剪的格式保留整图精修
-        if (self.zoom_target - self.view.zoom).abs() < 0.01 {
+        if !self.pano_active && (self.zoom_target - self.view.zoom).abs() < 0.01 {
             if self.crop_supported() {
                 self.update_crop();
             } else if let Some(loaded) = &self.frame {
@@ -4811,6 +4827,18 @@ impl App {
             self.toggle_mode();
             return;
         }
+        if self.pano_active {
+            let default = 75.0_f32.to_radians();
+            let zoomed = 35.0_f32.to_radians();
+            self.pano_fov_target = if (self.pano_fov_target - default).abs() < 0.01 {
+                zoomed
+            } else {
+                default
+            };
+            self.last_input = Instant::now();
+            self.invalidate();
+            return;
+        }
         // 基点可能是智能缩放，不一定是 fit；双击在“基点”和 100% 之间切换。
         let base = self.base_zoom();
         let target_is_base = (self.zoom_target - base).abs() < 1e-4;
@@ -4868,6 +4896,7 @@ impl App {
         }
         if self.pano_active {
             self.pano_fov = (self.pano_fov - delta * 0.06).clamp(0.35, 1.6);
+            self.pano_fov_target = self.pano_fov;
             self.invalidate();
             return;
         }
@@ -5461,6 +5490,11 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
         v if v == VK_DOWN.0 => app.zoom_step(1.0 / 1.1),
         v if v == VK_F11.0 => app.toggle_mode(),
         v if v == VK_OEM_PLUS.0 || v == VK_ADD.0 => {
+            if app.pano_active {
+                app.pano_fov_target = (app.pano_fov_target / 1.1).clamp(0.35, 1.6);
+                app.invalidate();
+                return;
+            }
             let (vw, vh) = app.content();
             let fit = View::fit_zoom(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
             app.zoom_target = (app.zoom_target * 1.1).clamp(min_zoom(fit), max_zoom(fit));
@@ -5468,6 +5502,11 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
             app.show_zoom_hint();
         }
         v if v == VK_OEM_MINUS.0 || v == VK_SUBTRACT.0 => {
+            if app.pano_active {
+                app.pano_fov_target = (app.pano_fov_target * 1.1).clamp(0.35, 1.6);
+                app.invalidate();
+                return;
+            }
             let (vw, vh) = app.content();
             let fit = View::fit_zoom(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
             app.zoom_target = (app.zoom_target / 1.1).clamp(min_zoom(fit), max_zoom(fit));
@@ -5479,6 +5518,7 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
                 app.pano_yaw = 0.0;
                 app.pano_pitch = 0.0;
                 app.pano_fov = 75.0_f32.to_radians();
+                app.pano_fov_target = 75.0_f32.to_radians();
                 app.invalidate();
                 return;
             }
@@ -5489,6 +5529,11 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
             app.show_zoom_hint();
         }
         0x31 => {
+            if app.pano_active {
+                app.pano_fov_target = 75.0_f32.to_radians();
+                app.invalidate();
+                return;
+            }
             app.view
                 .set_zoom_centered(1.0, app.image_dims.0, app.image_dims.1);
             app.zoom_target = 1.0;
