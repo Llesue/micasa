@@ -28,7 +28,7 @@ The name is Spanish **mi casa** ("my home"). Photos should live in your folders,
 - **Large folders do not delay the first frame.** Folder lists are cached locally; the first frame only decodes the current image, while a background scan fills in the filmstrip and arrow navigation.
 - **Modern formats:** JPEG / PNG / APNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / HEIC / AVIF (depends on system codecs).
 - **RAW preview:** shows the camera's embedded JPEG preview for CR2 / CR3 / NEF / ARW / RAF / DNG / ORF / RW2 / PEF and more; no RAW decoding or demosaicing. RAW files are not tracked in folders by default; enable them in Settings.
-- **360° panorama:** 2:1 equirectangular images open as a sphere via `P` or the menu; drag to look around, wheel to change FOV.
+- **360° panorama:** 2:1 equirectangular images enter panorama mode automatically in window or fullscreen; drag to look around, wheel to change FOV, `P` or the menu exits, and a 360° badge appears in the top-right.
 - **Correct colours:** CMYK goes through Little CMS with the embedded ICC profile; CMYK TIFF is no longer mistaken for BGRA and rendered black; EXIF orientation is applied.
 - **Bounded memory for huge images:** base + viewport crop. A 100 MP JPEG uses about 90–100 MB at fit and 130–150 MB at 100% (depending on screen size).
 - **Zoom follows the cursor.** Double-click, wheel and keyboard all zoom around the anchor; both large and small images can be dragged freely, with no forced recentring; maximum 8×fit / 150%.
@@ -105,7 +105,7 @@ You can also drag an image onto the window or the exe.
 | Drag title strip | Move the window |
 | ← / → | Previous / next image; holding for ~2 s accelerates and eventually removes the transition |
 | ↑ / ↓ | Zoom in / out (1.1× per step, anchored at the viewport centre) |
-| P | Enter / exit 360° panorama (2:1 images only) |
+| P | Exit / re-enter 360° panorama (2:1 images enter automatically) |
 | M | Toggle the circular magnifier; while open, the wheel changes 2×/4×/8× |
 | R / Shift+R | Rotate 90° CW / CCW (writes EXIF orientation; buttons hide when unsupported) |
 | Ctrl+P | Print the current image / page |

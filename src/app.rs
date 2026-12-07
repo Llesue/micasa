@@ -366,6 +366,7 @@ struct App {
     loupe_req: Option<((f32, f32), f32)>,
     pano_active: bool,
     pano_available: bool,
+    pano_auto_attempted: bool,
     pano_ready: bool,
     pano_gen: u64,
     pano_yaw: f32,
@@ -567,6 +568,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         loupe_req: None,
         pano_active: false,
         pano_available: false,
+        pano_auto_attempted: false,
         pano_ready: false,
         pano_gen: 0,
         pano_yaw: 0.0,
@@ -929,6 +931,13 @@ impl App {
         if !self.loupe_active {
             return;
         }
+        if self.pano_active || self.view.zoom >= 0.999 {
+            self.loupe_active = false;
+            self.loupe_view = None;
+            self.loupe_gen += 1;
+            self.invalidate();
+            return;
+        }
         let Some((x, y)) = self.loupe_cursor else { return };
         let (vw, vh) = self.content();
         let (ix, iy, iw, ih) = self.view.image_rect(
@@ -1016,8 +1025,33 @@ impl App {
         let d = self.dpi;
         let r = LOUPE_DIAMETER * 0.5 * d;
         let margin = 8.0 * d;
-        let cx = x.clamp(r + margin, (vw - r - margin).max(r + margin));
-        let cy = y.clamp(r + margin, (vh - r - margin).max(r + margin));
+        let gap = 14.0 * d;
+        let dist = r + gap;
+        let candidates = [
+            (x + dist, y - dist),
+            (x - dist, y - dist),
+            (x + dist, y + dist),
+            (x - dist, y + dist),
+            (x + dist, y),
+            (x - dist, y),
+            (x, y - dist),
+            (x, y + dist),
+        ];
+        let mut center = None;
+        for (cand_x, cand_y) in candidates {
+            if cand_x >= r + margin
+                && cand_x <= vw - r - margin
+                && cand_y >= r + margin
+                && cand_y <= vh - r - margin
+            {
+                center = Some((cand_x, cand_y));
+                break;
+            }
+        }
+        let (cx, cy) = center.unwrap_or((
+            x.clamp(r + margin, (vw - r - margin).max(r + margin)),
+            y.clamp(r + margin, (vh - r - margin).max(r + margin)),
+        ));
         let circle = rect(cx - r, cy - r, r * 2.0, r * 2.0);
         self.renderer.fill_round(
             rect(cx - r + 2.0 * d, cy - r + 3.0 * d, r * 2.0, r * 2.0),
@@ -1044,13 +1078,19 @@ impl App {
             Color::rgba(255, 255, 255, 0.58),
             1.5 * d,
         );
-        let gap = 5.0 * d;
-        let arm = 2.0 * d;
+        // 十字准星放在放大圈外，标在真实光标位置。
+        let cgap = 3.0 * d;
+        let arm = 7.0 * d;
         let cc = Color::rgba(255, 255, 255, 0.88);
-        self.renderer.line(cx - gap - arm, cy, cx - gap, cy, cc, 1.0 * d);
-        self.renderer.line(cx + gap, cy, cx + gap + arm, cy, cc, 1.0 * d);
-        self.renderer.line(cx, cy - gap - arm, cx, cy - gap, cc, 1.0 * d);
-        self.renderer.line(cx, cy + gap, cx, cy + gap + arm, cc, 1.0 * d);
+        let shadow = Color::rgba(0, 0, 0, 0.55);
+        for (dx, dy, len) in [(1.0, 0.0, arm), (-1.0, 0.0, arm), (0.0, 1.0, arm), (0.0, -1.0, arm)] {
+            let x0 = x + dx * cgap;
+            let y0 = y + dy * cgap;
+            let x1 = x + dx * (cgap + len);
+            let y1 = y + dy * (cgap + len);
+            self.renderer.line(x0 + 1.0, y0 + 1.0, x1 + 1.0, y1 + 1.0, shadow, 2.2 * d);
+            self.renderer.line(x0, y0, x1, y1, cc, 1.0 * d);
+        }
     }
 
     fn release_crop(&mut self, reason: &str) {
@@ -1265,6 +1305,7 @@ impl App {
         self.loupe_gen += 1;
         self.pano_active = false;
         self.pano_available = false;
+        self.pano_auto_attempted = false;
         self.pano_ready = false;
         self.pano_gen += 1;
         self.error = None;
@@ -1423,6 +1464,14 @@ impl App {
                 if self.pano_active && !self.pano_available {
                     self.pano_active = false;
                     self.pano_ready = false;
+                }
+                if !frame.preview
+                    && self.pano_available
+                    && !self.pano_auto_attempted
+                    && !self.pano_active
+                {
+                    self.pano_auto_attempted = true;
+                    self.toggle_panorama();
                 }
                 log::line(&format!(
                     "frame {} {}x{}",
@@ -1879,6 +1928,7 @@ impl App {
         self.loupe_req = None;
         self.loupe_gen += 1;
         self.pano_active = false;
+        self.pano_auto_attempted = false;
         self.pano_ready = false;
         self.pano_gen += 1;
         self.crop = None;
@@ -2606,6 +2656,36 @@ impl App {
             }
         }
 
+        if self.pano_active {
+            let d = self.dpi;
+            let text = "360°";
+            let w = self.renderer.measure(text, 10.5 * d) + 18.0 * d;
+            let h = 22.0 * d;
+            let ba = self.overlay_alpha.max(0.45);
+            let pill = rect(
+                layout.capsule.right - w,
+                layout.capsule.bottom + 6.0 * d,
+                w,
+                h,
+            );
+            self.renderer
+                .fill_round(pill, 11.0 * d, Color::rgba(16, 16, 18, 0.62 * ba));
+            self.renderer.stroke_round(
+                pill,
+                11.0 * d,
+                Color::rgba(255, 255, 255, 0.16 * ba),
+                1.0,
+            );
+            self.renderer
+                .text(
+                    text,
+                    rect(pill.left, pill.top, w, h),
+                    10.5 * d,
+                    Color::rgba(255, 255, 255, 0.90 * ba),
+                    Align::Center,
+                )
+                .ok();
+        }
         self.draw_load_mark();
         self.draw_status_pills(vw, vh);
         self.draw_filmstrip(vw, vh);
@@ -4428,7 +4508,7 @@ impl App {
             if self.pano_active {
                 self.pano_yaw = (drag.cx as f32 - dx as f32 * 0.004)
                     .rem_euclid(std::f32::consts::TAU);
-                self.pano_pitch = (drag.cy as f32 - dy as f32 * 0.004).clamp(-1.45, 1.45);
+                self.pano_pitch = (drag.cy as f32 + dy as f32 * 0.004).clamp(-1.45, 1.45);
             } else {
                 let zoom = self.view.zoom;
                 self.view.cx = drag.cx - dx / zoom;
@@ -5298,7 +5378,10 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
         return;
     }
     if vk == 0x4D {
-        if app.pano_active {
+        if app.pano_active || app.view.zoom >= 0.999 {
+            app.loupe_active = false;
+            app.loupe_view = None;
+            app.invalidate();
             return;
         }
         app.loupe_active = !app.loupe_active;
