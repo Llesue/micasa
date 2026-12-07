@@ -7,8 +7,8 @@ use windows::core::Result;
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
-    D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
+    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DeviceContext, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP,
@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     ID2D1BitmapBrush1, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_PROPERTY_TYPE_MATRIX_5X4, ID2D1Effect, CLSID_D2D1ColorMatrix,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -89,6 +90,7 @@ pub struct Renderer {
     height: u32,
     checker_light: Option<ID2D1BitmapBrush1>,
     checker_dark: Option<ID2D1BitmapBrush1>,
+    invert_effect: Option<ID2D1Effect>,
     pub snapshot: Option<String>,
 }
 
@@ -160,6 +162,7 @@ impl Renderer {
 
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let invert_effect = d2d.CreateEffect(&CLSID_D2D1ColorMatrix).ok();
             crate::log::line("wic ok");
 
             Ok(Self {
@@ -179,6 +182,7 @@ impl Renderer {
                 height,
                 checker_light: None,
                 checker_dark: None,
+                invert_effect,
                 snapshot: None,
             })
         }
@@ -491,6 +495,76 @@ impl Renderer {
             self.checker_light = Some(brush.clone());
         }
         Some(brush)
+    }
+
+    /// 反色显示：用 D2D 颜色矩阵在预乘 BGRA 空间里反转 RGB，
+    /// 同时把 alpha 乘以 opacity，保持淡入淡出正确。
+    pub fn image_inverted(
+        &mut self,
+        bmp: &Bitmap,
+        dst: D2D_RECT_F,
+        opacity: f32,
+        pixelated: bool,
+        high_quality: bool,
+    ) {
+        let Some(effect) = self.invert_effect.clone() else {
+            if pixelated {
+                self.image_pixelated(bmp, dst, opacity);
+            } else {
+                self.image(bmp, dst, opacity, high_quality);
+            }
+            return;
+        };
+        unsafe {
+            let size = bmp.0.GetSize();
+            if size.width <= 0.0 || size.height <= 0.0 {
+                return;
+            }
+            let k = opacity.clamp(0.0, 1.0);
+            let matrix: [f32; 20] = [
+                -k, 0.0, 0.0, 0.0, // R input
+                0.0, -k, 0.0, 0.0, // G input
+                0.0, 0.0, -k, 0.0, // B input
+                k, k, k, k,        // A input
+                0.0, 0.0, 0.0, 0.0, // constant
+            ];
+            let bytes = std::slice::from_raw_parts(
+                matrix.as_ptr() as *const u8,
+                std::mem::size_of_val(&matrix),
+            );
+            if effect
+                .SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, bytes)
+                .is_err()
+            {
+                return;
+            }
+            effect.SetInput(0, &bmp.0, true);
+            let mut current = Matrix3x2::identity();
+            self.d2d.GetTransform(&mut current);
+            let transform = Matrix3x2::scale(
+                (dst.right - dst.left) / size.width,
+                (dst.bottom - dst.top) / size.height,
+            ) * Matrix3x2::translation(dst.left, dst.top)
+                * current;
+            self.d2d.SetTransform(&transform);
+            if let Ok(output) = effect.GetOutput() {
+                let mode = if pixelated {
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                } else if high_quality {
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+                } else {
+                    D2D1_INTERPOLATION_MODE_LINEAR
+                };
+                let _ = self.d2d.DrawImage(
+                    &output,
+                    None,
+                    None,
+                    mode,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+            }
+            self.d2d.SetTransform(&current);
+        }
     }
 
     /// 像素图标放大：最近邻，避免插值糊成一团

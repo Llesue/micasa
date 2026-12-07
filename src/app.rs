@@ -341,6 +341,7 @@ struct App {
     requested_side: u32,
     rotate_support: crate::rotate::Support,
     rot_anim: Option<RotAnim>,
+    inverted: bool,
     nav_hold: Option<NavHold>,
     nav_anim_scale: f32,
     print_status: Option<(String, Instant)>,
@@ -521,6 +522,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         requested_side: 0,
         rotate_support: crate::rotate::Support::Unknown,
         rot_anim: None,
+        inverted: false,
         nav_hold: None,
         nav_anim_scale: 1.0,
         print_status: None,
@@ -952,6 +954,7 @@ impl App {
         self.crop_key = None;
         self.rotate_support = crate::rotate::Support::Unknown;
         self.rot_anim = None;
+        self.inverted = false;
         self.error = None;
         self.load_mark = LoadMark::Pending {
             since: Instant::now(),
@@ -1541,6 +1544,7 @@ impl App {
         }
         self.gen += 1;
         self.page = page;
+        self.inverted = false;
         self.crop = None;
         self.crop_pending = false;
         self.crop_failed = false;
@@ -2001,7 +2005,11 @@ impl App {
                     ph as f32,
                 )
             };
-            self.renderer.image(&prev.bitmap, p_dst, a, !moving);
+            if self.inverted {
+                self.renderer.image_inverted(&prev.bitmap, p_dst, a, false, !moving);
+            } else {
+                self.renderer.image(&prev.bitmap, p_dst, a, !moving);
+            }
         }
         if let Some(loaded) = &self.frame {
             let a = if self.prev.is_some() {
@@ -2017,7 +2025,10 @@ impl App {
                 Some(g) => g.frames.get(g.index).unwrap_or(&loaded.bitmap),
                 None => &loaded.bitmap,
             };
-            if self.pixelated() {
+            let pixelated = self.pixelated();
+            if self.inverted {
+                self.renderer.image_inverted(bmp, dst, a, pixelated, hq);
+            } else if pixelated {
                 self.renderer.image_pixelated(bmp, dst, a);
             } else {
                 self.renderer.image(bmp, dst, a, hq);
@@ -2038,7 +2049,10 @@ impl App {
                 1.0
             } * e;
             let hq = !moving;
-            if self.pixelated() {
+            let pixelated = self.pixelated();
+            if self.inverted {
+                self.renderer.image_inverted(&c.bitmap, cdst, a, pixelated, hq);
+            } else if pixelated {
                 self.renderer.image_pixelated(&c.bitmap, cdst, a);
             } else {
                 self.renderer.image(&c.bitmap, cdst, a, hq);
@@ -4825,6 +4839,13 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
         }
     }
     if vk == 0x49 {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0
+            || (unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
+        if ctrl {
+            app.inverted = !app.inverted;
+            app.invalidate();
+            return;
+        }
         app.toggle_details();
         return;
     }
