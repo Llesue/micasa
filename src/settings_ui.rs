@@ -5,7 +5,8 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use crate::i18n::t;
 use crate::render::{rect, Align, Color, Renderer};
 use crate::settings::{
-    AlphaBg, FullscreenBg, ImageAnim, OpenZoom, OverlayIdle, Settings, WheelMode, FORMAT_GROUPS,
+    AlphaBg, BackgroundMode, FullscreenBg, ImageAnim, OpenZoom, OverlayIdle, Settings, WheelMode,
+    FORMAT_GROUPS,
 };
 
 const TEXT: Color = Color::rgba(255, 255, 255, 0.86);
@@ -190,7 +191,7 @@ impl SettingsUi {
         let formats_rows = FORMAT_GROUPS.len().div_ceil(3) as f32;
         let content_h = 10.0 * d
             + sec_h
-            + 3.0 * row_h
+            + 4.0 * row_h
             + gap
             + sec_h
             + 6.0 * row_h
@@ -292,6 +293,25 @@ impl SettingsUi {
                 ImageAnim::Off => 2,
             },
             1, left, right, cy, row_h, d, a,
+        );
+        cy += row_h;
+        self.row_segment(
+            r, t("背景", "Background"),
+            &[
+                t("亚克力", "Acrylic"),
+                "Mica",
+                "Mica Alt",
+                t("带色亚克力", "Tinted acrylic"),
+                t("图片模糊", "Image blur"),
+            ],
+            match s.background {
+                BackgroundMode::Acrylic => 0,
+                BackgroundMode::Mica => 1,
+                BackgroundMode::MicaAlt => 2,
+                BackgroundMode::TintedAcrylic => 3,
+                BackgroundMode::ImageBlur => 4,
+            },
+            9, left, right, cy, row_h, d, a,
         );
         cy += row_h;
         self.row_segment(
@@ -875,6 +895,15 @@ fn set_segment(s: &mut Settings, slot: usize, opt: usize) {
         }
         6 => {
             s.open_zoom = [OpenZoom::Smart, OpenZoom::Fit, OpenZoom::Actual][opt];
+        }
+        9 => {
+            s.background = [
+                BackgroundMode::Acrylic,
+                BackgroundMode::Mica,
+                BackgroundMode::MicaAlt,
+                BackgroundMode::TintedAcrylic,
+                BackgroundMode::ImageBlur,
+            ][opt];
         }
         _ => {}
     }

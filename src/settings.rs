@@ -56,6 +56,15 @@ pub enum FullscreenBg {
     Black,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundMode {
+    Acrylic,
+    Mica,
+    MicaAlt,
+    TintedAcrylic,
+    ImageBlur,
+}
+
 pub struct FormatGroup {
     pub key: &'static str,
     pub exts: &'static [&'static str],
@@ -93,6 +102,7 @@ pub struct Settings {
     pub details_default: bool,
     pub open_zoom: OpenZoom,
     pub fs_bg: FullscreenBg,
+    pub background: BackgroundMode,
 }
 
 impl Default for Settings {
@@ -109,6 +119,7 @@ impl Default for Settings {
             details_default: false,
             open_zoom: OpenZoom::Smart,
             fs_bg: FullscreenBg::Backdrop,
+            background: BackgroundMode::Acrylic,
         }
     }
 }
@@ -217,6 +228,15 @@ impl Settings {
                 "fs_bg" => {
                     s.fs_bg = if value == "black" { FullscreenBg::Black } else { FullscreenBg::Backdrop };
                 }
+                "background" => {
+                    s.background = match value {
+                        "mica" => BackgroundMode::Mica,
+                        "mica_alt" => BackgroundMode::MicaAlt,
+                        "tinted_acrylic" => BackgroundMode::TintedAcrylic,
+                        "image_blur" => BackgroundMode::ImageBlur,
+                        _ => BackgroundMode::Acrylic,
+                    };
+                }
                 _ => {}
             }
         }
@@ -264,6 +284,11 @@ impl Settings {
             }
             migrated = true;
         }
+        if version < 7 {
+            // v7 新增背景模式，默认亚克力
+            s.background = BackgroundMode::Acrylic;
+            migrated = true;
+        }
         crate::i18n::set(s.lang);
         if migrated {
             s.save();
@@ -277,7 +302,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=6\n");
+        let mut out = String::from("# micasa settings\nversion=7\n");
         out.push_str(&format!("lang={}\n", match self.lang {
             crate::i18n::Lang::Zh => "zh",
             crate::i18n::Lang::En => "en",
@@ -325,6 +350,13 @@ impl Settings {
         out.push_str(&format!("fs_bg={}\n", match self.fs_bg {
             FullscreenBg::Backdrop => "backdrop",
             FullscreenBg::Black => "black",
+        }));
+        out.push_str(&format!("background={}\n", match self.background {
+            BackgroundMode::Acrylic => "acrylic",
+            BackgroundMode::Mica => "mica",
+            BackgroundMode::MicaAlt => "mica_alt",
+            BackgroundMode::TintedAcrylic => "tinted_acrylic",
+            BackgroundMode::ImageBlur => "image_blur",
         }));
         if let Err(e) = std::fs::write(&path, out) {
             crate::log::line(&format!("settings save failed: {e}"));

@@ -35,7 +35,7 @@ use crate::files;
 use crate::log;
 use crate::render::{rect, Align, Bitmap, Color, Renderer, BG};
 use crate::scan::{ScanResult, Scanner, WM_SCAN_READY};
-use crate::settings::{AlphaBg, FullscreenBg, OpenZoom, Settings, WheelMode};
+use crate::settings::{AlphaBg, BackgroundMode, FullscreenBg, OpenZoom, Settings, WheelMode};
 use crate::settings_ui::{Action as SettingsAction, SettingsUi};
 use crate::thumbs::{ThumbWorker, WM_THUMB_READY};
 use crate::view::View;
@@ -351,7 +351,9 @@ struct App {
     drag: Option<Drag>,
     error: Option<String>,
     pressed_button: Option<u8>,
-    acrylic: bool,
+    system_bg: bool,
+    bg_blur: Option<Bitmap>,
+    bg_tint: Option<(u8, u8, u8)>,
     prev: Option<Loaded>,
     transition: f32,
     transition_dur: f32,
@@ -531,7 +533,9 @@ pub fn run(path: PathBuf) -> Result<()> {
         drag: None,
         error: None,
         pressed_button: None,
-        acrylic: false,
+        system_bg: false,
+        bg_blur: None,
+        bg_tint: None,
         prev: None,
         transition: 1.0,
         transition_dur: 0.18,
@@ -609,11 +613,17 @@ pub fn run(path: PathBuf) -> Result<()> {
 
     enter_fullscreen(hwnd, mon);
     log::line("fullscreen set");
-    let acrylic = crate::window::enable_acrylic(hwnd);
-    log::line(if acrylic { "acrylic on" } else { "acrylic off" });
+    let background = APP.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|app| app.settings.background)
+            .unwrap_or(BackgroundMode::Acrylic)
+    });
+    let system_bg = crate::window::set_backdrop(hwnd, background);
+    log::line(if system_bg { "system backdrop on" } else { "system backdrop off" });
     APP.with(|slot| {
         if let Some(app) = slot.borrow_mut().as_mut() {
-            app.acrylic = acrylic;
+            app.system_bg = system_bg;
         }
     });
     APP.with(|slot| {
@@ -749,6 +759,69 @@ impl App {
         // 静态图 base 只解到视口大小，细节交给 crop；动画/SVG 仍多留 1.5 倍。
         let factor = if self.static_crop_path() { 1.0 } else { 1.5 };
         (((w.max(h) as f64) * factor) as u32).clamp(1024, 8192)
+    }
+
+    /// 用当前已解码像素生成低分辨率背景和主色，不额外解码。
+    fn update_background_art(&mut self, pixels: &[u8], w: u32, h: u32) {
+        let mode = self.settings.background;
+        if !matches!(mode, BackgroundMode::ImageBlur | BackgroundMode::TintedAcrylic)
+            || w == 0
+            || h == 0
+            || pixels.len() < (w as usize * h as usize * 4)
+        {
+            return;
+        }
+        let max = 96u32;
+        let scale = (max as f64 / w.max(h) as f64).min(1.0);
+        let bw = ((w as f64 * scale).round() as u32).max(1);
+        let bh = ((h as f64 * scale).round() as u32).max(1);
+        let mut buf = vec![0u8; (bw * bh * 4) as usize];
+        let mut sum = [0u64; 3];
+        let mut n = 0u64;
+        for y in 0..bh {
+            for x in 0..bw {
+                let sx = (x as u64 * w as u64 / bw as u64) as u32;
+                let sy = (y as u64 * h as u64 / bh as u64) as u32;
+                let si = ((sy * w + sx) * 4) as usize;
+                let a = pixels[si + 3] as u32;
+                let bg = ((255 - a) / 255) as u32;
+                let r = (pixels[si + 2] as u32 + 20 * bg).min(255) as u8;
+                let g = (pixels[si + 1] as u32 + 20 * bg).min(255) as u8;
+                let b = (pixels[si] as u32 + 22 * bg).min(255) as u8;
+                let o = ((y * bw + x) * 4) as usize;
+                buf[o] = b;
+                buf[o + 1] = g;
+                buf[o + 2] = r;
+                buf[o + 3] = 255;
+                sum[0] += r as u64;
+                sum[1] += g as u64;
+                sum[2] += b as u64;
+                n += 1;
+            }
+        }
+        let n = n.max(1);
+        self.bg_tint = Some((
+            (sum[0] / n) as u8,
+            (sum[1] / n) as u8,
+            (sum[2] / n) as u8,
+        ));
+        if mode == BackgroundMode::ImageBlur {
+            if let Ok(bmp) = self.renderer.upload(bw, bh, &buf) {
+                self.bg_blur = Some(bmp);
+            }
+        }
+    }
+
+    fn refresh_background_art(&mut self) {
+        if !matches!(
+            self.settings.background,
+            BackgroundMode::ImageBlur | BackgroundMode::TintedAcrylic
+        ) {
+            return;
+        }
+        let Some(frame) = self.frame.take() else { return };
+        self.update_background_art(&frame.pixels, frame.width, frame.height);
+        self.frame = Some(frame);
     }
 
     fn release_crop(&mut self, reason: &str) {
@@ -955,6 +1028,8 @@ impl App {
         self.rotate_support = crate::rotate::Support::Unknown;
         self.rot_anim = None;
         self.inverted = false;
+        self.bg_blur = None;
+        self.bg_tint = None;
         self.error = None;
         self.load_mark = LoadMark::Pending {
             since: Instant::now(),
@@ -1080,6 +1155,12 @@ impl App {
         ));
         if frame.rotate != crate::rotate::Support::Unknown {
             self.rotate_support = frame.rotate;
+        }
+        if matches!(
+            self.settings.background,
+            BackgroundMode::ImageBlur | BackgroundMode::TintedAcrylic
+        ) {
+            self.update_background_art(&frame.pixels, frame.width, frame.height);
         }
         let analysis = sample_pixels(&frame.pixels);
         let hist = histogram(&analysis);
@@ -1399,6 +1480,7 @@ impl App {
         if let Some(h) = cover {
             crate::window::raise_cover(h);
         }
+        self.system_bg = crate::window::set_backdrop(self.hwnd, self.settings.background);
         // 先按新几何画一帧并提交，DWM 合成完成后再取消 cloak
         self.draw();
         crate::window::flush_composition();
@@ -1937,7 +2019,14 @@ impl App {
         }
 
         if self.mode == Mode::Fullscreen {
-            if self.settings.fs_bg == FullscreenBg::Backdrop {
+            if self.settings.background == BackgroundMode::ImageBlur {
+                self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
+                if let Some(bd) = &self.bg_blur {
+                    self.renderer.image(bd, rect(0.0, 0.0, fw, fh), 1.0, false);
+                }
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.45));
+            } else if self.settings.fs_bg == FullscreenBg::Backdrop {
                 self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
                 if let Some(bd) = &self.backdrop {
                     self.renderer.image(bd, rect(0.0, 0.0, fw, fh), 1.0, true);
@@ -1950,11 +2039,28 @@ impl App {
                     .fill(rect(0.0, 0.0, fw, fh), Color::rgb(0, 0, 0));
             }
         } else {
-            if !self.acrylic {
+            if self.settings.background == BackgroundMode::ImageBlur {
                 self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
+                if let Some(bd) = &self.bg_blur {
+                    self.renderer.image(bd, rect(0.0, 0.0, fw, fh), 1.0, false);
+                }
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.45));
+            } else {
+                if !self.system_bg {
+                    self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
+                }
+                if self.settings.background == BackgroundMode::TintedAcrylic {
+                    if let Some((r, g, b)) = self.bg_tint {
+                        self.renderer.fill(
+                            rect(0.0, 0.0, fw, fh),
+                            Color::rgba(r, g, b, 0.18),
+                        );
+                    }
+                }
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.45));
             }
-            self.renderer
-                .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.45));
         }
 
         let (ix, iy, iw, ih) =
@@ -2711,6 +2817,8 @@ impl App {
             SettingsAction::Changed | SettingsAction::Reset => {}
         }
         self.settings.save();
+        self.system_bg = crate::window::set_backdrop(self.hwnd, self.settings.background);
+        self.refresh_background_art();
         self.image_anim = self.settings.image_anim.enabled(self.animations);
         if self.settings.nav_bar {
             self.film.center_pending = true;

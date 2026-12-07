@@ -401,9 +401,12 @@ pub fn set_chrome(hwnd: HWND, fullscreen: bool) {
     }
 }
 
-pub fn enable_acrylic(hwnd: HWND) -> bool {
+/// 应用窗口背景材质。返回 true 表示系统材质正在生效。
+/// Mica/Mica Alt 需要 Win11 22H2+，失败时回退亚克力；ImageBlur 会关闭系统材质。
+pub fn set_backdrop(hwnd: HWND, mode: crate::settings::BackgroundMode) -> bool {
+    use crate::settings::BackgroundMode;
     unsafe {
-        // 让整个客户区都算作"扩展框架"，DWM 的背景材质才能透出来
+        // 让整个客户区都算作“扩展框架”，DWM 背景材质才能透出来
         let margins = MARGINS {
             cxLeftWidth: -1,
             cyTopHeight: -1,
@@ -412,22 +415,37 @@ pub fn enable_acrylic(hwnd: HWND) -> bool {
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-        // Win11 22H2+
-        let value: u32 = 3; // DWMSBT_TRANSIENTWINDOW
+        let kind: u32 = match mode {
+            BackgroundMode::Mica => 2,        // DWMSBT_MAINWINDOW
+            BackgroundMode::MicaAlt => 4,     // DWMSBT_TABBEDWINDOW
+            BackgroundMode::Acrylic
+            | BackgroundMode::TintedAcrylic => 3, // DWMSBT_TRANSIENTWINDOW
+            BackgroundMode::ImageBlur => 1,   // DWMSBT_NONE
+        };
         if DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
-            &value as *const u32 as *const core::ffi::c_void,
+            &kind as *const u32 as *const core::ffi::c_void,
             4,
         )
         .is_ok()
         {
-            return true;
+            return !matches!(mode, BackgroundMode::ImageBlur);
         }
 
-        // Win10 1809+
+        // Win10 1809+：没有 Mica，统一回退到亚克力
+        if matches!(mode, BackgroundMode::ImageBlur) {
+            let _ = set_accent(hwnd, 0);
+            return false;
+        }
+        set_accent(hwnd, 4)
+    }
+}
+
+unsafe fn set_accent(hwnd: HWND, state: i32) -> bool {
+    unsafe {
         let mut policy = AccentPolicy {
-            state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+            state,
             flags: 2,
             gradient_color: 0x0000_0000,
             animation_id: 0,
