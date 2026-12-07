@@ -9,6 +9,9 @@ use std::path::Path;
 
 /// 顺时针 / 逆时针旋转 90°。成功返回，失败返回给用户看的消息。
 pub fn rotate(path: &Path, clockwise: bool) -> Result<(), String> {
+    if crate::raw::is_raw(path) {
+        return Err("RAW 预览不支持旋转".to_string());
+    }
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -53,6 +56,9 @@ pub enum Support {
 
 /// 打开文件后探测一次：格式、可写、是否存在 EXIF Orientation 槽位。
 pub fn probe(path: &Path) -> Support {
+    if crate::raw::is_raw(path) {
+        return Support::UnsupportedFormat;
+    }
     let mut file = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(f) => f,
         Err(_) => {

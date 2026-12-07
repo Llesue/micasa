@@ -230,10 +230,10 @@ pub fn load(path: &Path, dims: (u32, u32)) -> Details {
             ),
         ),
     ];
-    if ext == "CR2" {
+    if crate::raw::is_raw(path) {
         file_rows.push((
             t("预览", "Preview").to_string(),
-            t("CR2 内嵌 JPEG", "CR2 embedded JPEG").to_string(),
+            t("RAW 内嵌 JPEG", "RAW embedded JPEG").to_string(),
         ));
     }
     if let Some(store) = &store {

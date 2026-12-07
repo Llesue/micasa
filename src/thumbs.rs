@@ -164,7 +164,11 @@ fn decode_thumb(
                                     .CopyPixels(std::ptr::null(), stride, &mut buf)
                                     .is_ok()
                                 {
-                                    let orientation = crate::files::exif_orientation(path);
+                                    let orientation = if crate::raw::is_raw(path) {
+                                        crate::raw::orientation(path)
+                                    } else {
+                                        crate::files::exif_orientation(path)
+                                    };
                                     let (buf, w, h) =
                                         crate::decode::apply_orientation(buf, tw, th, orientation);
                                     let (mut buf, w, h) = box_down(buf, w, h, target);
@@ -211,7 +215,11 @@ fn decode_thumb(
         if sw == 0 || sh == 0 {
             return Err("尺寸为 0".into());
         }
-        let orientation = crate::files::exif_orientation(path);
+        let orientation = if crate::raw::is_raw(path) {
+            crate::raw::orientation(path)
+        } else {
+            crate::files::exif_orientation(path)
+        };
         let is_cmyk = frame
             .GetPixelFormat()
             .map(|g| g == GUID_WICPixelFormat32bppCMYK)

@@ -86,7 +86,13 @@ pub const FORMAT_GROUPS: &[FormatGroup] = &[
     FormatGroup { key: "jxr", exts: &["jxr", "wdp", "hdp"] },
     FormatGroup { key: "dds", exts: &["dds"] },
     FormatGroup { key: "svg", exts: &["svg", "svgz"] },
-    FormatGroup { key: "cr2", exts: &["cr2"] },
+    FormatGroup {
+        key: "raw",
+        exts: &[
+            "cr2", "cr3", "nef", "nrw", "arw", "sr2", "srf", "raf", "dng", "orf", "rw2", "rwl",
+            "pef", "srw", "3fr", "iiq",
+        ],
+    },
 ];
 
 #[derive(Clone)]
@@ -129,7 +135,7 @@ impl Default for Settings {
 fn default_formats() -> [bool; FORMAT_GROUPS.len()] {
     let mut formats = [true; FORMAT_GROUPS.len()];
     for (i, group) in FORMAT_GROUPS.iter().enumerate() {
-        if matches!(group.key, "webp_anim" | "heic" | "avif") {
+        if matches!(group.key, "webp_anim" | "heic" | "avif" | "raw") {
             formats[i] = false;
         }
     }
@@ -289,6 +295,13 @@ impl Settings {
             s.background = BackgroundMode::Acrylic;
             migrated = true;
         }
+        if version < 8 {
+            // v8：常见 RAW 合并为一个默认关闭的预览格式组
+            if let Some(i) = FORMAT_GROUPS.iter().position(|g| g.key == "raw") {
+                s.formats[i] = false;
+            }
+            migrated = true;
+        }
         crate::i18n::set(s.lang);
         if migrated {
             s.save();
@@ -302,7 +315,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=7\n");
+        let mut out = String::from("# micasa settings\nversion=8\n");
         out.push_str(&format!("lang={}\n", match self.lang {
             crate::i18n::Lang::Zh => "zh",
             crate::i18n::Lang::En => "en",

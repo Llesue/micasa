@@ -407,7 +407,7 @@ pub(crate) fn open_decoder(
 ) -> std::result::Result<Opened, String> {
     // CR2：只喂内嵌 JPEG 预览给 WIC。这样不会触发完整 RAW 解码，
     // 也不会出现“先正常、一秒后变紫”的 RAW 渲染层。
-    if crate::raw::is_cr2(path) {
+    if crate::raw::is_raw(path) {
         let bytes = crate::raw::preview_jpeg(path).ok_or_else(|| CR2_NO_PREVIEW.to_string())?;
         return open_decoder_bytes(factory, path, bytes);
     }
@@ -589,7 +589,11 @@ fn decode_preview(factory: &IWICImagingFactory, path: &std::path::Path, gen: u64
                 let mut sh = 0u32;
                 let _ = frame.GetSize(&mut sw, &mut sh);
                 if sw > 0 && sh > 0 {
-                    let orientation = files::exif_orientation(path);
+                    let orientation = if crate::raw::is_raw(path) {
+                        crate::raw::orientation(path)
+                    } else {
+                        files::exif_orientation(path)
+                    };
                     let count = decoder.GetFrameCount().unwrap_or(1).max(1);
                     known = Some((sw, sh, orientation, count));
                     let (dw, dh) = if orientation >= 5 { (sh, sw) } else { (sw, sh) };
@@ -719,7 +723,7 @@ fn shell_preview_frame(
 
 /// JPEG 没有 alpha 通道；其他格式扫一遍，避免给不透明图白画背景。
 fn alpha_capable(path: &std::path::Path) -> bool {
-    if crate::raw::is_cr2(path) {
+    if crate::raw::is_raw(path) {
         return false;
     }
     match path
@@ -845,7 +849,7 @@ fn decode_one(
     let is_svg = matches!(ext.as_str(), "svg" | "svgz");
     // CR2 走的是内嵌 JPEG，DCT 分级裁剪同样适用。
     let is_jpeg =
-        matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif") || crate::raw::is_cr2(path);
+        matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif") || crate::raw::is_raw(path);
 
     if crop.is_some() {
         let is_anim =
@@ -964,7 +968,7 @@ fn decode_one(
 
     let opened = match open_decoder(factory, path) {
         Ok(o) => o,
-        Err(e) if crate::raw::is_cr2(path) && e == CR2_NO_PREVIEW => {
+        Err(e) if crate::raw::is_raw(path) && e == CR2_NO_PREVIEW => {
             return Err(t("该 CR2 没有可用预览", "No embedded preview in this CR2").into());
         }
         Err(e) => return Err(e),
@@ -986,7 +990,11 @@ fn decode_one(
             return Err(t("图像尺寸为 0", "Image size is 0").into());
         }
 
-        let orientation = files::exif_orientation(path);
+        let orientation = if crate::raw::is_raw(path) {
+            crate::raw::orientation(path)
+        } else {
+            files::exif_orientation(path)
+        };
         let (disp_w, disp_h) = if orientation >= 5 { (sh, sw) } else { (sw, sh) };
 
         // 把显示方向裁剪矩形映射回文件原始方向，WIC 只认原始方向。
