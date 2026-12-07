@@ -25,7 +25,7 @@
              Platform="x64" />
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of Micasa is already installed." />
-    <MediaTemplate EmbedCab="yes" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <Icon Id="MicasaIcon" SourceFile="$(var.AppIcon)" />
     <Property Id="ARPPRODUCTICON" Value="MicasaIcon" />
