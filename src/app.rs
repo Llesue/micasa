@@ -1493,6 +1493,9 @@ impl App {
         self.index = next;
         self.path = self.folder[next].clone();
         self.film.center_pending = true;
+        // 当前项优先：丢掉旧位置排队中的缩略图请求，已加载的仍保留。
+        self.strip_gen += 1;
+        self.thumb_worker.set_gen(self.strip_gen);
         self.open_current();
         true
     }
@@ -1774,6 +1777,8 @@ impl App {
         self.index = idx;
         self.path = self.folder[idx].clone();
         self.film.center_pending = true;
+        self.strip_gen += 1;
+        self.thumb_worker.set_gen(self.strip_gen);
         self.open_current();
     }
 
@@ -3115,6 +3120,8 @@ impl App {
         let t = ((self.index as f32 + 0.5) * sw - view * 0.5).clamp(0.0, max_scroll);
         self.film.target = t;
         self.film.center_pending = false;
+        self.strip_gen += 1;
+        self.thumb_worker.set_gen(self.strip_gen);
     }
 
     fn draw_status_pills(&mut self, vw: f32, vh: f32) {
@@ -3221,7 +3228,7 @@ impl App {
             .min(self.folder.len() as isize)
             .max(0) as usize;
         let target_px = (slot_h * 2.0).clamp(96.0, 320.0) as u32;
-        let mut missing: Vec<PathBuf> = Vec::new();
+        let mut missing: Vec<(usize, PathBuf)> = Vec::new();
         let pad = 2.5 * d;
         let gap = 2.0 * d;
 
@@ -3259,7 +3266,7 @@ impl App {
                     );
                     self.renderer.image(bmp, dst, 1.0, false);
                 }
-                _ => missing.push(path),
+                _ => missing.push((i, path)),
             }
             if selected {
                 self.renderer.stroke_round(
@@ -3291,9 +3298,15 @@ impl App {
             )
             .ok();
 
-        for path in missing {
-            self.thumbs.insert(path.clone(), ThumbState::Loading);
-            self.thumb_worker.request(self.strip_gen, path, target_px);
+        // 滚动动画未停时先不请求，避免把沿途经过的槽位灌进队列。
+        if (self.film.scroll - self.film.target).abs() <= 0.5 {
+            missing.sort_by_key(|(i, _)| {
+                ((*i as isize - self.index as isize).abs(), *i)
+            });
+            for (_, path) in missing {
+                self.thumbs.insert(path.clone(), ThumbState::Loading);
+                self.thumb_worker.request(self.strip_gen, path, target_px);
+            }
         }
     }
 

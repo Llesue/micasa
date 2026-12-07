@@ -131,7 +131,60 @@ fn decode_thumb(
 ) -> Result<Thumb, String> {
     let target = target.clamp(64, 512);
 
-    // Explorer 已经缓存过的缩略图最快，而且方向/裁切都由 Shell 处理好了。
+    // 1) 优先用文件内嵌缩略图。JPEG/CR2/RAW 预览通常自带 160 px，
+    //    比整图缩放便宜一个数量级。
+    let opened = crate::decode::open_decoder(factory, path).ok();
+    if let Some(opened) = &opened {
+        unsafe {
+            if let Ok(frame) = opened.decoder.GetFrame(0) {
+                if let Ok(thumb) = frame.GetThumbnail() {
+                    let mut tw = 0u32;
+                    let mut th = 0u32;
+                    let _ = thumb.GetSize(&mut tw, &mut th);
+                    let cmyk = thumb
+                        .GetPixelFormat()
+                        .map(|g| g == GUID_WICPixelFormat32bppCMYK)
+                        .unwrap_or(false);
+                    if tw > 0 && th > 0 && !cmyk {
+                        if let Ok(converter) = factory.CreateFormatConverter() {
+                            if converter
+                                .Initialize(
+                                    &thumb,
+                                    &GUID_WICPixelFormat32bppPBGRA,
+                                    windows::Win32::Graphics::Imaging::WICBitmapDitherTypeNone,
+                                    None,
+                                    0.0,
+                                    Default::default(),
+                                )
+                                .is_ok()
+                            {
+                                let stride = tw * 4;
+                                let mut buf = vec![0u8; (stride * th) as usize];
+                                if converter
+                                    .CopyPixels(std::ptr::null(), stride, &mut buf)
+                                    .is_ok()
+                                {
+                                    let orientation = crate::files::exif_orientation(path);
+                                    let (buf, w, h) =
+                                        crate::decode::apply_orientation(buf, tw, th, orientation);
+                                    let (mut buf, w, h) = box_down(buf, w, h, target);
+                                    round_thumb(&mut buf, w, h);
+                                    return Ok(Thumb {
+                                        path: path.to_path_buf(),
+                                        width: w,
+                                        height: h,
+                                        pixels: buf,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Explorer 已经缓存过的缩略图，方向/裁切由 Shell 处理好了。
     if let Some(t) = crate::shellthumb::cached(path, (target * 2).clamp(96, 1024)) {
         let (mut buf, w, h) = box_down(t.pixels, t.width, t.height, target);
         round_thumb(&mut buf, w, h);
@@ -143,8 +196,11 @@ fn decode_thumb(
         });
     }
 
+    let opened = match opened {
+        Some(o) => o,
+        None => return Err("打开失败".into()),
+    };
     unsafe {
-        let opened = crate::decode::open_decoder(factory, path)?;
         let decoder = &opened.decoder;
         let frame = decoder
             .GetFrame(0)
