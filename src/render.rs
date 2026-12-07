@@ -24,11 +24,20 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ELLIPSE, D2D1_LAYER_OPTIONS1, D2D1_LAYER_PARAMETERS1,
     ID2D1Geometry, ID2D1Layer,
 };
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
+};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11_BUFFER_DESC, D3D11_SUBRESOURCE_DATA,
+    D3D11_SAMPLER_DESC, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_TEXTURE_ADDRESS_WRAP, D3D11_COMPARISON_NEVER, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_VIEWPORT, ID3D11Buffer, ID3D11PixelShader, ID3D11VertexShader,
+    ID3D11SamplerState, ID3D11ShaderResourceView,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS,
@@ -57,6 +66,15 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
+
+struct PanoState {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    cb: ID3D11Buffer,
+    srv: Option<ID3D11ShaderResourceView>,
+    _tex: Option<ID3D11Texture2D>,
+}
 
 #[derive(Clone, Copy)]
 pub struct Color(pub f32, pub f32, pub f32, pub f32);
@@ -94,6 +112,7 @@ pub struct Renderer {
     checker_light: Option<ID2D1BitmapBrush1>,
     checker_dark: Option<ID2D1BitmapBrush1>,
     invert_effect: Option<ID2D1Effect>,
+    pano: Option<PanoState>,
     layer: Option<ID2D1Layer>,
     pub snapshot: Option<String>,
 }
@@ -188,6 +207,7 @@ impl Renderer {
                 checker_light: None,
                 checker_dark: None,
                 invert_effect,
+                pano: None,
                 layer: None,
                 snapshot: None,
             })
@@ -501,6 +521,314 @@ impl Renderer {
             self.checker_light = Some(brush.clone());
         }
         Some(brush)
+    }
+
+    fn ensure_pano(&mut self) -> bool {
+        if self.pano.is_some() {
+            return true;
+        }
+        unsafe {
+            let vs_src = r#"
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+VSOut vs_main(uint id : SV_VertexID) {
+    float2 p = float2((id == 2) ? 3.0 : -1.0, (id == 1) ? 3.0 : -1.0);
+    VSOut o;
+    o.pos = float4(p, 0.0, 1.0);
+    o.uv = float2((p.x + 1.0) * 0.5, 1.0 - (p.y + 1.0) * 0.5);
+    return o;
+}
+"#;
+            let ps_src = r#"
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+cbuffer Pano : register(b0) {
+    float4 right;
+    float4 up;
+    float4 forward;
+    float4 params;
+};
+Texture2D tex : register(t0);
+SamplerState samp : register(s0);
+float4 ps_main(VSOut i) : SV_Target {
+    float2 ndc = i.uv * 2.0 - 1.0;
+    float tanHalf = params.x;
+    float aspect = params.y;
+    float3 dir = normalize(forward.xyz
+        + ndc.x * tanHalf * aspect * right.xyz
+        - ndc.y * tanHalf * up.xyz);
+    float lon = atan2(dir.x, dir.z);
+    float lat = asin(clamp(dir.y, -1.0, 1.0));
+    float2 uv = float2(lon / 6.28318530718 + 0.5, 0.5 - lat / 3.14159265359);
+    return tex.Sample(samp, uv);
+}
+"#;
+            let compile = |src: &str, entry: &'static [u8], target: &'static [u8]| -> Option<ID3DBlob> {
+                let mut code = None;
+                let mut err = None;
+                if D3DCompile(
+                    src.as_ptr() as *const core::ffi::c_void,
+                    src.len(),
+                    None,
+                    None,
+                    None,
+                    windows::core::PCSTR(entry.as_ptr()),
+                    windows::core::PCSTR(target.as_ptr()),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut err),
+                )
+                .is_err()
+                {
+                    if let Some(e) = err {
+                        let bytes = std::slice::from_raw_parts(
+                            e.GetBufferPointer() as *const u8,
+                            e.GetBufferSize(),
+                        );
+                        crate::log::line(&format!(
+                            "pano shader error: {}",
+                            String::from_utf8_lossy(bytes)
+                        ));
+                    }
+                    return None;
+                }
+                code
+            };
+            let Some(vs_blob) = compile(vs_src, b"vs_main\0", b"vs_5_0\0") else {
+                return false;
+            };
+            let Some(ps_blob) = compile(ps_src, b"ps_main\0", b"ps_5_0\0") else {
+                return false;
+            };
+            let mut vs = None;
+            let mut ps = None;
+            let mut sampler = None;
+            let mut cb = None;
+            if self
+                .device
+                .CreateVertexShader(
+                    std::slice::from_raw_parts(
+                        vs_blob.GetBufferPointer() as *const u8,
+                        vs_blob.GetBufferSize(),
+                    ),
+                    None,
+                    Some(&mut vs),
+                )
+                .is_err()
+            {
+                return false;
+            }
+            if self
+                .device
+                .CreatePixelShader(
+                    std::slice::from_raw_parts(
+                        ps_blob.GetBufferPointer() as *const u8,
+                        ps_blob.GetBufferSize(),
+                    ),
+                    None,
+                    Some(&mut ps),
+                )
+                .is_err()
+            {
+                return false;
+            }
+            let sd = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_WRAP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: f32::MAX,
+            };
+            if self
+                .device
+                .CreateSamplerState(&sd, Some(&mut sampler))
+                .is_err()
+            {
+                return false;
+            }
+            let bd = D3D11_BUFFER_DESC {
+                ByteWidth: 64,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            if self.device.CreateBuffer(&bd, None, Some(&mut cb)).is_err() {
+                return false;
+            }
+            self.pano = Some(PanoState {
+                vs: vs.unwrap(),
+                ps: ps.unwrap(),
+                sampler: sampler.unwrap(),
+                cb: cb.unwrap(),
+                srv: None,
+                _tex: None,
+            });
+            true
+        }
+    }
+
+    /// 上传 equirectangular 全景图到 GPU。像素是预乘 BGRA。
+    pub fn pano_set_image(&mut self, width: u32, height: u32, pixels: &[u8]) -> bool {
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return false;
+        }
+        if pixels.len() < (width as usize * height as usize * 4) {
+            return false;
+        }
+        if !self.ensure_pano() {
+            return false;
+        }
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let data = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr() as *const core::ffi::c_void,
+                SysMemPitch: width * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex = None;
+            let mut srv = None;
+            if self
+                .device
+                .CreateTexture2D(&desc, Some(&data), Some(&mut tex))
+                .is_err()
+            {
+                return false;
+            }
+            let tex = tex.unwrap();
+            if self
+                .device
+                .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                .is_err()
+            {
+                return false;
+            }
+            if let Some(pano) = &mut self.pano {
+                pano._tex = Some(tex);
+                pano.srv = srv;
+            }
+            true
+        }
+    }
+
+    /// 先渲染 360 全景到交换链，再让 D2D 在同一表面上画 UI。
+    pub fn begin_panorama(
+        &mut self,
+        yaw: f32,
+        pitch: f32,
+        fov: f32,
+        aspect: f32,
+    ) -> bool {
+        if !self.ensure_pano() {
+            return false;
+        }
+        let Some(pano) = &self.pano else { return false };
+        let Some(srv) = &pano.srv else { return false };
+        let (vs, ps, sampler, cb, srv) = (
+            pano.vs.clone(),
+            pano.ps.clone(),
+            pano.sampler.clone(),
+            pano.cb.clone(),
+            srv.clone(),
+        );
+        unsafe {
+            let back: ID3D11Texture2D = match self.swap.GetBuffer(0) {
+                Ok(b) => b,
+                Err(_) => return false,
+            };
+            let mut rtv = None;
+            if self
+                .device
+                .CreateRenderTargetView(&back, None, Some(&mut rtv))
+                .is_err()
+            {
+                return false;
+            }
+            let rtv = rtv.unwrap();
+            let ctx = &self.context;
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: self.width as f32,
+                Height: self.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            ctx.RSSetViewports(Some(&[vp]));
+            ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+
+            let (sy, cy) = yaw.sin_cos();
+            let (sp, cp) = pitch.sin_cos();
+            let forward = [cp * sy, sp, cp * cy];
+            let right = [cy, 0.0, -sy];
+            let up = [
+                forward[1] * right[2] - forward[2] * right[1],
+                forward[2] * right[0] - forward[0] * right[2],
+                forward[0] * right[1] - forward[1] * right[0],
+            ];
+            let tan_half = (fov * 0.5).tan();
+            let data: [f32; 16] = [
+                right[0], right[1], right[2], 0.0,
+                up[0], up[1], up[2], 0.0,
+                forward[0], forward[1], forward[2], 0.0,
+                tan_half, aspect, 0.0, 0.0,
+            ];
+            ctx.UpdateSubresource(
+                &cb,
+                0,
+                None,
+                data.as_ptr() as *const core::ffi::c_void,
+                0,
+                0,
+            );
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&vs, None);
+            ctx.PSSetShader(&ps, None);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(cb)]));
+            ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
+            ctx.PSSetSamplers(0, Some(&[Some(sampler)]));
+            ctx.Draw(3, 0);
+
+            let surface: IDXGISurface = match back.cast() {
+                Ok(s) => s,
+                Err(_) => return false,
+            };
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let Ok(target) = self.d2d.CreateBitmapFromDxgiSurface(&surface, Some(&props)) else {
+                return false;
+            };
+            self.d2d.SetTarget(&target);
+            self.d2d.BeginDraw();
+            self.d2d.SetTransform(&Matrix3x2::identity());
+        }
+        true
     }
 
     /// 圆形裁剪：放大镜和圆形转场共用。

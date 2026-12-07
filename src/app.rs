@@ -344,6 +344,7 @@ struct App {
     backdrop: Option<Bitmap>,
     decoder: Decoder,
     loupe_decoder: Decoder,
+    pano_decoder: Decoder,
     scanner: Scanner,
     gen: u64,
     scan_gen: u64,
@@ -363,6 +364,13 @@ struct App {
     loupe_gen: u64,
     loupe_next: Instant,
     loupe_req: Option<((f32, f32), f32)>,
+    pano_active: bool,
+    pano_available: bool,
+    pano_ready: bool,
+    pano_gen: u64,
+    pano_yaw: f32,
+    pano_pitch: f32,
+    pano_fov: f32,
     print_status: Option<(String, Instant)>,
 
     overlay_alpha: f32,
@@ -510,6 +518,7 @@ pub fn run(path: PathBuf) -> Result<()> {
     }
     let decoder = Decoder::spawn(hwnd);
     let loupe_decoder = Decoder::spawn(hwnd);
+    let pano_decoder = Decoder::spawn(hwnd);
     let thumb_worker = ThumbWorker::spawn(hwnd);
     let scanner = Scanner::spawn(hwnd);
     let settings = Settings::load();
@@ -536,6 +545,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         backdrop,
         decoder,
         loupe_decoder,
+        pano_decoder,
         scanner,
         gen: 0,
         scan_gen: 0,
@@ -555,6 +565,13 @@ pub fn run(path: PathBuf) -> Result<()> {
         loupe_gen: 0,
         loupe_next: Instant::now(),
         loupe_req: None,
+        pano_active: false,
+        pano_available: false,
+        pano_ready: false,
+        pano_gen: 0,
+        pano_yaw: 0.0,
+        pano_pitch: 0.0,
+        pano_fov: 75.0_f32.to_radians(),
         print_status: None,
         overlay_alpha: 1.0,
         last_input: Instant::now(),
@@ -852,6 +869,62 @@ impl App {
         self.frame = Some(frame);
     }
 
+    fn toggle_panorama(&mut self) {
+        if self.pano_active {
+            self.pano_active = false;
+            self.pano_ready = false;
+            self.pano_gen += 1;
+            self.invalidate();
+            return;
+        }
+        if !self.pano_available || self.frame.is_none() {
+            return;
+        }
+        self.pano_active = true;
+        self.pano_ready = false;
+        self.pano_yaw = 0.0;
+        self.pano_pitch = 0.0;
+        self.pano_fov = 75.0_f32.to_radians();
+        self.pano_gen += 1;
+        self.loupe_active = false;
+        self.loupe_view = None;
+        self.pano_next_use_base();
+        self.pano_decoder
+            .request(self.path.clone(), self.pano_gen, 4096, self.page);
+        self.last_input = Instant::now();
+        self.invalidate();
+    }
+
+    fn pano_next_use_base(&mut self) {
+        let Some(frame) = &self.frame else { return };
+        if self
+            .renderer
+            .pano_set_image(frame.width, frame.height, &frame.pixels)
+        {
+            self.pano_ready = true;
+        }
+    }
+
+    fn apply_pano_frame(&mut self, frame: Frame) {
+        if frame.gen != self.pano_gen {
+            return;
+        }
+        if frame.preview || frame.width == 0 || frame.height == 0 {
+            return;
+        }
+        if self
+            .renderer
+            .pano_set_image(frame.width, frame.height, &frame.pixels)
+        {
+            self.pano_ready = true;
+            log::line(&format!(
+                "pano texture {}x{}",
+                frame.width, frame.height
+            ));
+            self.invalidate();
+        }
+    }
+
     fn tick_loupe(&mut self, now: Instant) {
         if !self.loupe_active {
             return;
@@ -891,10 +964,6 @@ impl App {
         }
         self.loupe_next = now + Duration::from_millis(40);
         self.loupe_gen += 1;
-        log::line(&format!(
-            "loupe cur={:.0},{:.0} dims={:.0}x{:.0} img={:.0},{:.0} crop={:.0},{:.0} {:.0}x{:.0} f={}",
-            x, y, img_w, img_h, img_x, img_y, cx, cy, cw, ch, self.loupe_factor
-        ));
         self.loupe_req = Some(((x, y), self.loupe_factor));
         let target = (LOUPE_DIAMETER * self.dpi).round() as u32;
         self.loupe_decoder.crop(
@@ -940,7 +1009,7 @@ impl App {
     }
 
     fn draw_loupe(&mut self, vw: f32, vh: f32) {
-        if !self.loupe_active {
+        if !self.loupe_active || self.pano_active {
             return;
         }
         let Some((x, y)) = self.loupe_cursor else { return };
@@ -1194,6 +1263,10 @@ impl App {
         self.loupe_view = None;
         self.loupe_req = None;
         self.loupe_gen += 1;
+        self.pano_active = false;
+        self.pano_available = false;
+        self.pano_ready = false;
+        self.pano_gen += 1;
         self.error = None;
         self.load_mark = LoadMark::Pending {
             since: Instant::now(),
@@ -1344,6 +1417,13 @@ impl App {
                     pixels: frame.pixels,
                 });
                 self.image_dims = disp;
+                self.pano_available = self.image_dims.0 >= 2048.0
+                    && self.image_dims.1 > 0.0
+                    && ((self.image_dims.0 / self.image_dims.1) - 2.0).abs() < 0.08;
+                if self.pano_active && !self.pano_available {
+                    self.pano_active = false;
+                    self.pano_ready = false;
+                }
                 log::line(&format!(
                     "frame {} {}x{}",
                     frame.gen, frame.width, frame.height
@@ -1469,7 +1549,7 @@ impl App {
     /// 胶囊里实际显示的按钮 id。旋转不可用时不留空位。
     fn capsule_buttons(&self) -> Vec<u8> {
         let mut ids = vec![0u8];
-        if self.rotate_support == crate::rotate::Support::Supported {
+        if self.rotate_support == crate::rotate::Support::Supported && !self.pano_active {
             ids.push(1);
             ids.push(2);
         }
@@ -1798,6 +1878,9 @@ impl App {
         self.loupe_view = None;
         self.loupe_req = None;
         self.loupe_gen += 1;
+        self.pano_active = false;
+        self.pano_ready = false;
+        self.pano_gen += 1;
         self.crop = None;
         self.crop_pending = false;
         self.crop_failed = false;
@@ -2039,6 +2122,9 @@ impl App {
     }
 
     fn rotate(&mut self, clockwise: bool) {
+        if self.pano_active {
+            return;
+        }
         if self.rotate_support != crate::rotate::Support::Supported {
             log::line("rotate ignored: not supported");
             return;
@@ -2182,10 +2268,21 @@ impl App {
         // 背景按交换链尺寸铺满，而不是 client：窗口刚显示时 GetClientRect
         // 可能短暂返回错误高度（实测 48px），漏掉的区域会被 DWM 显示成白色。
         let (fw, fh) = (sw as f32, sh as f32);
-        if let Err(_e) = self.renderer.begin() {
-            return;
+        let pano_begun = self.pano_active
+            && self.pano_ready
+            && self.renderer.begin_panorama(
+                self.pano_yaw,
+                self.pano_pitch,
+                self.pano_fov,
+                (vw / vh.max(1.0)).max(0.1),
+            );
+        if !pano_begun {
+            if let Err(_e) = self.renderer.begin() {
+                return;
+            }
         }
 
+        if !pano_begun {
         if self.mode == Mode::Fullscreen {
             if self.settings.background == BackgroundMode::ImageBlur {
                 self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
@@ -2339,6 +2436,7 @@ impl App {
         }
         if rot_angle.is_some() {
             self.renderer.reset_transform();
+        }
         }
 
         self.draw_loupe(vw, vh);
@@ -2683,7 +2781,9 @@ impl App {
         let layout = self.layout();
         let w = 220.0 * d;
         let rows_h = 42.0 * d;
-        let h = rows_h * 3.0 + 12.0 * d;
+        let show_pano = self.pano_available || self.pano_active;
+        let rows_n = if show_pano { 4.0 } else { 3.0 };
+        let h = rows_h * rows_n + 12.0 * d;
         let x = (layout.capsule.right - w).max(8.0 * d);
         let y = (layout.capsule.bottom + 8.0 * d).min(ch - h - 8.0 * d);
         let panel = rect(x, y, w, h);
@@ -2694,11 +2794,24 @@ impl App {
             .stroke_round(panel, 10.0 * d, Color::rgba(255, 255, 255, 0.13 * a), 1.0);
 
         self.menu_rects.clear();
-        let rows = [
-            (crate::i18n::t("设置", "Settings"), 0u8),
-            (crate::i18n::t("语言", "Language"), 255u8),
-            (crate::i18n::t("关于", "About"), 3u8),
+        let mut rows: Vec<(&str, u8)> = vec![
+            (crate::i18n::t("设置", "Settings"), 0),
+            (crate::i18n::t("语言", "Language"), 255),
+            (crate::i18n::t("关于", "About"), 3),
         ];
+        if show_pano {
+            rows.insert(
+                1,
+                (
+                    if self.pano_active {
+                        crate::i18n::t("退出全景", "Exit panorama")
+                    } else {
+                        crate::i18n::t("全景模式", "Panorama")
+                    },
+                    7,
+                ),
+            );
+        }
         for (i, (label, id)) in rows.iter().enumerate() {
             let row = rect(
                 panel.left + 6.0 * d,
@@ -2925,6 +3038,10 @@ impl App {
             Some(3) => {
                 self.menu_open = false;
                 self.about_open = true;
+            }
+            Some(7) => {
+                self.menu_open = false;
+                self.toggle_panorama();
             }
             _ => {
                 if !rect_contains(self.menu_panel, x, y) {
@@ -4308,9 +4425,15 @@ impl App {
             if dx.abs() > 2.0 || dy.abs() > 2.0 {
                 drag.moved = true;
             }
-            let zoom = self.view.zoom;
-            self.view.cx = drag.cx - dx / zoom;
-            self.view.cy = drag.cy - dy / zoom;
+            if self.pano_active {
+                self.pano_yaw = (drag.cx as f32 - dx as f32 * 0.004)
+                    .rem_euclid(std::f32::consts::TAU);
+                self.pano_pitch = (drag.cy as f32 - dy as f32 * 0.004).clamp(-1.45, 1.45);
+            } else {
+                let zoom = self.view.zoom;
+                self.view.cx = drag.cx - dx / zoom;
+                self.view.cy = drag.cy - dy / zoom;
+            }
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
@@ -4445,6 +4568,19 @@ impl App {
         // 标题条：先自己接管，拖动超过 4px 再交还给系统做原生移动
         if self.in_title_strip(x, y) {
             self.title_drag = Some((x, y));
+            unsafe {
+                SetCapture(self.hwnd);
+            }
+            return;
+        }
+        if self.pano_active {
+            self.pending_click = Some((x, y, Instant::now()));
+            self.drag = Some(Drag {
+                start: (x, y),
+                cx: self.pano_yaw as f64,
+                cy: self.pano_pitch as f64,
+                moved: false,
+            });
             unsafe {
                 SetCapture(self.hwnd);
             }
@@ -4648,6 +4784,11 @@ impl App {
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
+            return;
+        }
+        if self.pano_active {
+            self.pano_fov = (self.pano_fov - delta * 0.06).clamp(0.35, 1.6);
+            self.invalidate();
             return;
         }
         if self.loupe_active {
@@ -4967,6 +5108,15 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                         }
                     }
                 }
+                while let Ok(ev) = app.pano_decoder.events.try_recv() {
+                    match ev {
+                        Event::Frame(frame) => app.apply_pano_frame(frame),
+                        Event::CropFailed { .. } => {}
+                        Event::Error { gen, message } => {
+                            log::line(&format!("pano decode error gen={gen}: {message}"));
+                        }
+                    }
+                }
             });
             Some(LRESULT(0))
         }
@@ -5148,6 +5298,9 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
         return;
     }
     if vk == 0x4D {
+        if app.pano_active {
+            return;
+        }
         app.loupe_active = !app.loupe_active;
         app.loupe_view = None;
         app.loupe_req = None;
@@ -5171,8 +5324,15 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
             app.print_current();
             return;
         }
+        if app.pano_available || app.pano_active {
+            app.toggle_panorama();
+            return;
+        }
     }
     if vk == 0x49 {
+        if app.pano_active {
+            return;
+        }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0
             || (unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
         if ctrl {
@@ -5181,6 +5341,10 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
             return;
         }
         app.toggle_details();
+        return;
+    }
+    if vk == VK_ESCAPE.0 && app.pano_active {
+        app.toggle_panorama();
         return;
     }
     if vk == VK_ESCAPE.0 && app.codec_prompt.is_some() {
@@ -5228,6 +5392,13 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
             app.show_zoom_hint();
         }
         0x30 => {
+            if app.pano_active {
+                app.pano_yaw = 0.0;
+                app.pano_pitch = 0.0;
+                app.pano_fov = 75.0_f32.to_radians();
+                app.invalidate();
+                return;
+            }
             let (vw, vh) = app.content();
             app.view
                 .reset_fit(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
