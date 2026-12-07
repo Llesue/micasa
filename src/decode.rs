@@ -371,7 +371,7 @@ fn patch_component_ids(buf: &mut [u8]) -> bool {
 }
 
 /// 如果组件 ID 不标准，读入整个文件、修正后从内存解码。
-pub(crate) const CR2_NO_PREVIEW: &str = "CR2_NO_PREVIEW";
+pub(crate) const RAW_NO_PREVIEW: &str = "RAW_NO_PREVIEW";
 
 /// 解码器的生命周期容器。内联字节流的缓冲必须和 stream 一起活着。
 pub(crate) struct Opened {
@@ -405,10 +405,10 @@ pub(crate) fn open_decoder(
     factory: &IWICImagingFactory,
     path: &std::path::Path,
 ) -> std::result::Result<Opened, String> {
-    // CR2：只喂内嵌 JPEG 预览给 WIC。这样不会触发完整 RAW 解码，
+    // RAW：只喂内嵌 JPEG 预览给 WIC。这样不会触发完整 RAW 解码，
     // 也不会出现“先正常、一秒后变紫”的 RAW 渲染层。
     if crate::raw::is_raw(path) {
-        let bytes = crate::raw::preview_jpeg(path).ok_or_else(|| CR2_NO_PREVIEW.to_string())?;
+        let bytes = crate::raw::preview_jpeg(path).ok_or_else(|| RAW_NO_PREVIEW.to_string())?;
         return open_decoder_bytes(factory, path, bytes);
     }
 
@@ -968,8 +968,8 @@ fn decode_one(
 
     let opened = match open_decoder(factory, path) {
         Ok(o) => o,
-        Err(e) if crate::raw::is_raw(path) && e == CR2_NO_PREVIEW => {
-            return Err(t("该 CR2 没有可用预览", "No embedded preview in this CR2").into());
+        Err(e) if crate::raw::is_raw(path) && e == RAW_NO_PREVIEW => {
+            return Err(t("该 RAW 没有可用预览", "No embedded preview in this RAW").into());
         }
         Err(e) => return Err(e),
     };

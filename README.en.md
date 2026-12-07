@@ -27,12 +27,15 @@ The name is Spanish **mi casa** ("my home"). Photos should live in your folders,
 - **Opens immediately.** A preview frame appears first, then the image is decoded at the size actually displayed.
 - **Large folders do not delay the first frame.** Folder lists are cached locally; the first frame only decodes the current image, while a background scan fills in the filmstrip and arrow navigation.
 - **Modern formats:** JPEG / PNG / APNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / HEIC / AVIF (depends on system codecs).
-- **CR2 preview:** shows the JPEG preview embedded in Canon CR2 files; no RAW decoding or demosaicing.
+- **RAW preview:** shows the camera's embedded JPEG preview for CR2 / CR3 / NEF / ARW / RAF / DNG / ORF / RW2 / PEF and more; no RAW decoding or demosaicing. RAW files are not tracked in folders by default; enable them in Settings.
+- **360° panorama:** 2:1 equirectangular images open as a sphere via `P` or the menu; drag to look around, wheel to change FOV.
 - **Correct colours:** CMYK goes through Little CMS with the embedded ICC profile; CMYK TIFF is no longer mistaken for BGRA and rendered black; EXIF orientation is applied.
 - **Bounded memory for huge images:** base + viewport crop. A 100 MP JPEG uses about 90–100 MB at fit and 130–150 MB at 100% (depending on screen size).
 - **Zoom follows the cursor.** Double-click, wheel and keyboard all zoom around the anchor; both large and small images can be dragged freely, with no forced recentring; maximum 8×fit / 150%.
 - **Rotation:** writes only EXIF orientation; already-decoded images rotate in memory, so huge files do not wait for a re-decode; rotate buttons hide when unsupported.
-- **Printing:** Ctrl+P or the menu, single image/current page, system print dialog, A4/Letter/PDF, aspect-fit and centred.
+- **Printing:** Ctrl+P or the print button in the capsule, single image/current page, system print dialog, A4/Letter/PDF, aspect-fit and centred.
+- **Circular magnifier:** `M` toggles a mouse-following loupe at 2× / 4× / 8× without re-decoding the full image.
+- **Background modes:** Acrylic / Mica / Mica Alt / tinted acrylic / blurred current image; Acrylic by default.
 - **GIF / APNG animation:** plays automatically, pauses when unfocused/minimized, honours loop counts, and keeps playing after zoom.
 - **Multi-page TIFF:** use the arrow keys to turn pages.
 - **SVG / SVGZ:** built-in lightweight renderer for path / rect / circle / ellipse / line / polyline / polygon, viewBox, transform, opacity and simple CSS.
@@ -100,7 +103,10 @@ You can also drag an image onto the window or the exe.
 | Click outside image | Toggle window / fullscreen |
 | Double-click title strip | Fullscreen |
 | Drag title strip | Move the window |
-| ← / → | Previous / next image |
+| ← / → | Previous / next image; holding for ~2 s accelerates and eventually removes the transition |
+| ↑ / ↓ | Zoom in / out (1.1× per step, anchored at the viewport centre) |
+| P | Enter / exit 360° panorama (2:1 images only) |
+| M | Toggle the circular magnifier; while open, the wheel changes 2×/4×/8× |
 | R / Shift+R | Rotate 90° CW / CCW (writes EXIF orientation; buttons hide when unsupported) |
 | Ctrl+P | Print the current image / page |
 | 0 / 1 | Fit / 100% |
@@ -110,13 +116,14 @@ You can also drag an image onto the window or the exe.
 
 ### Settings
 
-Click the three-dot menu in the top-right: **Settings / Print… / Language (中文 / English) / About**. Changes apply immediately.
+Click the three-dot menu in the top-right: **Settings / Language (中文 / English) / About**; printing is in the capsule. Changes apply immediately.
 
 | Setting | Options |
 |---|---|
 | Transparent background | None / light checker / dark checker / solid black / solid white |
 | Image animations | Follow system / on / off |
-| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / CR2 preview; WebP animation / HEIC / AVIF need system extensions and are controlled separately |
+| Background | Acrylic / Mica / Mica Alt / tinted acrylic / blurred image; Acrylic by default |
+| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / RAW preview; WebP animation / HEIC / AVIF need system extensions; RAW is off by default |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
 | Wheel action | Zoom / paging |
 | Wrap navigation | On / off |
@@ -149,7 +156,7 @@ When a codec is missing, the app shows an install prompt with a Store button. Re
 | GIF | Static and animated; animation frames are cached in memory |
 | BMP | Through WIC; uncompressed, so large files cost I/O and memory |
 | TIFF / TIF | Multi-page TIFF supported; CMYK TIFF uses the actual WIC output format and no longer renders black; 100% crop works for rotated images |
-| CR2 | Shows only the camera's embedded JPEG preview; no full RAW decoding, demosaicing or RAW editing. A clear message appears when no preview is available |
+| RAW (CR2 / CR3 / NEF / NRW / ARW / SR2 / SRF / RAF / DNG / ORF / RW2 / RWL / PEF / SRW) | Shows only the camera's embedded JPEG preview; no full RAW decoding, demosaicing or RAW editing; rotation is not offered for RAW previews. A clear message appears when no preview is available. RAW is not tracked in folders by default |
 | ICO | Supported; pixel icons use integer nearest-neighbour scaling |
 | JPEG XR / JXR / WDP / HDP | Depends on the system WIC codec |
 | DDS | Depends on the system WIC codec |
@@ -160,7 +167,7 @@ When a codec is missing, the app shows an install prompt with a Store button. Re
 
 ### Unsupported or likely to struggle
 
-- **Full RAW** (CR3 / NEF / ARW / DNG / RAF etc., and CR2 sensor data): **not supported.** CR2 only reads the embedded JPEG preview written by the camera. LibRaw would add size, dependencies and maintenance for a feature that does not fit a lightweight viewer.
+- **Full RAW** (sensor data from any RAW format): **not supported.** Only the embedded JPEG preview written by the camera is read. LibRaw would add size, dependencies and maintenance for a feature that does not fit a lightweight viewer.
 - **Video** (MP4 / MOV / WebM etc.): not supported. Video playback is a different product.
 - **PSD / AI / EPS / PDF:** not supported. These are editing/document formats, not image viewing formats.
 - **Animated WebP:** only the first frame. A full animation decoder would add code for a rarely used case.
@@ -222,7 +229,8 @@ fit:  about 90–100 MB (base only, no full-image re-decode)
 - Installer and exe are unsigned; SmartScreen may warn.
 - Windows 10/11 x64 only.
 - WebP / HEIC / AVIF depend on system codecs.
-- No full RAW decoding (CR2 shows the embedded JPEG preview only), video, PSD/AI/PDF, library management or image editing.
+- No full RAW decoding (embedded JPEG preview only), video, PSD/AI/PDF, library management or image editing.
+- 360° panorama textures decode at 4096 long side by default; 8K sources are downsampled, and very large sources are not tiled yet.
 - SVG supports a common subset only.
 - Very large PNG/TIFF/animations are limited by WIC and memory; very large JPEGs by entropy-decoding time.
 - The installer wizard is in English; the application itself supports Chinese and English.
