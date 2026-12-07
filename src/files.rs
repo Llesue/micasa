@@ -8,92 +8,80 @@ use crate::settings::Settings;
 
 /// 同一文件夹里的图片，按自然顺序排列，并返回当前文件的下标。
 pub fn siblings(path: &Path, settings: &Settings) -> (Vec<PathBuf>, usize) {
-    let dir = match path.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    };
+    let dir = folder_of(path);
 
-    let mut list: Vec<PathBuf> = match std::fs::read_dir(dir) {
-        Ok(rd) => rd
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|p| p.is_file() && allows_path(settings, p))
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+    let mut list: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            // DirEntry 已经带 FindNextFile 返回的属性；这里不能再对每个文件
+            // 单独 metadata/is_file，否则文件多、单次查询慢的目录会变成每个文件一次。
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if allows_path(settings, &path) {
+                list.push(path);
+            }
+        }
+    }
 
+    finish_list(list, path)
+}
+
+/// 缓存命中时用文件名重建列表；当前文件不在缓存里也能正确落位。
+pub fn from_names(dir: &Path, names: &[String], path: &Path) -> (Vec<PathBuf>, usize) {
+    let list: Vec<PathBuf> = names
+        .iter()
+        .filter(|n| !n.is_empty())
+        .map(|n| dir.join(n))
+        .collect();
+    finish_list(list, path)
+}
+
+fn finish_list(mut list: Vec<PathBuf>, path: &Path) -> (Vec<PathBuf>, usize) {
     if list.is_empty() {
         return (vec![path.to_path_buf()], 0);
     }
+    sort_paths(&mut list);
 
+    // 当前文件可能属于被关闭的格式：显式打开的文件仍然留在列表里
+    let mut index = list.iter().position(|p| same_path(p, path));
+    if index.is_none() {
+        list.push(path.to_path_buf());
+        sort_paths(&mut list);
+        index = list.iter().position(|p| same_path(p, path));
+    }
+    (list, index.unwrap_or(0))
+}
+
+pub fn folder_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    }
+}
+
+pub fn sort_paths(list: &mut [PathBuf]) {
     list.sort_by(|a, b| {
         let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
         natural_cmp(an, bn)
     });
-
-    // 当前文件可能属于被关闭的格式：显式打开的文件仍然留在列表里
-    let mut index = list.iter().position(|p| same_file(p, path));
-    if index.is_none() {
-        list.push(path.to_path_buf());
-        list.sort_by(|a, b| {
-            let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            natural_cmp(an, bn)
-        });
-        index = list.iter().position(|p| same_file(p, path));
-    }
-
-    (list, index.unwrap_or(0))
 }
 
-/// WebP 静态图和动画共用扩展名，读文件头区分后走不同的格式开关。
+/// 只按扩展名/设置过滤。枚举阶段不打开文件探测 WebP 动画。
 pub fn allows_path(settings: &Settings, path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if ext.eq_ignore_ascii_case("webp") {
-        let key = if is_animated_webp(path) {
-            "webp_anim"
-        } else {
-            "webp"
-        };
-        return settings.allows_group(key);
+        // 动画和静态 WebP 共用扩展名；列目录时不再逐个读文件头。
+        // 任一 WebP 开关打开就收进来，动画判断留到解码线程。
+        return settings.allows_group("webp") || settings.allows_group("webp_anim");
     }
     settings.allows_ext(ext)
 }
 
-fn is_animated_webp(path: &Path) -> bool {
-    let Ok(mut f) = File::open(path) else {
-        return false;
-    };
-    let mut head = [0u8; 256];
-    let n = f.read(&mut head).unwrap_or(0);
-    let b = &head[..n];
-    if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WEBP" {
-        return false;
-    }
-    let mut i = 12usize;
-    while i + 8 <= b.len() {
-        let fourcc = &b[i..i + 4];
-        let size = u32::from_le_bytes([b[i + 4], b[i + 5], b[i + 6], b[i + 7]]) as usize;
-        if fourcc == b"ANIM" {
-            return true;
-        }
-        if fourcc == b"VP8X" && i + 9 <= b.len() && b[i + 8] & 0x02 != 0 {
-            return true;
-        }
-        let next = i + 8 + size + (size & 1);
-        if next <= i || next > b.len() {
-            break;
-        }
-        i = next;
-    }
-    false
-}
-
-fn same_file(a: &Path, b: &Path) -> bool {
+pub fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }

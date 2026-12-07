@@ -5,27 +5,28 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use windows::core::{w, PCWSTR, Result};
+use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture,
-    VK_ESCAPE, VK_F11, VK_LEFT, VK_RIGHT, VK_ADD, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT,
-};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData, COPYDATASTRUCT,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_ADD, VK_CONTROL, VK_ESCAPE,
+    VK_F11, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RIGHT, VK_SUBTRACT,
+};
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetForegroundWindow, GetWindowPlacement, IsIconic, KillTimer,
-    PostQuitMessage, SendMessageW, SetCursor, SetTimer, SetWindowPlacement, SetWindowPos,
-    ShowCursor, SW_SHOWNORMAL, WINDOWPLACEMENT,
-    HTCAPTION, HTCLIENT, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT,
-    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
-    WM_COPYDATA, WM_DROPFILES, WM_DPICHANGED, WM_SIZE, WM_TIMER,
+    GetClientRect, GetForegroundWindow, GetWindowPlacement, IsIconic, KillTimer, PostQuitMessage,
+    SendMessageW, SetCursor, SetTimer, SetWindowPlacement, SetWindowPos, ShowCursor, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT,
+    WM_CLOSE, WM_COPYDATA, WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SIZE,
+    WM_TIMER,
 };
 
 use crate::decode::{CropRect, Decoder, Event, Frame, WM_FRAME_READY};
@@ -33,6 +34,7 @@ use crate::details::Details;
 use crate::files;
 use crate::log;
 use crate::render::{rect, Align, Bitmap, Color, Renderer, BG};
+use crate::scan::{ScanResult, Scanner, WM_SCAN_READY};
 use crate::settings::{AlphaBg, FullscreenBg, OpenZoom, Settings, WheelMode};
 use crate::settings_ui::{Action as SettingsAction, SettingsUi};
 use crate::thumbs::{ThumbWorker, WM_THUMB_READY};
@@ -61,7 +63,6 @@ fn ease_in_cubic(t: f32) -> f32 {
 const TIMER_TICK: usize = 1;
 const TITLE_H: f32 = 36.0;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
-const CAPSULE_W: f32 = 176.0;
 const CAPSULE_PAD: f32 = 10.0;
 const CAPSULE_H: f32 = 26.0;
 
@@ -91,7 +92,10 @@ struct Filmstrip {
     target: f32,
     center_pending: bool,
     bar: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
-    slots: Vec<(usize, windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F)>,
+    slots: Vec<(
+        usize,
+        windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+    )>,
 }
 
 impl Filmstrip {
@@ -127,6 +131,8 @@ struct Loaded {
     is_preview: bool,
     has_alpha: bool,
     hist: Vec<u32>,
+    /// 保留一份 CPU 像素，旋转时直接转，不用重新解码大文件。
+    pixels: Vec<u8>,
 }
 
 struct CropLoaded {
@@ -137,6 +143,15 @@ struct CropLoaded {
     h: f64,
     /// 裁剪位图长边 / 裁剪图长边，<=1；用于判断是否需要重新裁剪
     zoom: f64,
+    bw: u32,
+    bh: u32,
+    pixels: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct RotAnim {
+    start: Instant,
+    clockwise: bool,
 }
 
 /// 右上角加载指示的状态机。refine 不参与，避免每次缩放都转圈。
@@ -144,11 +159,23 @@ struct CropLoaded {
 enum LoadMark {
     Idle,
     /// 已发起加载，但还没到 150ms，先不显示
-    Pending { since: Instant },
+    Pending {
+        since: Instant,
+    },
     /// 转圈中；settle 是“最早可以切对勾”的时刻
-    Spinning { since: Instant, settle: Option<Instant> },
+    Spinning {
+        since: Instant,
+        settle: Option<Instant>,
+    },
     /// 对勾，spin 用于和转圈做交叉淡出
-    Done { since: Instant, spin: Instant },
+    Done {
+        since: Instant,
+        spin: Instant,
+    },
+    /// 旋转后需要重新解码；显示“旋转中…”
+    Rotating {
+        since: Instant,
+    },
     /// 解码失败，常驻
     Failed,
 }
@@ -162,13 +189,19 @@ struct CodecPrompt {
 }
 
 const WEBP_PROMPT: CodecPrompt = CodecPrompt {
-    title: ("需要安装 WebP Image Extension", "WebP Image Extension required"),
+    title: (
+        "需要安装 WebP Image Extension",
+        "WebP Image Extension required",
+    ),
     hint: (
         "安装后请重启 micasa，再打开图片",
         "Restart micasa after installing, then reopen the image",
     ),
     note: ("产品 ID 9PG2DK419DRG", "Product ID 9PG2DK419DRG"),
-    buttons: &[(("打开 Microsoft Store", "Open Microsoft Store"), "9PG2DK419DRG")],
+    buttons: &[(
+        ("打开 Microsoft Store", "Open Microsoft Store"),
+        "9PG2DK419DRG",
+    )],
 };
 
 const HEIC_PROMPT: CodecPrompt = CodecPrompt {
@@ -177,7 +210,10 @@ const HEIC_PROMPT: CodecPrompt = CodecPrompt {
         "HEVC 解码器可能也要装，装完重启 micasa",
         "The HEVC decoder may also be needed; restart micasa after installing",
     ),
-    note: ("HEIF 9PMMSR1CGPWG · HEVC 9NMZLZ57R3T7", "HEIF 9PMMSR1CGPWG · HEVC 9NMZLZ57R3T7"),
+    note: (
+        "HEIF 9PMMSR1CGPWG · HEVC 9NMZLZ57R3T7",
+        "HEIF 9PMMSR1CGPWG · HEVC 9NMZLZ57R3T7",
+    ),
     buttons: &[
         (("安装 HEIF 扩展", "Install HEIF extension"), "9PMMSR1CGPWG"),
         (("安装 HEVC 扩展", "Install HEVC extension"), "9NMZLZ57R3T7"),
@@ -201,13 +237,13 @@ const AVIF_PROMPT: CodecPrompt = CodecPrompt {
         "Restart micasa after installing, then reopen the image",
     ),
     note: ("产品 ID 9MVZQVXJBQ9V", "Product ID 9MVZQVXJBQ9V"),
-    buttons: &[(("打开 Microsoft Store", "Open Microsoft Store"), "9MVZQVXJBQ9V")],
+    buttons: &[(
+        ("打开 Microsoft Store", "Open Microsoft Store"),
+        "9MVZQVXJBQ9V",
+    )],
 };
 
-fn codec_prompt_for(
-    path: &std::path::Path,
-    message: &str,
-) -> Option<&'static CodecPrompt> {
+fn codec_prompt_for(path: &std::path::Path, message: &str) -> Option<&'static CodecPrompt> {
     // WIC 缺组件；0xC00D5212 是装了解析器但缺底层 codec（如 HEIF 已装、HEVC 未装）
     let m = message.to_ascii_uppercase();
     if !["0X88982F50", "0X88982F8B", "0XC00D5212"]
@@ -269,22 +305,27 @@ struct App {
     crop_pending: bool,
     crop_failed: bool,
     crop_key: Option<(u32, u32, u32, u32, u32)>,
-    crop_orientation_ok: bool,
     image_dims: (f64, f64),
 
     renderer: Renderer,
     backdrop: Option<Bitmap>,
     decoder: Decoder,
+    scanner: Scanner,
     gen: u64,
+    scan_gen: u64,
+    scan_pending: bool,
     page: u32,
     pages: u32,
     requested_side: u32,
+    rotate_support: crate::rotate::Support,
+    rot_anim: Option<RotAnim>,
+    print_status: Option<(String, Instant)>,
 
     overlay_alpha: f32,
     last_input: Instant,
     drag: Option<Drag>,
     error: Option<String>,
-    pressed_button: Option<usize>,
+    pressed_button: Option<u8>,
     acrylic: bool,
     prev: Option<Loaded>,
     transition: f32,
@@ -298,7 +339,7 @@ struct App {
     zoom_target: f64,
     zoom_anchor: (f64, f64),
     last_tick: Instant,
-    hover_button: Option<usize>,
+    hover_button: Option<u8>,
     cursor_hidden: bool,
     pending_click: Option<(f32, f32, Instant)>,
     pinned_hidden: bool,
@@ -355,7 +396,27 @@ struct App {
     windowed_placement: Option<WINDOWPLACEMENT>,
 }
 
+/// 首帧前只做一次本地缓存查询；不枚举目录、不逐文件 stat。
+/// 返回 (列表, 当前下标, 是否需要后台扫描)。
+fn initial_folder(path: &std::path::Path, settings: &Settings) -> (Vec<PathBuf>, usize, bool) {
+    let t0 = Instant::now();
+    if let Some(cached) = crate::cache::load(path, settings.formats_mask()) {
+        let dir = files::folder_of(path);
+        let (folder, index) = files::from_names(dir, &cached.names, path);
+        log::line(&format!(
+            "folder cache hit n={} stale={} in {:?}",
+            folder.len(),
+            cached.stale,
+            t0.elapsed()
+        ));
+        return (folder, index, cached.stale);
+    }
+    log::line(&format!("folder cache miss in {:?}", t0.elapsed()));
+    (vec![path.to_path_buf()], 0, true)
+}
+
 pub fn run(path: PathBuf) -> Result<()> {
+    let t_run = Instant::now();
     // UI 线程用 STA：WIC/D2D/DWrite 以及后面的拖放都需要 COM
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(
@@ -365,7 +426,12 @@ pub fn run(path: PathBuf) -> Result<()> {
     }
     crate::window::register_class()?;
 
-    let start = RECT { left: 0, top: 0, right: 960, bottom: 640 };
+    let start = RECT {
+        left: 0,
+        top: 0,
+        right: 960,
+        bottom: 640,
+    };
     let hwnd = crate::window::create(true, start)?;
     let mon = crate::window::monitor_at_cursor();
     unsafe {
@@ -388,17 +454,22 @@ pub fn run(path: PathBuf) -> Result<()> {
     // 窗口还没显示，此时抓屏不会抓到自己
     let backdrop = crate::backdrop::capture_window(hwnd)
         .and_then(|snap| renderer.upload(snap.width, snap.height, &snap.pixels).ok());
-    log::line(if backdrop.is_some() { "backdrop ok" } else { "backdrop none" });
+    log::line(if backdrop.is_some() {
+        "backdrop ok"
+    } else {
+        "backdrop none"
+    });
     unsafe {
         DragAcceptFiles(hwnd, true);
     }
     let decoder = Decoder::spawn(hwnd);
     let thumb_worker = ThumbWorker::spawn(hwnd);
+    let scanner = Scanner::spawn(hwnd);
     let settings = Settings::load();
     let details_default = settings.details_default;
     let animations = crate::window::animations_enabled();
     let image_anim = settings.image_anim.enabled(animations);
-    let (folder, index) = files::siblings(&path, &settings);
+    let (folder, index, needs_scan) = initial_folder(&path, &settings);
 
     let app = App {
         hwnd,
@@ -413,15 +484,20 @@ pub fn run(path: PathBuf) -> Result<()> {
         crop_pending: false,
         crop_failed: false,
         crop_key: None,
-        crop_orientation_ok: true,
         image_dims: (0.0, 0.0),
         renderer,
         backdrop,
         decoder,
+        scanner,
         gen: 0,
+        scan_gen: 0,
+        scan_pending: needs_scan,
         page: 0,
         pages: 1,
         requested_side: 0,
+        rotate_support: crate::rotate::Support::Unknown,
+        rot_anim: None,
+        print_status: None,
         overlay_alpha: 1.0,
         last_input: Instant::now(),
         drag: None,
@@ -528,6 +604,7 @@ pub fn run(path: PathBuf) -> Result<()> {
     });
     log::line("first frame presented");
     crate::window::show(hwnd);
+    log::line(&format!("window shown at {:?}", t_run.elapsed()));
     unsafe {
         timeBeginPeriod(1);
     }
@@ -549,6 +626,10 @@ pub fn run(path: PathBuf) -> Result<()> {
     APP.with(|slot| {
         if let Some(app) = slot.borrow_mut().as_mut() {
             app.open_current();
+            if app.scan_pending {
+                app.request_scan();
+            }
+            log::line(&format!("open requested at {:?}", t_run.elapsed()));
         }
     });
 
@@ -602,7 +683,10 @@ impl App {
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
-        ((rc.right - rc.left).max(1) as f32, (rc.bottom - rc.top).max(1) as f32)
+        (
+            (rc.right - rc.left).max(1) as f32,
+            (rc.bottom - rc.top).max(1) as f32,
+        )
     }
 
     fn details_width_for(&self, cw: f32) -> f32 {
@@ -629,10 +713,7 @@ impl App {
     }
 
     fn crop_supported(&self) -> bool {
-        self.crop_orientation_ok
-            && self.gif.is_none()
-            && self.pages <= 1
-            && self.static_crop_path()
+        self.gif.is_none() && self.pages <= 1 && self.static_crop_path()
     }
 
     fn max_side(&self) -> u32 {
@@ -767,10 +848,12 @@ impl App {
     }
 
     fn open_path(&mut self, path: PathBuf) {
-        let (folder, index) = files::siblings(&path, &self.settings);
+        let (folder, index, needs_scan) = initial_folder(&path, &self.settings);
+        self.scan_gen += 1;
         self.path = path;
         self.folder = folder;
         self.index = index;
+        self.scan_pending = needs_scan;
         self.strip_gen += 1;
         self.thumb_worker.set_gen(self.strip_gen);
         self.thumbs.clear();
@@ -782,6 +865,54 @@ impl App {
         self.appear = 0.0;
         self.closing = None;
         self.open_current();
+        if needs_scan {
+            self.request_scan();
+        }
+    }
+
+    fn request_scan(&mut self) {
+        self.scan_gen += 1;
+        self.scan_pending = true;
+        self.scanner
+            .request(self.scan_gen, self.path.clone(), self.settings.clone());
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn apply_scan(&mut self, res: ScanResult) {
+        self.scan_pending = false;
+        if res.folder.is_empty() {
+            log::line("scan returned empty; keep single-file list");
+            return;
+        }
+        let mut folder = res.folder;
+        // 用户可能在扫描期间已经翻到别的文件，按当前路径重新定位。
+        let current = self.path.clone();
+        if !folder.iter().any(|p| files::same_path(p, &current)) {
+            folder.push(current.clone());
+            files::sort_paths(&mut folder);
+        }
+        let index = folder
+            .iter()
+            .position(|p| files::same_path(p, &current))
+            .unwrap_or(res.index.min(folder.len().saturating_sub(1)));
+        self.folder = folder;
+        self.index = index;
+        self.strip_gen += 1;
+        self.thumb_worker.set_gen(self.strip_gen);
+        self.thumbs.clear();
+        self.film.scroll = 0.0;
+        self.film.target = 0.0;
+        self.film.center_pending = true;
+        log::line(&format!(
+            "scan applied n={} index={}",
+            self.folder.len(),
+            self.index
+        ));
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     fn open_current(&mut self) {
@@ -791,9 +922,12 @@ impl App {
         self.crop_pending = false;
         self.crop_failed = false;
         self.crop_key = None;
-        self.crop_orientation_ok = crate::files::exif_orientation(&self.path) == 1;
+        self.rotate_support = crate::rotate::Support::Unknown;
+        self.rot_anim = None;
         self.error = None;
-        self.load_mark = LoadMark::Pending { since: Instant::now() };
+        self.load_mark = LoadMark::Pending {
+            since: Instant::now(),
+        };
         self.requested_side = 0;
         self.details = None;
         self.details_key = None;
@@ -810,7 +944,11 @@ impl App {
         self.appear = 0.0;
         self.last_input = Instant::now();
         self.overlay_alpha = 1.0;
-        log::line(&format!("folder n={} index={}", self.folder.len(), self.index));
+        log::line(&format!(
+            "folder n={} index={}",
+            self.folder.len(),
+            self.index
+        ));
         let side = self.max_side();
         self.decoder.request(self.path.clone(), self.gen, side, 0);
         unsafe {
@@ -831,7 +969,10 @@ impl App {
                 return;
             }
             let zoom = frame.width as f64 / c.w.max(1) as f64;
-            match self.renderer.upload(frame.width, frame.height, &frame.pixels) {
+            match self
+                .renderer
+                .upload(frame.width, frame.height, &frame.pixels)
+            {
                 Ok(bitmap) => {
                     self.crop = Some(CropLoaded {
                         bitmap,
@@ -840,6 +981,9 @@ impl App {
                         w: c.w as f64,
                         h: c.h as f64,
                         zoom,
+                        bw: frame.width,
+                        bh: frame.height,
+                        pixels: frame.pixels,
                     });
                     self.crop_pending = false;
                     self.crop_failed = false;
@@ -895,9 +1039,15 @@ impl App {
             self.view.zoom,
             self.image_dims.1 * self.view.zoom
         ));
+        if frame.rotate != crate::rotate::Support::Unknown {
+            self.rotate_support = frame.rotate;
+        }
         let analysis = sample_pixels(&frame.pixels);
         let hist = histogram(&analysis);
-        match self.renderer.upload(frame.width, frame.height, &frame.pixels) {
+        match self
+            .renderer
+            .upload(frame.width, frame.height, &frame.pixels)
+        {
             Ok(bitmap) => {
                 self.frame = Some(Loaded {
                     bitmap,
@@ -907,6 +1057,7 @@ impl App {
                     is_preview: frame.preview,
                     has_alpha: frame.has_alpha,
                     hist,
+                    pixels: frame.pixels,
                 });
                 self.image_dims = disp;
                 log::line(&format!(
@@ -956,7 +1107,8 @@ impl App {
                             self.shot_done = false;
                         }
                     }
-                    if std::env::var_os("MICASA_TOGGLE_DELAY").is_some() && self.toggle_at.is_none() {
+                    if std::env::var_os("MICASA_TOGGLE_DELAY").is_some() && self.toggle_at.is_none()
+                    {
                         self.toggle_at = Some(Instant::now() + Duration::from_millis(1500));
                     }
                     if std::env::var_os("MICASA_ZOOM100").is_some() {
@@ -1030,11 +1182,23 @@ impl App {
         }
     }
 
+    /// 胶囊里实际显示的按钮 id。旋转不可用时不留空位。
+    fn capsule_buttons(&self) -> Vec<u8> {
+        let mut ids = vec![0u8];
+        if self.rotate_support == crate::rotate::Support::Supported {
+            ids.push(1);
+            ids.push(2);
+        }
+        ids.extend_from_slice(&[3, 4, 5]);
+        ids
+    }
+
     fn layout(&self) -> Layout {
         let (cw, ch) = self.client();
         let (vw, _) = self.content();
         let d = self.dpi;
-        let capsule_w = CAPSULE_W * d;
+        let n = self.capsule_buttons().len() as f32;
+        let capsule_w = (CAPSULE_PAD * 2.0 + n * 26.0) * d;
         let capsule_h = CAPSULE_H * d;
         let capsule = rect(cw - 12.0 * d - capsule_w, 6.0 * d, capsule_w, capsule_h);
         let arrows = (40.0 * d, ch * 0.5);
@@ -1052,19 +1216,14 @@ impl App {
             return None;
         }
         let (vw, vh) = self.content();
-        let (x, y, w, h) = self
-            .view
-            .image_rect(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+        let (x, y, w, h) =
+            self.view
+                .image_rect(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
         let mut origin = POINT::default();
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut origin);
         }
-        Some((
-            origin.x as f64 + x,
-            origin.y as f64 + y,
-            w,
-            h,
-        ))
+        Some((origin.x as f64 + x, origin.y as f64 + y, w, h))
     }
 
     fn toggle_mode(&mut self) {
@@ -1150,12 +1309,8 @@ impl App {
                 let _ = self.renderer.resize(cw as u32, ch as u32);
                 let (vw, vh) = self.content();
                 if self.details_open {
-                    self.view.reset_fit(
-                        self.image_dims.0,
-                        self.image_dims.1,
-                        vw as f64,
-                        vh as f64,
-                    );
+                    self.view
+                        .reset_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
                     self.zoom_target = self.view.zoom;
                 } else {
                     // 窗口正好包住图片：居中
@@ -1190,7 +1345,11 @@ impl App {
         let (cw, ch) = self.client();
         log::line(&format!(
             "mode {} client {cw}x{ch} dpi={}",
-            if self.mode == Mode::Window { "window" } else { "fullscreen" },
+            if self.mode == Mode::Window {
+                "window"
+            } else {
+                "fullscreen"
+            },
             self.dpi
         ));
         // enter_fullscreen 会把主窗口提到 topmost，可能跑到快照上面；
@@ -1233,7 +1392,11 @@ impl App {
             cx1 = ix - dx / z1;
             cy1 = iy - dy / z1;
         }
-        let target = View { zoom: z1, cx: cx1, cy: cy1 };
+        let target = View {
+            zoom: z1,
+            cx: cx1,
+            cy: cy1,
+        };
 
         log::line(&format!(
             "zoom anim {:.4}->{:.4}  c ({:.0},{:.0})->({:.0},{:.0})",
@@ -1300,10 +1463,13 @@ impl App {
         self.error = None;
         self.codec_prompt = None;
         self.codec_buttons.clear();
-        self.load_mark = LoadMark::Pending { since: Instant::now() };
+        self.load_mark = LoadMark::Pending {
+            since: Instant::now(),
+        };
         self.requested_side = 0;
         let side = self.max_side();
-        self.decoder.request(self.path.clone(), self.gen, side, page);
+        self.decoder
+            .request(self.path.clone(), self.gen, side, page);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -1318,9 +1484,8 @@ impl App {
         if !g.playing || g.frames.is_empty() || g.delays.len() != g.frames.len() {
             return;
         }
-        let active = unsafe {
-            !IsIconic(self.hwnd).as_bool() && GetForegroundWindow() == self.hwnd
-        };
+        let active =
+            unsafe { !IsIconic(self.hwnd).as_bool() && GetForegroundWindow() == self.hwnd };
         let delay = g.delays[g.index.min(g.delays.len() - 1)].max(20);
         if !active {
             g.next = now + Duration::from_millis(delay as u64);
@@ -1341,8 +1506,8 @@ impl App {
         } else {
             g.index += 1;
         }
-        g.next = now
-            + Duration::from_millis(g.delays[g.index.min(g.delays.len() - 1)].max(20) as u64);
+        g.next =
+            now + Duration::from_millis(g.delays[g.index.min(g.delays.len() - 1)].max(20) as u64);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -1419,15 +1584,14 @@ impl App {
             return;
         }
         let (ovw, ovh) = self.content();
-        let fit_old = View::fit_zoom(
-            self.image_dims.0,
-            self.image_dims.1,
-            ovw as f64,
-            ovh as f64,
-        );
+        let fit_old = View::fit_zoom(self.image_dims.0, self.image_dims.1, ovw as f64, ovh as f64);
         let was_fit = (self.view.zoom - fit_old).abs() < 1e-4;
         self.details_open = open;
-        log::line(if open { "details open" } else { "details close" });
+        log::line(if open {
+            "details open"
+        } else {
+            "details close"
+        });
         self.details_scroll = 0.0;
         self.details_gps_hit = None;
         self.details_copy_hit = None;
@@ -1438,12 +1602,7 @@ impl App {
         let (vw, vh) = self.content();
         if self.frame.is_some() {
             if was_fit {
-                let z = View::fit_zoom(
-                    self.image_dims.0,
-                    self.image_dims.1,
-                    vw as f64,
-                    vh as f64,
-                );
+                let z = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
                 if self.image_anim {
                     self.animate_to_zoom(z, None);
                 } else {
@@ -1500,12 +1659,9 @@ impl App {
         let (vw, vh) = self.content();
         let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
         match self.settings.open_zoom {
-            OpenZoom::Smart => View::smart_zoom(
-                self.image_dims.0,
-                self.image_dims.1,
-                vw as f64,
-                vh as f64,
-            ),
+            OpenZoom::Smart => {
+                View::smart_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64)
+            }
             _ => fit,
         }
     }
@@ -1521,35 +1677,147 @@ impl App {
         self.open_current();
     }
 
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
     fn rotate(&mut self, clockwise: bool) {
+        if self.rotate_support != crate::rotate::Support::Supported {
+            log::line("rotate ignored: not supported");
+            return;
+        }
+        if self.rot_anim.is_some() {
+            return;
+        }
         let path = self.path.clone();
-        let ok = crate::rotate::rotate(&path, clockwise);
-        match ok {
+        match crate::rotate::rotate(&path, clockwise) {
             Ok(()) => {
                 self.last_input = Instant::now();
-                // 方向和尺寸都变了，重新解一次
+                // 只失效当前文件的缩略图，不要清空整个文件夹
+                self.strip_gen += 1;
+                self.thumb_worker.set_gen(self.strip_gen);
+                self.thumbs.remove(&path);
+                self.details = None;
+                self.details_key = None;
+                // 取消在途的 crop/refine；旋转后坐标系已经变了
                 self.gen += 1;
-                self.crop = None;
                 self.crop_pending = false;
                 self.crop_failed = false;
                 self.crop_key = None;
-                self.crop_orientation_ok = crate::files::exif_orientation(&self.path) == 1;
-                // 文件内容变了，所有缩略图都作废（队列里的旧任务也会因 gen 被丢弃）
-                self.strip_gen += 1;
-                self.thumb_worker.set_gen(self.strip_gen);
-                self.thumbs.clear();
                 self.gif = None;
-                self.load_mark = LoadMark::Pending { since: Instant::now() };
-                let side = self.max_side();
-                self.decoder.request(self.path.clone(), self.gen, side, self.page);
+
+                let can_rotate_pixels = self
+                    .frame
+                    .as_ref()
+                    .map(|f| !f.is_preview && !f.pixels.is_empty())
+                    .unwrap_or(false);
+                if can_rotate_pixels && self.rotate_pixels(clockwise) {
+                    if self.animations && self.image_anim {
+                        self.rot_anim = Some(RotAnim {
+                            start: Instant::now(),
+                            clockwise,
+                        });
+                    }
+                    self.prev = None;
+                    self.transition = 1.0;
+                    if self.details_open {
+                        self.ensure_details();
+                    }
+                    self.invalidate();
+                } else {
+                    // 预览帧或位图上传失败：退回重新解码，但给出明确的“旋转中…”
+                    self.crop = None;
+                    self.load_mark = LoadMark::Rotating {
+                        since: Instant::now(),
+                    };
+                    let side = self.max_side();
+                    self.decoder
+                        .request(self.path.clone(), self.gen, side, self.page);
+                    self.invalidate();
+                }
             }
             Err(message) => {
                 self.error = Some(message);
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
+                self.load_mark = LoadMark::Failed;
+                self.invalidate();
             }
         }
+    }
+
+    /// 把已解码的 base/crop 位图原地旋转 90°，同时映射视角。返回是否成功。
+    fn rotate_pixels(&mut self, clockwise: bool) -> bool {
+        let (ow, oh) = self.image_dims;
+        let (vw, vh) = self.content();
+        let was_fit = (self.view.zoom - View::fit_zoom(ow, oh, vw as f64, vh as f64)).abs() < 1e-3;
+
+        let Some(mut frame) = self.frame.take() else {
+            return false;
+        };
+        let (buf, bw, bh) =
+            crate::rotate::rotate_pixels(&frame.pixels, frame.width, frame.height, clockwise);
+        let bitmap = match self.renderer.upload(bw, bh, &buf) {
+            Ok(b) => b,
+            Err(e) => {
+                log::line(&format!("rotate upload failed: {e}"));
+                self.frame = Some(frame);
+                return false;
+            }
+        };
+        frame.bitmap = bitmap;
+        frame.width = bw;
+        frame.height = bh;
+        frame.pixels = buf;
+        self.frame = Some(frame);
+
+        if let Some(crop) = self.crop.take() {
+            let (buf, cw, ch) =
+                crate::rotate::rotate_pixels(&crop.pixels, crop.bw, crop.bh, clockwise);
+            match self.renderer.upload(cw, ch, &buf) {
+                Ok(bitmap) => {
+                    let (x, y, w, h) = if clockwise {
+                        (oh - (crop.y + crop.h), crop.x, crop.h, crop.w)
+                    } else {
+                        (crop.y, ow - (crop.x + crop.w), crop.h, crop.w)
+                    };
+                    self.crop = Some(CropLoaded {
+                        bitmap,
+                        x,
+                        y,
+                        w,
+                        h,
+                        zoom: cw.max(ch) as f64 / w.max(h).max(1.0),
+                        bw: cw,
+                        bh: ch,
+                        pixels: buf,
+                    });
+                }
+                Err(e) => log::line(&format!("rotate crop upload failed: {e}")),
+            }
+            self.crop_key = None;
+        }
+
+        let (cx, cy) = if clockwise {
+            (oh - self.view.cy, self.view.cx)
+        } else {
+            (self.view.cy, ow - self.view.cx)
+        };
+        self.image_dims = (oh, ow);
+        if was_fit {
+            self.view.reset_fit(oh, ow, vw as f64, vh as f64);
+            self.zoom_target = self.view.zoom;
+        } else {
+            self.view.cx = cx;
+            self.view.cy = cy;
+        }
+        self.zoom_anim = None;
+        self.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
+        log::line(&format!(
+            "rotate in-memory cw={} dims {:.0}x{:.0} zoom={:.4}",
+            clockwise, self.image_dims.0, self.image_dims.1, self.view.zoom
+        ));
+        true
     }
 
     fn draw(&mut self) {
@@ -1573,7 +1841,8 @@ impl App {
                 self.renderer
                     .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.45));
             } else {
-                self.renderer.fill(rect(0.0, 0.0, fw, fh), Color::rgb(0, 0, 0));
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgb(0, 0, 0));
             }
         } else {
             if !self.acrylic {
@@ -1602,12 +1871,22 @@ impl App {
         let dst = rect(ix2 as f32, iy2 as f32, iw2 as f32, ih2 as f32);
 
         // 动画期间用线性采样，稳定后用高质量
+        let rot_angle = self.rot_anim.map(|a| {
+            let p = ease_out_cubic(a.start.elapsed().as_secs_f32() / 0.20);
+            let from = if a.clockwise { -90.0 } else { 90.0 };
+            from * (1.0 - p)
+        });
         let moving = self.appear < 0.999
             || self.prev.is_some()
+            || rot_angle.is_some()
             || (self.zoom_target - self.view.zoom).abs() > 0.002;
+        if let Some(angle) = rot_angle {
+            self.renderer
+                .push_rotation(angle, (ix2 + iw2 * 0.5) as f32, (iy2 + ih2 * 0.5) as f32);
+        }
 
         if let Some(prev) = &self.prev {
-            let t = self.transition;
+            let t = ease_out_cubic(self.transition);
             // 旧图保持不透明，新图从 0 淡入覆盖。
             // 如果两张都半透明，背景会按 t(1-t) 透出来，看起来像闪一下。
             let a = e;
@@ -1629,7 +1908,11 @@ impl App {
             self.renderer.image(&prev.bitmap, p_dst, a, !moving);
         }
         if let Some(loaded) = &self.frame {
-            let a = if self.prev.is_some() { self.transition } else { 1.0 } * e;
+            let a = if self.prev.is_some() {
+                self.transition
+            } else {
+                1.0
+            } * e;
             let hq = !moving && !loaded.is_preview;
             if loaded.has_alpha {
                 draw_alpha_bg(&mut self.renderer, self.settings.alpha_bg, dst, a);
@@ -1653,13 +1936,20 @@ impl App {
                 (c.w / img_w * iw2) as f32,
                 (c.h / img_h * ih2) as f32,
             );
-            let a = if self.prev.is_some() { self.transition } else { 1.0 } * e;
+            let a = if self.prev.is_some() {
+                self.transition
+            } else {
+                1.0
+            } * e;
             let hq = !moving;
             if self.pixelated() {
                 self.renderer.image_pixelated(&c.bitmap, cdst, a);
             } else {
                 self.renderer.image(&c.bitmap, cdst, a, hq);
             }
+        }
+        if rot_angle.is_some() {
+            self.renderer.reset_transform();
         }
 
         self.draw_details(cw, ch);
@@ -1675,11 +1965,18 @@ impl App {
             self.last_capsule = cap;
             log::line(&format!(
                 "capsule l={:.1} t={:.1} r={:.1} b={:.1}  client={:.0}x{:.0} dpi={:.2} mode={}",
-                cap.0, cap.1, cap.2, cap.3,
+                cap.0,
+                cap.1,
+                cap.2,
+                cap.3,
                 cw,
                 ch,
                 self.dpi,
-                if self.mode == Mode::Window { "win" } else { "fs" }
+                if self.mode == Mode::Window {
+                    "win"
+                } else {
+                    "fs"
+                }
             ));
         }
         let a = self.overlay_alpha;
@@ -1707,7 +2004,7 @@ impl App {
                     rect(
                         24.0 * self.dpi,
                         11.0 * self.dpi,
-                        (vw - 260.0 * self.dpi).max(80.0),
+                        (layout.capsule.left - 36.0 * self.dpi).max(80.0),
                         layout.title_h,
                     ),
                     13.0,
@@ -1717,8 +2014,11 @@ impl App {
                 .ok();
 
             // 一整条胶囊
-            self.renderer
-                .fill_round(layout.capsule, 13.0 * self.dpi, Color::rgba(16, 16, 18, 0.55 * a));
+            self.renderer.fill_round(
+                layout.capsule,
+                13.0 * self.dpi,
+                Color::rgba(16, 16, 18, 0.55 * a),
+            );
             self.renderer.stroke_round(
                 layout.capsule,
                 13.0 * self.dpi,
@@ -1726,23 +2026,26 @@ impl App {
                 1.0,
             );
 
-            let icons = [
-                if self.mode == Mode::Fullscreen {
-                    '\u{E73F}'
-                } else {
-                    '\u{E740}'
-                },
-                '\u{E7A7}',
-                '\u{E7A6}',
-                '\u{E946}',
-                '\0',
-                '\u{E711}',
-            ];
-            for (i, glyph) in icons.iter().enumerate() {
-                let slot = layout.capsule.left
-                    + CAPSULE_PAD * self.dpi
-                    + (i as f32) * 26.0 * self.dpi;
-                if self.pressed_button == Some(i) || self.hover_button == Some(i) {
+            let ids = self.capsule_buttons();
+            for (i, id) in ids.iter().enumerate() {
+                let glyph = match *id {
+                    0 => {
+                        if self.mode == Mode::Fullscreen {
+                            '\u{E73F}'
+                        } else {
+                            '\u{E740}'
+                        }
+                    }
+                    1 => '\u{E7A7}',
+                    2 => '\u{E7A6}',
+                    3 => '\u{E946}',
+                    4 => '\0',
+                    5 => '\u{E711}',
+                    _ => '\0',
+                };
+                let slot =
+                    layout.capsule.left + CAPSULE_PAD * self.dpi + (i as f32) * 26.0 * self.dpi;
+                if self.pressed_button == Some(*id) || self.hover_button == Some(*id) {
                     self.renderer.fill_round(
                         rect(
                             slot + 2.0 * self.dpi,
@@ -1754,7 +2057,7 @@ impl App {
                         Color::rgba(255, 255, 255, 0.20 * a),
                     );
                 }
-                if i == 4 {
+                if *id == 4 {
                     // 三个竖点
                     let cx = slot + 13.0 * self.dpi;
                     let cy = layout.capsule.top + 13.0 * self.dpi;
@@ -1770,8 +2073,13 @@ impl App {
                 } else {
                     self.renderer
                         .icon(
-                            *glyph,
-                            rect(slot, layout.capsule.top + 3.0 * self.dpi, 26.0 * self.dpi, 22.0 * self.dpi),
+                            glyph,
+                            rect(
+                                slot,
+                                layout.capsule.top + 3.0 * self.dpi,
+                                26.0 * self.dpi,
+                                22.0 * self.dpi,
+                            ),
                             Color::rgba(255, 255, 255, 0.85 * a),
                         )
                         .ok();
@@ -1782,7 +2090,11 @@ impl App {
                 let r = layout.arrow_r;
                 for (cx, glyph, enabled) in [
                     (layout.left_arrow.0, "‹", self.index > 0),
-                    (layout.right_arrow.0, "›", self.index + 1 < self.folder.len()),
+                    (
+                        layout.right_arrow.0,
+                        "›",
+                        self.index + 1 < self.folder.len(),
+                    ),
                 ] {
                     if !enabled {
                         continue;
@@ -1806,6 +2118,7 @@ impl App {
         }
 
         self.draw_load_mark();
+        self.draw_status_pills(vw, vh);
         self.draw_filmstrip(vw, vh);
 
         if let Some((z, at)) = self.zoom_hint {
@@ -1856,8 +2169,10 @@ impl App {
                 let card_w = 560.0_f32.min(cw - 80.0);
                 let card_h = 164.0;
                 let card = rect((cw - card_w) * 0.5, (ch - card_h) * 0.5, card_w, card_h);
-                self.renderer.fill_round(card, 12.0, Color::rgba(28, 28, 32, 0.94));
-                self.renderer.stroke_round(card, 12.0, Color::rgba(255, 255, 255, 0.10), 1.0);
+                self.renderer
+                    .fill_round(card, 12.0, Color::rgba(28, 28, 32, 0.94));
+                self.renderer
+                    .stroke_round(card, 12.0, Color::rgba(255, 255, 255, 0.10), 1.0);
                 self.renderer
                     .text(
                         crate::i18n::t(prompt.title.0, prompt.title.1),
@@ -1888,7 +2203,12 @@ impl App {
                     self.renderer
                         .text(
                             crate::i18n::t(label_zh, label_en),
-                            rect(btn.left, btn.top, btn.right - btn.left, btn.bottom - btn.top),
+                            rect(
+                                btn.left,
+                                btn.top,
+                                btn.right - btn.left,
+                                btn.bottom - btn.top,
+                            ),
                             12.0,
                             Color::rgba(20, 20, 23, 0.92),
                             Align::Center,
@@ -1920,8 +2240,10 @@ impl App {
                 let card_w = 420.0_f32.min(cw - 80.0);
                 let card_h = 92.0;
                 let card = rect((cw - card_w) * 0.5, (ch - card_h) * 0.5, card_w, card_h);
-                self.renderer.fill_round(card, 12.0, Color::rgba(28, 28, 32, 0.92));
-                self.renderer.stroke_round(card, 12.0, Color::rgba(255, 255, 255, 0.10), 1.0);
+                self.renderer
+                    .fill_round(card, 12.0, Color::rgba(28, 28, 32, 0.92));
+                self.renderer
+                    .stroke_round(card, 12.0, Color::rgba(255, 255, 255, 0.10), 1.0);
                 self.renderer
                     .text(
                         err,
@@ -1944,13 +2266,8 @@ impl App {
         }
 
         let ui_settings = &self.settings;
-        self.settings_ui.draw(
-            &mut self.renderer,
-            ui_settings,
-            self.dpi,
-            cw,
-            ch,
-        );
+        self.settings_ui
+            .draw(&mut self.renderer, ui_settings, self.dpi, cw, ch);
         self.draw_menu(cw, ch);
         self.draw_about(cw, ch);
 
@@ -1975,7 +2292,7 @@ impl App {
         let layout = self.layout();
         let w = 220.0 * d;
         let rows_h = 42.0 * d;
-        let h = rows_h * 3.0 + 12.0 * d;
+        let h = rows_h * 4.0 + 12.0 * d;
         let x = (layout.capsule.right - w).max(8.0 * d);
         let y = (layout.capsule.bottom + 8.0 * d).min(ch - h - 8.0 * d);
         let panel = rect(x, y, w, h);
@@ -1986,10 +2303,24 @@ impl App {
             .stroke_round(panel, 10.0 * d, Color::rgba(255, 255, 255, 0.13 * a), 1.0);
 
         self.menu_rects.clear();
-        let labels = [crate::i18n::t("设置", "Settings"), crate::i18n::t("语言", "Language"), crate::i18n::t("关于", "About")];
-        for (i, label) in labels.iter().enumerate() {
-            let row = rect(panel.left + 6.0 * d, panel.top + 6.0 * d + i as f32 * rows_h, w - 12.0 * d, rows_h);
-            let hovered = self.menu_hover == Some(match i { 0 => 0, 1 => 1, _ => 3 });
+        let rows = [
+            (crate::i18n::t("设置", "Settings"), 0u8),
+            (crate::i18n::t("打印…", "Print…"), 4u8),
+            (crate::i18n::t("语言", "Language"), 255u8),
+            (crate::i18n::t("关于", "About"), 3u8),
+        ];
+        for (i, (label, id)) in rows.iter().enumerate() {
+            let row = rect(
+                panel.left + 6.0 * d,
+                panel.top + 6.0 * d + i as f32 * rows_h,
+                w - 12.0 * d,
+                rows_h,
+            );
+            let hovered = if *id == 255 {
+                matches!(self.menu_hover, Some(1) | Some(2))
+            } else {
+                self.menu_hover == Some(*id)
+            };
             if hovered {
                 self.renderer
                     .fill_round(row, 7.0 * d, Color::rgba(255, 255, 255, 0.08 * a));
@@ -2008,24 +2339,21 @@ impl App {
                     Align::Left,
                 )
                 .ok();
-            if i == 1 {
+            if *id == 255 {
                 let sw = 46.0 * d;
                 let sh = 24.0 * d;
                 let gap = 4.0 * d;
                 let sx = row.right - sw * 2.0 - gap - 10.0 * d;
                 let sy = row.top + (row.bottom - row.top - sh) * 0.5;
-                for (k, (text, id)) in [
-                    ("中文", 1u8),
-                    ("EN", 2u8),
-                ]
-                .iter()
-                .enumerate() {
+                for (k, (text, chip_id)) in [("中文", 1u8), ("EN", 2u8)].iter().enumerate() {
                     let sr = rect(sx + k as f32 * (sw + gap), sy, sw, sh);
-                    let on = (self.settings.lang == crate::i18n::Lang::Zh) == (*id == 1);
+                    let on = (self.settings.lang == crate::i18n::Lang::Zh) == (*chip_id == 1);
                     if on {
-                        self.renderer.fill_round(sr, 6.0 * d, Color::rgba(255, 255, 255, 0.90 * a));
-                    } else if self.menu_hover == Some(*id) {
-                        self.renderer.fill_round(sr, 6.0 * d, Color::rgba(255, 255, 255, 0.08 * a));
+                        self.renderer
+                            .fill_round(sr, 6.0 * d, Color::rgba(255, 255, 255, 0.90 * a));
+                    } else if self.menu_hover == Some(*chip_id) {
+                        self.renderer
+                            .fill_round(sr, 6.0 * d, Color::rgba(255, 255, 255, 0.08 * a));
                     }
                     self.renderer
                         .text(
@@ -2047,15 +2375,11 @@ impl App {
                             )
                             .ok();
                     }
-                    self.menu_rects.push((sr, *id));
+                    self.menu_rects.push((sr, *chip_id));
                 }
+                continue;
             }
-            let id = match i {
-                0 => 0,
-                2 => 3,
-                _ => continue,
-            };
-            self.menu_rects.push((row, id));
+            self.menu_rects.push((row, *id));
         }
     }
 
@@ -2090,7 +2414,10 @@ impl App {
             .ok();
         self.renderer
             .text(
-                crate::i18n::t("轻量 Windows 看图工具", "A lightweight Windows image viewer"),
+                crate::i18n::t(
+                    "轻量 Windows 看图工具",
+                    "A lightweight Windows image viewer",
+                ),
                 rect(x + pad, y + 62.0 * d, w - pad * 2.0, 20.0 * d),
                 12.0 * d,
                 Color::rgba(255, 255, 255, 0.55 * a),
@@ -2127,7 +2454,12 @@ impl App {
         self.renderer
             .text(
                 crate::i18n::t("打开项目主页", "Open project page"),
-                rect(link.left, link.top, link.right - link.left, link.bottom - link.top),
+                rect(
+                    link.left,
+                    link.top,
+                    link.right - link.left,
+                    link.bottom - link.top,
+                ),
                 11.0 * d,
                 Color::rgba(255, 255, 255, 0.80 * a),
                 Align::Center,
@@ -2141,7 +2473,12 @@ impl App {
         self.renderer
             .text(
                 crate::i18n::t("关闭", "Close"),
-                rect(close.left, close.top, close.right - close.left, close.bottom - close.top),
+                rect(
+                    close.left,
+                    close.top,
+                    close.right - close.left,
+                    close.bottom - close.top,
+                ),
                 11.5 * d,
                 Color::rgba(20, 20, 23, 0.92 * a),
                 Align::Center,
@@ -2150,13 +2487,36 @@ impl App {
         self.about_close = Some(close);
         self.renderer
             .text(
-                crate::i18n::t(crate::i18n::t("按 Esc 关闭", "Press Esc to close"), "Press Esc to close"),
+                crate::i18n::t(
+                    crate::i18n::t("按 Esc 关闭", "Press Esc to close"),
+                    "Press Esc to close",
+                ),
                 rect(x + pad, y + h - 24.0 * d, w - pad * 2.0, 16.0 * d),
                 10.0 * d,
                 Color::rgba(255, 255, 255, 0.32 * a),
                 Align::Left,
             )
             .ok();
+    }
+
+    fn print_current(&mut self) {
+        if self.frame.is_none() || self.closing.is_some() {
+            return;
+        }
+        match crate::print::request(self.hwnd, self.path.clone(), self.page) {
+            Ok(true) => {
+                self.print_status = Some((
+                    crate::i18n::t("正在打印…", "Printing…").to_string(),
+                    Instant::now(),
+                ));
+                self.last_input = Instant::now();
+            }
+            Ok(false) => {}
+            Err(e) => {
+                self.print_status = Some((e, Instant::now()));
+            }
+        }
+        self.invalidate();
     }
 
     fn menu_click(&mut self, x: f32, y: f32) {
@@ -2175,6 +2535,10 @@ impl App {
             Some(3) => {
                 self.menu_open = false;
                 self.about_open = true;
+            }
+            Some(4) => {
+                self.menu_open = false;
+                self.print_current();
             }
             _ => {
                 if !rect_contains(self.menu_panel, x, y) {
@@ -2246,9 +2610,7 @@ impl App {
             self.last_details_default = self.settings.details_default;
             self.set_details(self.settings.details_default);
         }
-        let (folder, index) = files::siblings(&self.path, &self.settings);
-        self.folder = folder;
-        self.index = index;
+        self.request_scan();
         self.last_input = Instant::now();
         log::line("settings changed");
         unsafe {
@@ -2260,10 +2622,20 @@ impl App {
     fn settle_load(&mut self, now: Instant) {
         self.load_mark = match self.load_mark {
             LoadMark::Pending { .. } => LoadMark::Idle,
-            LoadMark::Spinning { since, settle: None } => {
+            LoadMark::Spinning {
+                since,
+                settle: None,
+            } => {
                 let at = (since + LOAD_SPIN_MIN).max(now);
-                LoadMark::Spinning { since, settle: Some(at) }
+                LoadMark::Spinning {
+                    since,
+                    settle: Some(at),
+                }
             }
+            LoadMark::Rotating { since } => LoadMark::Done {
+                since: now,
+                spin: since,
+            },
             other => other,
         };
     }
@@ -2283,14 +2655,8 @@ impl App {
         self.details_copy_hit = None;
         self.renderer
             .fill(rect(px, 0.0, pw, ch), Color::rgba(18, 18, 21, 0.97));
-        self.renderer.line(
-            px,
-            0.0,
-            px,
-            ch,
-            Color::rgba(255, 255, 255, 0.10),
-            1.0,
-        );
+        self.renderer
+            .line(px, 0.0, px, ch, Color::rgba(255, 255, 255, 0.10), 1.0);
 
         let name = self
             .path
@@ -2345,7 +2711,12 @@ impl App {
                 } else {
                     crate::i18n::t("复制信息", "Copy info")
                 },
-                rect(copy.left, copy.top, copy.right - copy.left, copy.bottom - copy.top),
+                rect(
+                    copy.left,
+                    copy.top,
+                    copy.right - copy.left,
+                    copy.bottom - copy.top,
+                ),
                 9.0 * d,
                 Color::rgba(255, 255, 255, if copied { 0.90 } else { 0.52 }),
                 Align::Center,
@@ -2357,16 +2728,17 @@ impl App {
         let chart = rect(px + pad, 132.0 * d, pw - pad * 2.0, 84.0 * d);
         self.renderer
             .fill_round(chart, 6.0 * d, Color::rgba(10, 10, 12, 0.75));
-        self.renderer.stroke_round(
-            chart,
-            6.0 * d,
-            Color::rgba(255, 255, 255, 0.08),
-            1.0,
-        );
+        self.renderer
+            .stroke_round(chart, 6.0 * d, Color::rgba(255, 255, 255, 0.08), 1.0);
         if let Some(bmp) = &self.hist_bmp {
             self.renderer.image(
                 bmp,
-                rect(chart.left + 1.0, chart.top + 1.0, chart.right - chart.left - 2.0, chart.bottom - chart.top - 2.0),
+                rect(
+                    chart.left + 1.0,
+                    chart.top + 1.0,
+                    chart.right - chart.left - 2.0,
+                    chart.bottom - chart.top - 2.0,
+                ),
                 1.0,
                 false,
             );
@@ -2374,7 +2746,12 @@ impl App {
             self.renderer
                 .text(
                     "直方图计算中…",
-                    rect(chart.left, chart.top, chart.right - chart.left, chart.bottom - chart.top),
+                    rect(
+                        chart.left,
+                        chart.top,
+                        chart.right - chart.left,
+                        chart.bottom - chart.top,
+                    ),
                     10.0 * d,
                     Color::rgba(255, 255, 255, 0.35),
                     Align::Center,
@@ -2487,7 +2864,12 @@ impl App {
                     self.renderer
                         .text(
                             crate::i18n::t("点击隐藏位置", "Hide location"),
-                            rect(hit.left, hit.top, hit.right - hit.left, hit.bottom - hit.top),
+                            rect(
+                                hit.left,
+                                hit.top,
+                                hit.right - hit.left,
+                                hit.bottom - hit.top,
+                            ),
                             9.5 * d,
                             Color::rgba(255, 255, 255, 0.38),
                             Align::Left,
@@ -2500,8 +2882,16 @@ impl App {
                         .fill_round(hit, 6.0 * d, Color::rgba(255, 255, 255, 0.06));
                     self.renderer
                         .text(
-                            crate::i18n::t("位置信息已隐藏 · 点击显示", "Location hidden · click to show"),
-                            rect(hit.left + 8.0 * d, hit.top, hit.right - hit.left - 16.0 * d, hit.bottom - hit.top),
+                            crate::i18n::t(
+                                "位置信息已隐藏 · 点击显示",
+                                "Location hidden · click to show",
+                            ),
+                            rect(
+                                hit.left + 8.0 * d,
+                                hit.top,
+                                hit.right - hit.left - 16.0 * d,
+                                hit.bottom - hit.top,
+                            ),
                             9.5 * d,
                             Color::rgba(255, 255, 255, 0.48),
                             Align::Left,
@@ -2524,7 +2914,12 @@ impl App {
                 0.0
             };
             self.renderer.fill_round(
-                rect(track.left, top + p * (view_h - th), track.right - track.left, th),
+                rect(
+                    track.left,
+                    top + p * (view_h - th),
+                    track.right - track.left,
+                    th,
+                ),
                 1.5 * d,
                 Color::rgba(255, 255, 255, 0.24),
             );
@@ -2532,6 +2927,9 @@ impl App {
     }
 
     fn pixelated(&self) -> bool {
+        if self.rot_anim.is_some() {
+            return false;
+        }
         let s = self.image_dims.0.max(self.image_dims.1);
         s > 0.0
             && s <= 128.0
@@ -2570,7 +2968,17 @@ impl App {
         self.folder.len() > 1 && !self.pinned_hidden
     }
 
-    fn film_metrics(&self, cw: f32, ch: f32) -> (windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, f32, f32, f32, f32) {
+    fn film_metrics(
+        &self,
+        cw: f32,
+        ch: f32,
+    ) -> (
+        windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+        f32,
+        f32,
+        f32,
+        f32,
+    ) {
         let d = self.dpi;
         let bar_h = 44.0 * d;
         let m = 12.0 * d;
@@ -2601,6 +3009,52 @@ impl App {
         let t = ((self.index as f32 + 0.5) * sw - view * 0.5).clamp(0.0, max_scroll);
         self.film.target = t;
         self.film.center_pending = false;
+    }
+
+    fn draw_status_pills(&mut self, vw: f32, vh: f32) {
+        let d = self.dpi;
+        let bottom = if self.film_visible() && self.film.reveal > 0.2 {
+            64.0 * d
+        } else {
+            16.0 * d
+        };
+        let mut y = vh - bottom;
+        let mut items: Vec<(String, f32)> = Vec::new();
+        if self.scan_pending {
+            items.push((
+                crate::i18n::t("正在读取文件夹…", "Reading folder…").to_string(),
+                self.overlay_alpha.max(0.40),
+            ));
+        }
+        if let Some((text, at)) = &self.print_status {
+            let t = at.elapsed().as_secs_f32();
+            let a = if t < 3.2 {
+                1.0
+            } else {
+                (1.0 - (t - 3.2) / 0.8).max(0.0)
+            };
+            if a > 0.0 {
+                items.push((text.clone(), a));
+            }
+        }
+        for (text, a) in items {
+            let w = self.renderer.measure(&text, 10.5 * d) + 24.0 * d;
+            let h = 24.0 * d;
+            y -= h;
+            let pill = rect((vw - w) * 0.5, y, w, h);
+            self.renderer
+                .fill_round(pill, 12.0 * d, Color::rgba(16, 16, 18, 0.72 * a));
+            self.renderer
+                .text(
+                    &text,
+                    rect(pill.left, pill.top, w, h),
+                    10.5 * d,
+                    Color::rgba(255, 255, 255, 0.88 * a),
+                    Align::Center,
+                )
+                .ok();
+            y -= 6.0 * d;
+        }
     }
 
     fn draw_filmstrip(&mut self, cw: f32, ch: f32) {
@@ -2642,16 +3096,18 @@ impl App {
 
         // 从屏幕下方滑上来
         let y = (ch + 2.0 * d) + (target.top - (ch + 2.0 * d)) * e;
-        let bar = rect(target.left, y, target.right - target.left, target.bottom - target.top);
+        let bar = rect(
+            target.left,
+            y,
+            target.right - target.left,
+            target.bottom - target.top,
+        );
         self.film.bar = bar;
 
-        self.renderer.fill_round(bar, 10.0 * d, Color::rgba(16, 16, 18, 0.92));
-        self.renderer.stroke_round(
-            bar,
-            10.0 * d,
-            Color::rgba(255, 255, 255, 0.14),
-            1.0,
-        );
+        self.renderer
+            .fill_round(bar, 10.0 * d, Color::rgba(16, 16, 18, 0.92));
+        self.renderer
+            .stroke_round(bar, 10.0 * d, Color::rgba(255, 255, 255, 0.14), 1.0);
 
         self.film.slots.clear();
         let first = ((self.film.scroll / slot_w).floor() as isize - 1).max(0) as usize;
@@ -2717,7 +3173,12 @@ impl App {
         self.renderer
             .text(
                 &idx,
-                rect(area_r + 3.0 * d, bar.top, bar.right - area_r - 6.0 * d, bar.bottom - bar.top),
+                rect(
+                    area_r + 3.0 * d,
+                    bar.top,
+                    bar.right - area_r - 6.0 * d,
+                    bar.bottom - bar.top,
+                ),
                 10.0 * d,
                 Color::rgba(255, 255, 255, 0.62),
                 Align::Center,
@@ -2726,16 +3187,12 @@ impl App {
 
         for path in missing {
             self.thumbs.insert(path.clone(), ThumbState::Loading);
-            self.thumb_worker
-                .request(self.strip_gen, path, target_px);
+            self.thumb_worker.request(self.strip_gen, path, target_px);
         }
     }
 
     fn film_slot_at(&self, x: f32, y: f32) -> Option<usize> {
-        if !self.film_visible()
-            || self.film.reveal < 0.5
-            || !rect_contains(self.film.bar, x, y)
-        {
+        if !self.film_visible() || self.film.reveal < 0.5 || !rect_contains(self.film.bar, x, y) {
             return None;
         }
         self.film
@@ -2753,7 +3210,11 @@ impl App {
         let d = self.dpi;
         let layout = self.layout();
         let r = 10.0 * d;
-        let cx = layout.capsule.left - 8.0 * d - r;
+        let (cw, _) = self.client();
+        // 胶囊可见时贴左侧，隐藏时滑到右上角；跟随 overlay_alpha 平滑移动。
+        let left = layout.capsule.left - 8.0 * d - r;
+        let right = cw - 12.0 * d - r;
+        let cx = right + (left - right) * self.overlay_alpha;
         let cy = layout.capsule.top + 13.0 * d;
 
         match self.load_mark {
@@ -2769,11 +3230,27 @@ impl App {
                     amber,
                 );
             }
-            LoadMark::Spinning { since, .. } => {
+            LoadMark::Spinning { since, .. } | LoadMark::Rotating { since } => {
                 let t = now.duration_since(since).as_secs_f32();
                 let a = (t / 0.10).min(1.0);
                 self.draw_mark_disc(cx, cy, r, a);
                 self.draw_spinner(cx, cy, a, t);
+                if matches!(self.load_mark, LoadMark::Rotating { .. }) {
+                    let text = crate::i18n::t("旋转中…", "Rotating…");
+                    let tw = self.renderer.measure(text, 10.5 * d) + 18.0 * d;
+                    let pill = rect(cx - r - 6.0 * d - tw, cy - 11.0 * d, tw, 22.0 * d);
+                    self.renderer
+                        .fill_round(pill, 11.0 * d, Color::rgba(16, 16, 18, 0.55 * a));
+                    self.renderer
+                        .text(
+                            text,
+                            rect(pill.left, pill.top, tw, 22.0 * d),
+                            10.5 * d,
+                            Color::rgba(255, 255, 255, 0.86 * a),
+                            Align::Center,
+                        )
+                        .ok();
+                }
             }
             LoadMark::Done { since, spin } => {
                 let t = now.duration_since(since).as_secs_f32();
@@ -2915,14 +3392,20 @@ impl App {
         let mark_before = self.load_mark;
         self.load_mark = match self.load_mark {
             LoadMark::Pending { since } if now.duration_since(since) >= LOAD_DELAY => {
-                LoadMark::Spinning { since: now, settle: None }
+                LoadMark::Spinning {
+                    since: now,
+                    settle: None,
+                }
             }
-            LoadMark::Spinning { since, settle: Some(at) } if now >= at => {
-                LoadMark::Done { since: now, spin: since }
-            }
+            LoadMark::Spinning {
+                since,
+                settle: Some(at),
+            } if now >= at => LoadMark::Done {
+                since: now,
+                spin: since,
+            },
             LoadMark::Done { since, .. }
-                if now.duration_since(since).as_secs_f32()
-                    >= LOAD_CHECK_HOLD + LOAD_CHECK_FADE =>
+                if now.duration_since(since).as_secs_f32() >= LOAD_CHECK_HOLD + LOAD_CHECK_FADE =>
             {
                 LoadMark::Idle
             }
@@ -2935,16 +3418,35 @@ impl App {
                 LoadMark::Idle => "mark idle",
                 LoadMark::Failed => "mark fail",
                 LoadMark::Pending { .. } => "mark pending",
+                LoadMark::Rotating { .. } => "mark rotating",
             });
         }
         if self.load_mark != mark_before
             || matches!(
                 self.load_mark,
-                LoadMark::Spinning { .. } | LoadMark::Done { .. }
+                LoadMark::Spinning { .. } | LoadMark::Done { .. } | LoadMark::Rotating { .. }
             )
         {
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+
+        if let Some(a) = self.rot_anim {
+            if a.start.elapsed() >= Duration::from_millis(200) {
+                self.rot_anim = None;
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+        if let Some((_, at)) = self.print_status {
+            if at.elapsed().as_secs_f32() >= 4.0 {
+                self.print_status = None;
+            } else {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
             }
         }
 
@@ -3187,7 +3689,8 @@ impl App {
                             self.view.zoom, self.zoom_target
                         ));
                         self.requested_side = want;
-                        self.decoder.refine(self.path.clone(), self.gen, want, self.page);
+                        self.decoder
+                            .refine(self.path.clone(), self.gen, want, self.page);
                     }
                 }
             }
@@ -3219,8 +3722,14 @@ impl App {
             return;
         }
         if self.about_open {
-            let hand = self.about_link.map(|r| rect_contains(r, x, y)).unwrap_or(false)
-                || self.about_close.map(|r| rect_contains(r, x, y)).unwrap_or(false);
+            let hand = self
+                .about_link
+                .map(|r| rect_contains(r, x, y))
+                .unwrap_or(false)
+                || self
+                    .about_close
+                    .map(|r| rect_contains(r, x, y))
+                    .unwrap_or(false);
             let cur = if hand {
                 windows::Win32::UI::WindowsAndMessaging::IDC_HAND
             } else {
@@ -3263,7 +3772,10 @@ impl App {
                 self.title_drag = None;
                 unsafe {
                     let _ = ReleaseCapture();
-                    let mut pt = POINT { x: x as i32, y: y as i32 };
+                    let mut pt = POINT {
+                        x: x as i32,
+                        y: y as i32,
+                    };
                     let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
                     let lp = ((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF);
                     let _ = SendMessageW(
@@ -3283,12 +3795,10 @@ impl App {
             .any(|(r, _)| rect_contains(*r, x, y))
         {
             unsafe {
-                if let Ok(h) =
-                    windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
-                        None,
-                        windows::Win32::UI::WindowsAndMessaging::IDC_HAND,
-                    )
-                {
+                if let Ok(h) = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                    None,
+                    windows::Win32::UI::WindowsAndMessaging::IDC_HAND,
+                ) {
                     SetCursor(Some(h));
                 }
             }
@@ -3312,9 +3822,7 @@ impl App {
                     windows::Win32::UI::WindowsAndMessaging::IDC_ARROW
                 };
                 unsafe {
-                    if let Ok(h) =
-                        windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, cur)
-                    {
+                    if let Ok(h) = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, cur) {
                         SetCursor(Some(h));
                     }
                 }
@@ -3338,9 +3846,7 @@ impl App {
                     windows::Win32::UI::WindowsAndMessaging::IDC_ARROW
                 };
                 unsafe {
-                    if let Ok(h) =
-                        windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, cur)
-                    {
+                    if let Ok(h) = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, cur) {
                         SetCursor(Some(h));
                     }
                 }
@@ -3368,12 +3874,9 @@ impl App {
         }
         unsafe {
             let (vw, vh) = self.content();
-            let (ix, iy, iw, ih) = self.view.image_rect(
-                self.image_dims.0,
-                self.image_dims.1,
-                vw as f64,
-                vh as f64,
-            );
+            let (ix, iy, iw, ih) =
+                self.view
+                    .image_rect(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
             let inside = (x as f64) >= ix
                 && (x as f64) <= ix + iw
                 && (y as f64) >= iy
@@ -3383,9 +3886,7 @@ impl App {
             } else {
                 windows::Win32::UI::WindowsAndMessaging::IDC_ARROW
             };
-            if let Ok(h) =
-                windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, cursor)
-            {
+            if let Ok(h) = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(None, cursor) {
                 SetCursor(Some(h));
             }
         }
@@ -3411,7 +3912,7 @@ impl App {
         }
     }
 
-    fn hit_button(&self, x: f32, y: f32) -> Option<usize> {
+    fn hit_button(&self, x: f32, y: f32) -> Option<u8> {
         let layout = self.layout();
         if x < layout.capsule.left
             || x > layout.capsule.right
@@ -3420,14 +3921,12 @@ impl App {
         {
             return None;
         }
-        let slot = ((x - layout.capsule.left - CAPSULE_PAD * self.dpi)
-            / (26.0 * self.dpi))
-            .floor() as i32;
-        if (0..6).contains(&slot) {
-            Some(slot as usize)
-        } else {
-            None
+        let slot =
+            ((x - layout.capsule.left - CAPSULE_PAD * self.dpi) / (26.0 * self.dpi)).floor() as i32;
+        if slot < 0 {
+            return None;
         }
+        self.capsule_buttons().get(slot as usize).copied()
     }
 
     fn hit_arrow(&self, x: f32, y: f32) -> Option<isize> {
@@ -3524,10 +4023,7 @@ impl App {
                 return;
             }
         }
-        if self.film_visible()
-            && self.film.reveal > 0.5
-            && rect_contains(self.film.bar, x, y)
-        {
+        if self.film_visible() && self.film.reveal > 0.5 && rect_contains(self.film.bar, x, y) {
             if let Some(i) = self.film_slot_at(x, y) {
                 self.open_index(i);
             }
@@ -3551,13 +4047,11 @@ impl App {
         }
         // 点在图片上：放大后开始平移
         let (vw, vh) = self.content();
-        let (ix, iy, iw, ih) = self
-            .view
-            .image_rect(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
-        let inside = (x as f64) >= ix
-            && (x as f64) <= ix + iw
-            && (y as f64) >= iy
-            && (y as f64) <= iy + ih;
+        let (ix, iy, iw, ih) =
+            self.view
+                .image_rect(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+        let inside =
+            (x as f64) >= ix && (x as f64) <= ix + iw && (y as f64) >= iy && (y as f64) <= iy + ih;
         if inside {
             self.pending_click = Some((x, y, Instant::now()));
             // 小图也能拖：把图从屏幕边缘拉回来，或者移到任意位置。
@@ -3610,10 +4104,7 @@ impl App {
                 return;
             }
         }
-        if self.film_visible()
-            && self.film.reveal > 0.5
-            && rect_contains(self.film.bar, x, y)
-        {
+        if self.film_visible() && self.film.reveal > 0.5 && rect_contains(self.film.bar, x, y) {
             return;
         }
         if self.title_drag.take().is_some() {
@@ -3708,12 +4199,18 @@ impl App {
 
     fn on_wheel(&mut self, screen: (i32, i32), delta: f32, ctrl: bool) {
         self.last_input = Instant::now();
-        let mut pt = POINT { x: screen.0, y: screen.1 };
+        let mut pt = POINT {
+            x: screen.0,
+            y: screen.1,
+        };
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt);
         }
         if self.settings_ui.open {
-            if self.settings_ui.on_wheel(pt.x as f32, pt.y as f32, delta, self.dpi) {
+            if self
+                .settings_ui
+                .on_wheel(pt.x as f32, pt.y as f32, delta, self.dpi)
+            {
                 unsafe {
                     let _ = InvalidateRect(Some(self.hwnd), None, false);
                 }
@@ -3723,8 +4220,7 @@ impl App {
         if self.details_open {
             let (cw, _) = self.client();
             if (pt.x as f32) >= cw - self.details_width_for(cw) {
-                self.details_scroll = (self.details_scroll
-                    - delta * 70.0 * self.dpi)
+                self.details_scroll = (self.details_scroll - delta * 70.0 * self.dpi)
                     .clamp(0.0, self.details_max_scroll);
                 unsafe {
                     let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -3741,8 +4237,7 @@ impl App {
             let view = (ar - al).max(1.0);
             let content = self.folder.len() as f32 * sw;
             let max_scroll = (content - view).max(0.0);
-            self.film.target =
-                (self.film.target - delta * 140.0 * self.dpi).clamp(0.0, max_scroll);
+            self.film.target = (self.film.target - delta * 140.0 * self.dpi).clamp(0.0, max_scroll);
             self.film.near = true;
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -3766,7 +4261,11 @@ impl App {
     }
 }
 
-fn rect_contains(r: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, x: f32, y: f32) -> bool {
+fn rect_contains(
+    r: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+    x: f32,
+    y: f32,
+) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
@@ -3847,7 +4346,11 @@ fn hist_pixels(hist: &[u32]) -> Vec<u8> {
             buf[i + 3] = 255;
         }
     }
-    let colors = [(255.0, 76.0, 76.0), (72.0, 205.0, 100.0), (80.0, 132.0, 255.0)];
+    let colors = [
+        (255.0, 76.0, 76.0),
+        (72.0, 205.0, 100.0),
+        (80.0, 132.0, 255.0),
+    ];
     for x in 0..256 {
         for c in 0..3 {
             let v = hist[c * 256 + x] as f32 / max as f32;
@@ -3883,12 +4386,10 @@ fn min_zoom(fit: f64) -> f64 {
     (fit * 0.5).min(1.0)
 }
 
-
 fn max_zoom(fit: f64) -> f64 {
-    // 正常图保持 8×fit；超大图至少允许到 100%，否则 fit 很小时滚轮上不去。
-    (fit * 8.0).max(1.0)
+    // 正常图保持 8×fit；超大图至少允许到 150%，否则 fit 很小时滚轮上不去。
+    (fit * 8.0).max(1.5)
 }
-
 
 fn draw_alpha_bg(
     r: &mut Renderer,
@@ -3953,8 +4454,7 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         WM_THUMB_READY => {
             with_app(|app| {
                 while let Ok(t) = app.thumb_worker.events.try_recv() {
-                    let loading =
-                        matches!(app.thumbs.get(&t.path), Some(ThumbState::Loading));
+                    let loading = matches!(app.thumbs.get(&t.path), Some(ThumbState::Loading));
                     if !loading {
                         continue;
                     }
@@ -3966,7 +4466,11 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                         Ok(bmp) => {
                             app.thumbs.insert(
                                 t.path,
-                                ThumbState::Ready { bmp, w: t.width, h: t.height },
+                                ThumbState::Ready {
+                                    bmp,
+                                    w: t.width,
+                                    h: t.height,
+                                },
                             );
                         }
                         Err(_) => {
@@ -3977,6 +4481,29 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 }
                 unsafe {
                     let _ = InvalidateRect(Some(app.hwnd), None, false);
+                }
+            });
+            Some(LRESULT(0))
+        }
+        WM_SCAN_READY => {
+            with_app(|app| {
+                let mut latest = None;
+                while let Ok(res) = app.scanner.events.try_recv() {
+                    if res.gen == app.scan_gen {
+                        latest = Some(res);
+                    }
+                }
+                if let Some(res) = latest {
+                    app.apply_scan(res);
+                }
+            });
+            Some(LRESULT(0))
+        }
+        crate::print::WM_PRINT_DONE => {
+            with_app(|app| {
+                if let Some(msg) = crate::print::take_status() {
+                    app.print_status = Some((msg, Instant::now()));
+                    app.invalidate();
                 }
             });
             Some(LRESULT(0))
@@ -4057,9 +4584,8 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 with_app(|app| {
                     app.open_path(path);
                     unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(
-                            app.hwnd,
-                        );
+                        let _ =
+                            windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(app.hwnd);
                     }
                 });
             }
@@ -4176,6 +4702,14 @@ fn on_key(app: &mut App, vk: u16) {
         }
         return;
     }
+    if vk == 0x50 {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0
+            || (unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
+        if ctrl {
+            app.print_current();
+            return;
+        }
+    }
     if vk == 0x49 {
         app.toggle_details();
         return;
@@ -4209,12 +4743,14 @@ fn on_key(app: &mut App, vk: u16) {
         }
         0x30 => {
             let (vw, vh) = app.content();
-            app.view.reset_fit(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
+            app.view
+                .reset_fit(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
             app.zoom_target = app.view.zoom;
             app.show_zoom_hint();
         }
         0x31 => {
-            app.view.set_zoom_centered(1.0, app.image_dims.0, app.image_dims.1);
+            app.view
+                .set_zoom_centered(1.0, app.image_dims.0, app.image_dims.1);
             app.zoom_target = 1.0;
             app.show_zoom_hint();
         }
@@ -4246,4 +4782,3 @@ fn loword(l: LPARAM) -> u16 {
 fn hiword(l: LPARAM) -> u16 {
     ((l.0 as u32 >> 16) & 0xFFFF) as u16
 }
-

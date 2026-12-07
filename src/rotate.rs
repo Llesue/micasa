@@ -3,7 +3,7 @@
 //! 与资源管理器"向右旋转"等价，但不依赖外壳属性处理器——
 //! 直接定位到 IFD0 里的 0x0112 条目，改写那 2 个字节。
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -16,7 +16,8 @@ pub fn rotate(path: &Path, clockwise: bool) -> Result<(), String> {
         .map_err(|_| "文件只读或无法写入，旋转未保存".to_string())?;
 
     let mut head = [0u8; 16];
-    file.read_exact(&mut head).map_err(|_| "无法读取文件".to_string())?;
+    file.read_exact(&mut head)
+        .map_err(|_| "无法读取文件".to_string())?;
 
     let slot = if head[0] == 0xFF && head[1] == 0xD8 {
         find_jpeg(&mut file).ok_or_else(|| "这张图没有 EXIF 方向信息".to_string())?
@@ -38,6 +39,78 @@ pub fn rotate(path: &Path, clockwise: bool) -> Result<(), String> {
     file.write_all(&bytes).map_err(|_| "写入失败".to_string())?;
     file.flush().map_err(|_| "写入失败".to_string())?;
     Ok(())
+}
+
+/// 旋转功能是否可用。探测放在解码线程，不在首帧前读卡。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Support {
+    Unknown,
+    Supported,
+    NoOrientation,
+    ReadOnly,
+    UnsupportedFormat,
+}
+
+/// 打开文件后探测一次：格式、可写、是否存在 EXIF Orientation 槽位。
+pub fn probe(path: &Path) -> Support {
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f) => f,
+        Err(_) => {
+            let mut head = [0u8; 16];
+            let ok = File::open(path)
+                .and_then(|mut f| f.read_exact(&mut head))
+                .is_ok();
+            if ok && (is_jpeg(&head) || is_tiff(&head)) {
+                return Support::ReadOnly;
+            }
+            return Support::UnsupportedFormat;
+        }
+    };
+
+    let mut head = [0u8; 16];
+    if file.read_exact(&mut head).is_err() {
+        return Support::UnsupportedFormat;
+    }
+    let slot = if is_jpeg(&head) {
+        find_jpeg(&mut file)
+    } else if is_tiff(&head) {
+        find_tiff(&mut file, 0)
+    } else {
+        return Support::UnsupportedFormat;
+    };
+    if slot.is_some() {
+        Support::Supported
+    } else {
+        Support::NoOrientation
+    }
+}
+
+fn is_jpeg(head: &[u8; 16]) -> bool {
+    head[0] == 0xFF && head[1] == 0xD8
+}
+
+/// 把已经解码好的显示方向像素旋转 90°。用于旋转后立即更新画面，避免重解码。
+pub fn rotate_pixels(src: &[u8], w: u32, h: u32, clockwise: bool) -> (Vec<u8>, u32, u32) {
+    if w == 0 || h == 0 || src.len() != (w as usize * h as usize * 4) {
+        return (src.to_vec(), w, h);
+    }
+    let (dw, dh) = (h, w);
+    let mut dst = vec![0u8; src.len()];
+    let wu = w as usize;
+    let dwu = dw as usize;
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let (dx, dy) = if clockwise {
+                (h as usize - 1 - y, x)
+            } else {
+                (y, w as usize - 1 - x)
+            };
+            let si = (y * wu + x) * 4;
+            let di = (dy * dwu + dx) * 4;
+            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    (dst, dw, dh)
 }
 
 struct Slot {

@@ -334,6 +334,23 @@ impl Renderer {
         }
     }
 
+    /// 绕 (cx,cy) 旋转整个绘制坐标系，用于旋转动画。
+    pub fn push_rotation(&mut self, angle_deg: f32, cx: f32, cy: f32) {
+        unsafe {
+            let angle = angle_deg.to_radians();
+            let m = Matrix3x2::translation(-cx, -cy)
+                * Matrix3x2::rotation(angle)
+                * Matrix3x2::translation(cx, cy);
+            self.d2d.SetTransform(&m);
+        }
+    }
+
+    pub fn reset_transform(&mut self) {
+        unsafe {
+            self.d2d.SetTransform(&Matrix3x2::identity());
+        }
+    }
+
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: Color, width: f32) {
         let Ok(b) = self.brush(color) else { return };
         unsafe {

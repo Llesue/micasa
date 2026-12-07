@@ -65,6 +65,7 @@ fn format_label(key: &str) -> &'static str {
         "jxr" => "JPEG XR",
         "dds" => "DDS",
         "svg" => "SVG",
+        "cr2" => t("CR2 预览", "CR2 preview"),
         _ => "",
     }
 }

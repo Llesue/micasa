@@ -11,15 +11,17 @@ use std::sync::Arc;
 use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Imaging::{
-    IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
-    WICBitmapInterpolationModeHighQualityCubic, WICDecodeMetadataCacheOnDemand, WICRect,
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat32bppPBGRA,
+    IWICBitmapDecoder, IWICBitmapSource, IWICImagingFactory, IWICStream, WICBitmapDitherTypeNone,
+    WICBitmapInterpolationModeHighQualityCubic, WICDecodeMetadataCacheOnDemand, WICRect,
 };
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-use crate::i18n::t;
 use crate::files;
+use crate::i18n::t;
 
 pub const WM_FRAME_READY: u32 = WM_APP + 1;
 
@@ -51,6 +53,8 @@ pub struct Frame {
     /// 多页 TIFF 的当前页（0 基）和总页数
     pub page: u32,
     pub pages: u32,
+    /// 当前文件是否支持旋转（探测在解码线程完成）
+    pub rotate: crate::rotate::Support,
     /// 静态大图的视口裁剪；None 表示整图
     pub crop: Option<CropRect>,
     pub pixels: Vec<u8>,
@@ -63,9 +67,25 @@ pub enum Event {
 }
 
 pub enum Job {
-    Open { path: PathBuf, gen: u64, max_side: u32, page: u32 },
-    Refine { path: PathBuf, gen: u64, max_side: u32, page: u32 },
-    Crop { path: PathBuf, gen: u64, crop: CropRect, max_side: u32, page: u32 },
+    Open {
+        path: PathBuf,
+        gen: u64,
+        max_side: u32,
+        page: u32,
+    },
+    Refine {
+        path: PathBuf,
+        gen: u64,
+        max_side: u32,
+        page: u32,
+    },
+    Crop {
+        path: PathBuf,
+        gen: u64,
+        crop: CropRect,
+        max_side: u32,
+        page: u32,
+    },
     Quit,
 }
 
@@ -91,24 +111,44 @@ impl Decoder {
             })
             .expect("spawn decode thread");
 
-        Self { tx: job_tx, latest, events: evt_rx }
+        Self {
+            tx: job_tx,
+            latest,
+            events: evt_rx,
+        }
     }
 
     pub fn request(&self, path: PathBuf, gen: u64, max_side: u32, page: u32) {
         self.latest.store(gen, Ordering::SeqCst);
-        let _ = self.tx.send(Job::Open { path, gen, max_side, page });
+        let _ = self.tx.send(Job::Open {
+            path,
+            gen,
+            max_side,
+            page,
+        });
     }
 
     /// 同一个文件换分辨率重新解码（放大后的精修）
     pub fn refine(&self, path: PathBuf, gen: u64, max_side: u32, page: u32) {
         self.latest.store(gen, Ordering::SeqCst);
-        let _ = self.tx.send(Job::Refine { path, gen, max_side, page });
+        let _ = self.tx.send(Job::Refine {
+            path,
+            gen,
+            max_side,
+            page,
+        });
     }
 
     /// 静态大图只解可见区域，max_side 是裁剪位图的长边上限。
     pub fn crop(&self, path: PathBuf, gen: u64, crop: CropRect, max_side: u32, page: u32) {
         self.latest.store(gen, Ordering::SeqCst);
-        let _ = self.tx.send(Job::Crop { path, gen, crop, max_side, page });
+        let _ = self.tx.send(Job::Crop {
+            path,
+            gen,
+            crop,
+            max_side,
+            page,
+        });
     }
 
     pub fn is_latest(&self, gen: u64) -> bool {
@@ -127,21 +167,39 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 
-    let factory: IWICImagingFactory = match unsafe {
-        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-    } {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = tx.send(Event::Error { gen: 0, message: format!("{}: {e}", t("WIC 初始化失败", "WIC init failed")) });
-            return;
-        }
-    };
+    let factory: IWICImagingFactory =
+        match unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) } {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = tx.send(Event::Error {
+                    gen: 0,
+                    message: format!("{}: {e}", t("WIC 初始化失败", "WIC init failed")),
+                });
+                return;
+            }
+        };
 
     while let Ok(job) = rx.recv() {
         let (path, gen, max_side, refine, page, crop) = match job {
-            Job::Open { path, gen, max_side, page } => (path, gen, max_side, false, page, None),
-            Job::Refine { path, gen, max_side, page } => (path, gen, max_side, true, page, None),
-            Job::Crop { path, gen, crop, max_side, page } => (path, gen, max_side, false, page, Some(crop)),
+            Job::Open {
+                path,
+                gen,
+                max_side,
+                page,
+            } => (path, gen, max_side, false, page, None),
+            Job::Refine {
+                path,
+                gen,
+                max_side,
+                page,
+            } => (path, gen, max_side, true, page, None),
+            Job::Crop {
+                path,
+                gen,
+                crop,
+                max_side,
+                page,
+            } => (path, gen, max_side, false, page, Some(crop)),
             Job::Quit => break,
         };
 
@@ -184,16 +242,26 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
         }
 
         unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_FRAME_READY, Default::default(), Default::default());
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_FRAME_READY,
+                Default::default(),
+                Default::default(),
+            );
         }
     }
 }
 
-
-
-/// 从 JPEG 的 APP2 段里提取内嵌 ICC（WIC 的 GetColorContexts 不可靠）
+/// 从 JPEG 的 APP2 段里提取内嵌 ICC（WIC 的 GetColorContexts 不可靠）。
+/// ICC 一定在 SOS 之前；只读文件头，避免为了一个 profile 把整张 300MB TIFF 读进来。
 pub(crate) fn extract_icc(path: &std::path::Path) -> Option<Vec<u8>> {
-    let data = std::fs::read(path).ok()?;
+    use std::io::Read;
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(8 * 1024 * 1024)
+        .read_to_end(&mut data)
+        .ok()?;
     let mut chunks: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut i = 2usize;
     while i + 4 <= data.len() {
@@ -303,10 +371,47 @@ fn patch_component_ids(buf: &mut [u8]) -> bool {
 }
 
 /// 如果组件 ID 不标准，读入整个文件、修正后从内存解码。
+pub(crate) const CR2_NO_PREVIEW: &str = "CR2_NO_PREVIEW";
+
+/// 解码器的生命周期容器。内联字节流的缓冲必须和 stream 一起活着。
+pub(crate) struct Opened {
+    pub decoder: IWICBitmapDecoder,
+    _stream: Option<IWICStream>,
+    _data: Option<Vec<u8>>,
+}
+
+fn open_decoder_bytes(
+    factory: &IWICImagingFactory,
+    origin: &std::path::Path,
+    data: Vec<u8>,
+) -> std::result::Result<Opened, String> {
+    unsafe {
+        let stream = factory.CreateStream().map_err(|e| e.to_string())?;
+        stream
+            .InitializeFromMemory(&data)
+            .map_err(|e| format!("{}: {e}", t("流初始化失败", "Stream init failed")))?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| codec_hint(origin, format!("{}: {e}", t("打开失败", "Open failed"))))?;
+        Ok(Opened {
+            decoder,
+            _stream: Some(stream),
+            _data: Some(data),
+        })
+    }
+}
+
 pub(crate) fn open_decoder(
     factory: &IWICImagingFactory,
     path: &std::path::Path,
-) -> std::result::Result<(windows::Win32::Graphics::Imaging::IWICBitmapDecoder, Option<windows::Win32::Graphics::Imaging::IWICStream>), String> {
+) -> std::result::Result<Opened, String> {
+    // CR2：只喂内嵌 JPEG 预览给 WIC。这样不会触发完整 RAW 解码，
+    // 也不会出现“先正常、一秒后变紫”的 RAW 渲染层。
+    if crate::raw::is_cr2(path) {
+        let bytes = crate::raw::preview_jpeg(path).ok_or_else(|| CR2_NO_PREVIEW.to_string())?;
+        return open_decoder_bytes(factory, path, bytes);
+    }
+
     let wide: Vec<u16> = path
         .as_os_str()
         .to_string_lossy()
@@ -329,32 +434,25 @@ pub(crate) fn open_decoder(
 
     unsafe {
         if weird {
-            let mut bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", t("读取失败", "Read failed")))?;
+            let mut bytes = std::fs::read(path)
+                .map_err(|e| format!("{}: {e}", t("读取失败", "Read failed")))?;
             patch_component_ids(&mut bytes);
             crate::log::line("jpeg component ids patched");
-            let stream = factory.CreateStream().map_err(|e| e.to_string())?;
-            stream
-                .InitializeFromMemory(&bytes)
-                .map_err(|e| format!("{}: {e}", t("流初始化失败", "Stream init failed")))?;
-            let decoder = factory
-                .CreateDecoderFromStream(
-                    &stream,
-                    std::ptr::null(),
-                    WICDecodeMetadataCacheOnDemand,
-                )
-                .map_err(|e| codec_hint(path, format!("{}: {e}", t("打开失败", "Open failed"))))?;
-            Ok((decoder, Some(stream)))
-        } else {
-            let decoder = factory
-                .CreateDecoderFromFilename(
-                    windows::core::PCWSTR(wide.as_ptr()),
-                    None,
-                    windows::Win32::Foundation::GENERIC_READ,
-                    WICDecodeMetadataCacheOnDemand,
-                )
-                .map_err(|e| codec_hint(path, format!("{}: {e}", t("打开失败", "Open failed"))))?;
-            Ok((decoder, None))
+            return open_decoder_bytes(factory, path, bytes);
         }
+        let decoder = factory
+            .CreateDecoderFromFilename(
+                windows::core::PCWSTR(wide.as_ptr()),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .map_err(|e| codec_hint(path, format!("{}: {e}", t("打开失败", "Open failed"))))?;
+        Ok(Opened {
+            decoder,
+            _stream: None,
+            _data: None,
+        })
     }
 }
 
@@ -480,87 +578,155 @@ fn blur_preview(buf: &mut [u8], w: usize, h: usize, radius: i32) {
     }
 }
 
-fn decode_preview(
+fn decode_preview(factory: &IWICImagingFactory, path: &std::path::Path, gen: u64) -> Option<Frame> {
+    let rotate = crate::rotate::probe(path);
+    let mut known: Option<(u32, u32, u16, u32)> = None;
+    unsafe {
+        if let Ok(opened) = open_decoder(factory, path) {
+            let decoder = &opened.decoder;
+            if let Ok(frame) = decoder.GetFrame(0) {
+                let mut sw = 0u32;
+                let mut sh = 0u32;
+                let _ = frame.GetSize(&mut sw, &mut sh);
+                if sw > 0 && sh > 0 {
+                    let orientation = files::exif_orientation(path);
+                    let count = decoder.GetFrameCount().unwrap_or(1).max(1);
+                    known = Some((sw, sh, orientation, count));
+                    let (dw, dh) = if orientation >= 5 { (sh, sw) } else { (sw, sh) };
+
+                    if let Ok(thumb) = frame.GetThumbnail() {
+                        let mut tw = 0u32;
+                        let mut th = 0u32;
+                        let _ = thumb.GetSize(&mut tw, &mut th);
+                        if tw > 0 && th > 0 {
+                            // CMYK 缩略图少见且转换复杂，直接跳过
+                            let cmyk = thumb
+                                .GetPixelFormat()
+                                .map(|g| g == GUID_WICPixelFormat32bppCMYK)
+                                .unwrap_or(false);
+                            if !cmyk {
+                                if let Some(mut buf) = thumb_to_pixels(factory, &thumb, tw, th) {
+                                    // EXIF 缩略图同样带方向标记，先转正
+                                    let (b, ow, oh) = apply_orientation(buf, tw, th, orientation);
+                                    buf = b;
+                                    // 相机缩略图常见 4:3 画布 + 3:2 图像 + 黑边
+                                    let (mut buf, tw, th) = crop_bars(&buf, ow, oh);
+                                    // 按宽度取模糊半径：160px 的缩略图模糊 2-3 像素
+                                    let radius = ((tw / 64) as i32).clamp(1, 6);
+                                    blur_preview(&mut buf, tw as usize, th as usize, radius);
+                                    crate::log::line(&format!(
+                                        "preview {}x{} (crop {}x{}) blur={} for {}x{}",
+                                        tw, th, ow, oh, radius, dw, dh
+                                    ));
+                                    return Some(Frame {
+                                        gen,
+                                        refine: false,
+                                        preview: true,
+                                        width: tw,
+                                        height: th,
+                                        disp_w: dw,
+                                        disp_h: dh,
+                                        full_side: sw.max(sh),
+                                        has_alpha: false,
+                                        anim: None,
+                                        page: 0,
+                                        pages: count,
+                                        rotate,
+                                        crop: None,
+                                        pixels: buf,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // WIC 没有内嵌缩略图（大型 TIFF 很常见）或 CR2 没有预览时，
+    // 用 Explorer 已经缓存的缩略图兜底；INCACHEONLY，没缓存就快速失败。
+    shell_preview_frame(path, gen, known)
+}
+
+unsafe fn thumb_to_pixels(
     factory: &IWICImagingFactory,
+    thumb: &IWICBitmapSource,
+    tw: u32,
+    th: u32,
+) -> Option<Vec<u8>> {
+    let converter = factory.CreateFormatConverter().ok()?;
+    converter
+        .Initialize(
+            thumb,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            Default::default(),
+        )
+        .ok()?;
+    let stride = tw * 4;
+    let mut buf = vec![0u8; (stride * th) as usize];
+    converter
+        .CopyPixels(std::ptr::null(), stride, &mut buf)
+        .ok()?;
+    Some(buf)
+}
+
+fn shell_preview_frame(
     path: &std::path::Path,
     gen: u64,
+    known: Option<(u32, u32, u16, u32)>,
 ) -> Option<Frame> {
-    unsafe {
-        let (decoder, _stream) = open_decoder(factory, path).ok()?;
-        let frame = decoder.GetFrame(0).ok()?;
-        let mut sw = 0u32;
-        let mut sh = 0u32;
-        let _ = frame.GetSize(&mut sw, &mut sh);
-        if sw == 0 || sh == 0 {
-            return None;
-        }
-        let orientation = files::exif_orientation(path);
-        let (dw, dh) = if orientation >= 5 { (sh, sw) } else { (sw, sh) };
-
-        let thumb = frame.GetThumbnail().ok()?;
-        let mut tw = 0u32;
-        let mut th = 0u32;
-        let _ = thumb.GetSize(&mut tw, &mut th);
-        if tw == 0 || th == 0 {
-            return None;
-        }
-        // CMYK 缩略图少见且转换复杂，直接跳过
-        if thumb.GetPixelFormat().map(|g| g == GUID_WICPixelFormat32bppCMYK).unwrap_or(false) {
-            return None;
-        }
-
-        let converter = factory.CreateFormatConverter().ok()?;
-        converter
-            .Initialize(
-                &thumb,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                Default::default(),
-            )
-            .ok()?;
-        let stride = tw * 4;
-        let mut buf = vec![0u8; (stride * th) as usize];
-        converter.CopyPixels(std::ptr::null(), stride, &mut buf).ok()?;
-
-        // EXIF 缩略图同样带方向标记，先转正
-        let (buf, ow, oh) = apply_orientation(buf, tw, th, orientation);
-
-        // 相机缩略图常见 4:3 画布 + 3:2 图像 + 黑边
-        let (mut buf, tw, th) = crop_bars(&buf, ow, oh);
-
-        // 按宽度取模糊半径：160px 的缩略图模糊 2-3 像素
-        let radius = ((tw / 64) as i32).clamp(1, 6);
-        blur_preview(&mut buf, tw as usize, th as usize, radius);
-
-        crate::log::line(&format!(
-            "preview {}x{} (crop {}x{}) blur={} for {}x{}",
-            tw, th, ow, oh, radius, dw, dh
-        ));
-        let count = decoder.GetFrameCount().unwrap_or(1).max(1);
-        Some(Frame {
-            gen,
-            refine: false,
-            preview: true,
-            width: tw,
-            height: th,
-            disp_w: if orientation >= 5 { sh } else { sw },
-            disp_h: if orientation >= 5 { sw } else { sh },
-            full_side: sw.max(sh),
-            has_alpha: false,
-            anim: None,
-            page: 0,
-            pages: count,
-            crop: None,
-            pixels: buf,
-        })
+    let thumb = crate::shellthumb::cached(path, 1024)?;
+    let (mut buf, w, h) = (thumb.pixels, thumb.width, thumb.height);
+    if w == 0 || h == 0 {
+        return None;
     }
+    let has_alpha = has_alpha_px(&buf);
+    let (dw, dh, _orientation, pages) = match known {
+        Some((sw, sh, o, count)) => (
+            if o >= 5 { sh } else { sw },
+            if o >= 5 { sw } else { sh },
+            o,
+            count,
+        ),
+        None => (w, h, 1, 1),
+    };
+    // Shell 已经按 Explorer 的方向生成好了，不再套 EXIF 方向。
+    let radius = ((w / 256) as i32).clamp(1, 2);
+    blur_preview(&mut buf, w as usize, h as usize, radius);
+    crate::log::line(&format!("shell preview {}x{} for {}x{}", w, h, dw, dh));
+    Some(Frame {
+        gen,
+        refine: false,
+        preview: true,
+        width: w,
+        height: h,
+        disp_w: dw,
+        disp_h: dh,
+        full_side: dw.max(dh),
+        has_alpha,
+        anim: None,
+        page: 0,
+        pages,
+        rotate: crate::rotate::Support::Unknown,
+        crop: None,
+        pixels: buf,
+    })
 }
 
 /// JPEG 没有 alpha 通道；其他格式扫一遍，避免给不透明图白画背景。
 fn alpha_capable(path: &std::path::Path) -> bool {
-    match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()) {
+    if crate::raw::is_cr2(path) {
+        return false;
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+    {
         Some(e) => !matches!(e.as_str(), "jpg" | "jpeg" | "jpe" | "jfif"),
         None => true,
     }
@@ -568,6 +734,94 @@ fn alpha_capable(path: &std::path::Path) -> bool {
 
 fn has_alpha_px(buf: &[u8]) -> bool {
     buf.chunks_exact(4).any(|p| p[3] != 255)
+}
+
+/// 显示方向裁剪矩形 -> 文件原始方向裁剪矩形。所有 EXIF 方向都是轴对齐变换，
+/// 所以反变换后仍是一个精确矩形。
+fn source_crop(c: CropRect, sw: u32, sh: u32, orientation: u16) -> CropRect {
+    let x0 = c.x as f64;
+    let y0 = c.y as f64;
+    let x1 = (c.x + c.w) as f64;
+    let y1 = (c.y + c.h) as f64;
+    let map = |x: f64, y: f64| -> (f64, f64) {
+        let swf = sw as f64;
+        let shf = sh as f64;
+        match orientation {
+            2 => (swf - x, y),
+            3 => (swf - x, shf - y),
+            4 => (x, shf - y),
+            5 => (y, x),
+            6 => (y, shf - x),
+            7 => (swf - y, shf - x),
+            8 => (swf - y, x),
+            _ => (x, y),
+        }
+    };
+    let pts = [map(x0, y0), map(x1, y0), map(x0, y1), map(x1, y1)];
+    let minx = pts
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::INFINITY, f64::min)
+        .floor()
+        .max(0.0);
+    let miny = pts
+        .iter()
+        .map(|p| p.1)
+        .fold(f64::INFINITY, f64::min)
+        .floor()
+        .max(0.0);
+    let maxx = pts
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::NEG_INFINITY, f64::max)
+        .ceil()
+        .min(sw as f64);
+    let maxy = pts
+        .iter()
+        .map(|p| p.1)
+        .fold(f64::NEG_INFINITY, f64::max)
+        .ceil()
+        .min(sh as f64);
+    CropRect {
+        x: minx as u32,
+        y: miny as u32,
+        w: ((maxx - minx).max(1.0)) as u32,
+        h: ((maxy - miny).max(1.0)) as u32,
+    }
+}
+
+fn frame_from_pixels(
+    gen: u64,
+    refine: bool,
+    buf: Vec<u8>,
+    w: u32,
+    h: u32,
+    orientation: u16,
+    sw: u32,
+    sh: u32,
+    page: u32,
+    pages: u32,
+    rotate: crate::rotate::Support,
+    path: &std::path::Path,
+) -> Frame {
+    let (buf, dw, dh) = apply_orientation(buf, w, h, orientation);
+    Frame {
+        gen,
+        refine,
+        preview: false,
+        width: dw,
+        height: dh,
+        disp_w: if orientation >= 5 { sh } else { sw },
+        disp_h: if orientation >= 5 { sw } else { sh },
+        full_side: sw.max(sh),
+        has_alpha: alpha_capable(path) && has_alpha_px(&buf),
+        anim: None,
+        page,
+        pages,
+        rotate,
+        crop: None,
+        pixels: buf,
+    }
 }
 
 fn decode_one(
@@ -580,23 +834,28 @@ fn decode_one(
     crop: Option<CropRect>,
 ) -> std::result::Result<Frame, String> {
     let t_all = std::time::Instant::now();
-
-    // SVG/SVGZ：Direct2D 光栅化，不经过 WIC
-    let is_svg = path
+    if std::fs::metadata(path).is_err() {
+        return Err(t("文件不存在或无法读取", "File not found or unreadable").into());
+    }
+    let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "svg" | "svgz"))
-        .unwrap_or(false);
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_svg = matches!(ext.as_str(), "svg" | "svgz");
+    // CR2 走的是内嵌 JPEG，DCT 分级裁剪同样适用。
+    let is_jpeg =
+        matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif") || crate::raw::is_cr2(path);
+
     if crop.is_some() {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        let is_anim = ext == "gif"
-            || (matches!(ext.as_str(), "png" | "apng") && crate::apng::is_apng(path));
+        let is_anim =
+            ext == "gif" || (matches!(ext.as_str(), "png" | "apng") && crate::apng::is_apng(path));
         if is_svg || is_anim {
-            return Err(t("该格式不支持视口裁剪", "crop is not supported for this format").into());
+            return Err(t(
+                "该格式不支持视口裁剪",
+                "crop is not supported for this format",
+            )
+            .into());
         }
     }
     if is_svg {
@@ -618,20 +877,14 @@ fn decode_one(
             anim: None,
             page: 0,
             pages: 1,
+            rotate: crate::rotate::Support::UnsupportedFormat,
             crop: None,
             pixels: img.pixels,
         });
     }
 
     // APNG：自己解动画；不支持的特性退回 WIC 静态 PNG
-    if !refine
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "apng"))
-            .unwrap_or(false)
-        && crate::apng::is_apng(path)
-    {
+    if !refine && matches!(ext.as_str(), "png" | "apng") && crate::apng::is_apng(path) {
         match crate::apng::decode(path, max_side) {
             Ok(a) => {
                 let pixels = a.frames[0].clone();
@@ -657,6 +910,7 @@ fn decode_one(
                     anim: Some(a),
                     page: 0,
                     pages: 1,
+                    rotate: crate::rotate::Support::UnsupportedFormat,
                     crop: None,
                     pixels,
                 });
@@ -666,13 +920,7 @@ fn decode_one(
     }
 
     // GIF 动画：自己合成帧；失败则退回 WIC 静态首帧
-    if !refine
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("gif"))
-            .unwrap_or(false)
-    {
+    if !refine && ext == "gif" {
         match crate::gif::decode(path, max_side) {
             Ok(a) => {
                 let pixels = a.frames[0].clone();
@@ -698,6 +946,7 @@ fn decode_one(
                     anim: Some(a),
                     page: 0,
                     pages: 1,
+                    rotate: crate::rotate::Support::UnsupportedFormat,
                     crop: None,
                     pixels,
                 });
@@ -706,12 +955,28 @@ fn decode_one(
         }
     }
 
+    // 在 WIC 打开文件之前探测旋转权限：WIC 的共享模式可能不允许再以写方式打开。
+    let rotate = if crop.is_none() && !refine {
+        crate::rotate::probe(path)
+    } else {
+        crate::rotate::Support::Unknown
+    };
+
+    let opened = match open_decoder(factory, path) {
+        Ok(o) => o,
+        Err(e) if crate::raw::is_cr2(path) && e == CR2_NO_PREVIEW => {
+            return Err(t("该 CR2 没有可用预览", "No embedded preview in this CR2").into());
+        }
+        Err(e) => return Err(e),
+    };
+    let decoder = &opened.decoder;
+
     unsafe {
-        let (decoder, _stream) = open_decoder(factory, path)?;
         let page_count = decoder.GetFrameCount().unwrap_or(1).max(1);
         let page = page.min(page_count - 1);
-
-        let frame = decoder.GetFrame(page).map_err(|e| format!("{}: {e}", t("读取帧失败", "Frame read failed")))?;
+        let frame = decoder
+            .GetFrame(page)
+            .map_err(|e| format!("{}: {e}", t("读取帧失败", "Frame read failed")))?;
         let t_open = t_all.elapsed();
 
         let mut sw = 0u32;
@@ -722,69 +987,66 @@ fn decode_one(
         }
 
         let orientation = files::exif_orientation(path);
-        if crop.is_some() && orientation != 1 {
-            return Err(t("旋转图暂不支持视口裁剪", "crop is not supported for rotated images").into());
-        }
-        let max_side = max_side.max(64);
-        let (tw, th, scale) = if let Some(c) = crop {
-            if c.w == 0
-                || c.h == 0
-                || c.x as u64 + c.w as u64 > sw as u64
-                || c.y as u64 + c.h as u64 > sh as u64
-            {
-                return Err(t("裁剪区域越界", "crop rect is out of bounds").into());
+        let (disp_w, disp_h) = if orientation >= 5 { (sh, sw) } else { (sw, sh) };
+
+        // 把显示方向裁剪矩形映射回文件原始方向，WIC 只认原始方向。
+        let src_crop = match crop {
+            Some(c) => {
+                if c.w == 0
+                    || c.h == 0
+                    || c.x as u64 + c.w as u64 > disp_w as u64
+                    || c.y as u64 + c.h as u64 > disp_h as u64
+                {
+                    return Err(t("裁剪区域越界", "crop rect is out of bounds").into());
+                }
+                Some(source_crop(c, sw, sh, orientation))
             }
-            let cw = c.w as f64;
-            let ch = c.h as f64;
-            let s = (max_side as f64 / cw.max(ch)).min(1.0);
-            (
-                ((cw * s).round() as u32).max(1),
-                ((ch * s).round() as u32).max(1),
-                s,
-            )
-        } else {
-            let s = (max_side as f64 / sw.max(sh) as f64).min(1.0);
-            (
-                ((sw as f64 * s).round() as u32).max(1),
-                ((sh as f64 * s).round() as u32).max(1),
-                s,
-            )
+            None => None,
         };
 
-        let is_cmyk =
-            frame.GetPixelFormat().map(|g| g == GUID_WICPixelFormat32bppCMYK).unwrap_or(false);
-        if crop.is_some() && is_cmyk {
-            return Err(t("CMYK 暂不支持视口裁剪", "crop is not supported for CMYK").into());
-        }
-        let icc = if is_cmyk { extract_icc(path) } else { None };
-        let is_jpeg = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "jpe" | "jfif"))
+        let max_side = max_side.max(64);
+        let (src_w, src_h) = src_crop.map(|c| (c.w, c.h)).unwrap_or((sw, sh));
+        let scale = (max_side as f64 / src_w.max(src_h) as f64).min(1.0);
+        let tw = ((src_w as f64 * scale).round() as u32).max(1);
+        let th = ((src_h as f64 * scale).round() as u32).max(1);
+
+        let is_cmyk = frame
+            .GetPixelFormat()
+            .map(|g| g == GUID_WICPixelFormat32bppCMYK)
             .unwrap_or(false);
+        // ICC 只对 CMYK 有意义；非 JPEG 不要整文件扫描，TIFF 直接读 ICC tag。
+        let icc = if is_cmyk {
+            if is_jpeg {
+                extract_icc(path)
+            } else {
+                crate::raw::tiff_icc(path)
+            }
+        } else {
+            None
+        };
 
         // DCT 分级解码只对 JPEG 有意义，其他格式走通用缩放路径
         if !is_cmyk && is_jpeg {
-            if let Ok(t) = frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>() {
+            if let Ok(t) =
+                frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>()
+            {
                 let (mut w, mut h) = (tw, th);
-                let mut closest_ok = crop.is_some();
-                if crop.is_none() && t.GetClosestSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
+                let mut closest_ok = src_crop.is_some();
+                if src_crop.is_none() && t.GetClosestSize(&mut w, &mut h).is_ok() && w > 0 && h > 0
+                {
                     closest_ok = true;
                     // 如果返回的尺寸比请求大很多（JPEG 只会给 1/1、1/2、1/4、1/8），
                     // 往下问一档，避免为了接近 2880 而解全尺寸
                     if w > tw + tw / 2 {
                         let (mut w2, mut h2) = (tw * 3 / 4, th * 3 / 4);
-                        if t.GetClosestSize(&mut w2, &mut h2).is_ok()
-                            && w2 > 0
-                            && w2 < w
-                        {
+                        if t.GetClosestSize(&mut w2, &mut h2).is_ok() && w2 > 0 && w2 < w {
                             w = w2;
                             h = h2;
                         }
                     }
                 }
                 if closest_ok {
-                    let wic_rect = crop.map(|c| WICRect {
+                    let wic_rect = src_crop.map(|c| WICRect {
                         X: c.x as i32,
                         Y: c.y as i32,
                         Width: c.w as i32,
@@ -810,61 +1072,76 @@ fn decode_one(
                     {
                         crate::log::line(&format!(
                             "decode src={}x{} orient={} dct={}x{} max={} crop={}",
-                            sw, sh, orientation, w, h, max_side,
-                            crop.map(|c| format!("{},{} {}x{}", c.x, c.y, c.w, c.h)).unwrap_or_default()
+                            sw,
+                            sh,
+                            orientation,
+                            w,
+                            h,
+                            max_side,
+                            src_crop
+                                .map(|c| format!("{},{} {}x{}", c.x, c.y, c.w, c.h))
+                                .unwrap_or_default()
                         ));
-                        let (buf, dw, dh) = apply_orientation(buf, w, h, orientation);
                         crate::log::line(&format!(
                             "timing open={:?} dct total={:?}",
                             t_open,
                             t_all.elapsed()
                         ));
-                        return Ok(Frame {
+                        return Ok(frame_from_pixels(
                             gen,
                             refine,
-                            preview: false,
-                            width: dw,
-                            height: dh,
-                            disp_w: if orientation >= 5 { sh } else { sw },
-                            disp_h: if orientation >= 5 { sw } else { sh },
-                            full_side: sw.max(sh),
-                            has_alpha: alpha_capable(path) && has_alpha_px(&buf),
-                            anim: None,
+                            buf,
+                            w,
+                            h,
+                            orientation,
+                            sw,
+                            sh,
                             page,
-                            pages: page_count,
-                            crop: None,
-                            pixels: buf,
-                        });
+                            page_count,
+                            rotate,
+                            path,
+                        ));
                     }
                 }
             }
         }
 
-        // CMYK：同样让解码器直接出目标尺寸，再在缩小的图上做 ICC
+        // CMYK JPEG：让解码器直接出目标尺寸；有 crop 时同时传 prc。
         if is_cmyk {
-            if let Ok(t) = frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>() {
+            if let Ok(t) =
+                frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>()
+            {
                 let (mut w, mut h) = (tw, th);
                 let mut fmt = GUID_WICPixelFormat32bppCMYK;
-                if t.GetClosestSize(&mut w, &mut h).is_ok()
-                    && {
-                        if w > tw + tw / 2 {
-                            let (mut w2, mut h2) = (tw * 3 / 4, th * 3 / 4);
-                            if t.GetClosestSize(&mut w2, &mut h2).is_ok() && w2 > 0 && w2 < w {
-                                w = w2;
-                                h = h2;
-                            }
+                let mut ok = true;
+                if src_crop.is_none() {
+                    ok = t.GetClosestSize(&mut w, &mut h).is_ok() && w > 0 && h > 0;
+                    if ok && w > tw + tw / 2 {
+                        let (mut w2, mut h2) = (tw * 3 / 4, th * 3 / 4);
+                        if t.GetClosestSize(&mut w2, &mut h2).is_ok() && w2 > 0 && w2 < w {
+                            w = w2;
+                            h = h2;
                         }
-                        true
                     }
+                }
+                if ok
                     && t.GetClosestPixelFormat(&mut fmt).is_ok()
                     && fmt == GUID_WICPixelFormat32bppCMYK
-                    && w > 0
-                    && h > 0
                 {
+                    let wic_rect = src_crop.map(|c| WICRect {
+                        X: c.x as i32,
+                        Y: c.y as i32,
+                        Width: c.w as i32,
+                        Height: c.h as i32,
+                    });
+                    let prc = wic_rect
+                        .as_ref()
+                        .map(|r| r as *const WICRect)
+                        .unwrap_or(std::ptr::null());
                     let stride = w * 4;
                     let mut raw = vec![0u8; (stride * h) as usize];
                     if t.CopyPixels(
-                        std::ptr::null(),
+                        prc,
                         w,
                         h,
                         &fmt,
@@ -875,33 +1152,37 @@ fn decode_one(
                     .is_ok()
                     {
                         crate::log::line(&format!(
-                            "decode CMYK dct src={}x{} -> {}x{}",
-                            sw, sh, w, h
+                            "decode CMYK dct src={}x{} orient={} -> {}x{} crop={}",
+                            sw,
+                            sh,
+                            orientation,
+                            w,
+                            h,
+                            src_crop
+                                .map(|c| format!("{},{} {}x{}", c.x, c.y, c.w, c.h))
+                                .unwrap_or_default()
                         ));
-                        match cmyk_to_bgra(icc.as_deref(), raw, w, h) {
+                        match cmyk_to_bgra(icc.as_deref(), &raw, w, h) {
                             Ok(out) => {
-                                let (buf, dw, dh) = apply_orientation(out, w, h, orientation);
                                 crate::log::line(&format!(
                                     "timing open={:?} dct total={:?}",
                                     t_open,
                                     t_all.elapsed()
                                 ));
-                                return Ok(Frame {
+                                return Ok(frame_from_pixels(
                                     gen,
                                     refine,
-                                    preview: false,
-                                    width: dw,
-                                    height: dh,
-                                    disp_w: if orientation >= 5 { sh } else { sw },
-                                    disp_h: if orientation >= 5 { sw } else { sh },
-                                    full_side: sw.max(sh),
-                                    has_alpha: false,
-                                    anim: None,
+                                    out,
+                                    w,
+                                    h,
+                                    orientation,
+                                    sw,
+                                    sh,
                                     page,
-                                    pages: page_count,
-                                    crop: None,
-                                    pixels: buf,
-                                });
+                                    page_count,
+                                    rotate,
+                                    path,
+                                ));
                             }
                             Err(e) => crate::log::line(&format!("cmyk dct icc failed: {e}")),
                         }
@@ -912,76 +1193,136 @@ fn decode_one(
 
         let t_scale = t_all.elapsed();
         crate::log::line(&format!(
-            "decode src={}x{} orient={} scale={:.4} out={}x{} max={}",
-            sw, sh, orientation, scale, tw, th, max_side
+            "decode src={}x{} orient={} scale={:.4} out={}x{} max={} crop={}",
+            sw,
+            sh,
+            orientation,
+            scale,
+            tw,
+            th,
+            max_side,
+            src_crop
+                .map(|c| format!("{},{} {}x{}", c.x, c.y, c.w, c.h))
+                .unwrap_or_default()
         ));
+
+        // 有裁剪先裁源矩形，再按目标尺寸缩放；尺寸没变就不多拷一次。
+        let source: IWICBitmapSource = if let Some(c) = src_crop {
+            let clipper = factory.CreateBitmapClipper().map_err(|e| e.to_string())?;
+            let rect = WICRect {
+                X: c.x as i32,
+                Y: c.y as i32,
+                Width: c.w as i32,
+                Height: c.h as i32,
+            };
+            clipper
+                .Initialize(&frame, &rect)
+                .map_err(|e| format!("{}: {e}", t("裁剪失败", "Crop failed")))?;
+            if tw == c.w && th == c.h {
+                clipper
+                    .cast::<IWICBitmapSource>()
+                    .map_err(|e| e.to_string())?
+            } else {
+                let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
+                scaler
+                    .Initialize(&clipper, tw, th, WICBitmapInterpolationModeHighQualityCubic)
+                    .map_err(|e| format!("{}: {e}", t("缩放失败", "Scale failed")))?;
+                scaler
+                    .cast::<IWICBitmapSource>()
+                    .map_err(|e| e.to_string())?
+            }
+        } else if tw == sw && th == sh {
+            frame
+                .cast::<IWICBitmapSource>()
+                .map_err(|e| e.to_string())?
+        } else {
+            let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
+            scaler
+                .Initialize(&frame, tw, th, WICBitmapInterpolationModeHighQualityCubic)
+                .map_err(|e| format!("{}: {e}", t("缩放失败", "Scale failed")))?;
+            scaler
+                .cast::<IWICBitmapSource>()
+                .map_err(|e| e.to_string())?
+        };
 
         let stride = tw * 4;
         let mut buf = vec![0u8; (stride * th) as usize];
 
         if is_cmyk {
-            let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
-            scaler
-                .Initialize(&frame, tw, th, WICBitmapInterpolationModeHighQualityCubic)
-                .map_err(|e| format!("{}: {e}", t("缩放失败", "Scale failed")))?;
-            let stride = tw * 4;
-            let mut raw = vec![0u8; (stride * th) as usize];
-            if scaler.CopyPixels(std::ptr::null(), stride, &mut raw).is_err() {
-                return Err(t("读取 CMYK 像素失败", "CMYK pixel read failed").into());
-            }
-            match cmyk_to_bgra(icc.as_deref(), raw, tw, th) {
-                Ok(v) => buf = v,
-                Err(e) => {
-                    crate::log::line(&format!("cmyk transform failed: {e}"));
-                    let converter = factory.CreateFormatConverter().map_err(|e| e.to_string())?;
-                    converter
-                        .Initialize(
-                            &scaler,
-                            &GUID_WICPixelFormat32bppPBGRA,
-                            WICBitmapDitherTypeNone,
-                            None,
-                            0.0,
-                            Default::default(),
-                        )
-                        .map_err(|e| format!("{}: {e}", t("像素格式转换失败", "Pixel format conversion failed")))?;
-                    converter
-                        .CopyPixels(std::ptr::null(), stride, &mut buf)
-                        .map_err(|e| format!("{}: {e}", t("读取像素失败", "Pixel read failed")))?;
+            // WIC 的 scaler 对 CMYK 的输出格式不一定是 CMYK：
+            // 有的 TIFF 会直接给 PBGRA（已经做过色彩转换），再按 CMYK 解释
+            // 就会把 A=255 当成 K=255，整张图发黑。这里按实际格式分流。
+            let pf = source
+                .GetPixelFormat()
+                .unwrap_or(GUID_WICPixelFormat32bppPBGRA);
+            if pf == GUID_WICPixelFormat32bppCMYK {
+                if source
+                    .CopyPixels(std::ptr::null(), stride, &mut buf)
+                    .is_err()
+                {
+                    return Err(t("读取 CMYK 像素失败", "CMYK pixel read failed").into());
                 }
+                match cmyk_to_bgra(icc.as_deref(), &buf, tw, th) {
+                    Ok(v) => buf = v,
+                    Err(e) => {
+                        crate::log::line(&format!("cmyk transform failed: {e}"));
+                        let converter =
+                            factory.CreateFormatConverter().map_err(|e| e.to_string())?;
+                        converter
+                            .Initialize(
+                                &source,
+                                &GUID_WICPixelFormat32bppPBGRA,
+                                WICBitmapDitherTypeNone,
+                                None,
+                                0.0,
+                                Default::default(),
+                            )
+                            .map_err(|e| {
+                                format!(
+                                    "{}: {e}",
+                                    t("像素格式转换失败", "Pixel format conversion failed")
+                                )
+                            })?;
+                        converter
+                            .CopyPixels(std::ptr::null(), stride, &mut buf)
+                            .map_err(|e| {
+                                format!("{}: {e}", t("读取像素失败", "Pixel read failed"))
+                            })?;
+                    }
+                }
+            } else if pf == GUID_WICPixelFormat32bppPBGRA
+                || pf == windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppBGRA
+            {
+                source
+                    .CopyPixels(std::ptr::null(), stride, &mut buf)
+                    .map_err(|e| format!("{}: {e}", t("读取像素失败", "Pixel read failed")))?;
+                // CMYK 没有透明通道；有的转换器会把 alpha 留成 0。
+                for px in buf.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+                crate::log::line(&format!("cmyk scaler output {:?} used directly", pf));
+            } else {
+                let converter = factory.CreateFormatConverter().map_err(|e| e.to_string())?;
+                converter
+                    .Initialize(
+                        &source,
+                        &GUID_WICPixelFormat32bppPBGRA,
+                        WICBitmapDitherTypeNone,
+                        None,
+                        0.0,
+                        Default::default(),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "{}: {e}",
+                            t("像素格式转换失败", "Pixel format conversion failed")
+                        )
+                    })?;
+                converter
+                    .CopyPixels(std::ptr::null(), stride, &mut buf)
+                    .map_err(|e| format!("{}: {e}", t("读取像素失败", "Pixel read failed")))?;
             }
         } else {
-            // 有裁剪先裁源矩形，再按目标尺寸缩放；尺寸没变就不多拷一次。
-            let source: IWICBitmapSource = if let Some(c) = crop {
-                let clipper = factory.CreateBitmapClipper().map_err(|e| e.to_string())?;
-                let rect = WICRect {
-                    X: c.x as i32,
-                    Y: c.y as i32,
-                    Width: c.w as i32,
-                    Height: c.h as i32,
-                };
-                clipper
-                    .Initialize(&frame, &rect)
-                    .map_err(|e| format!("{}: {e}", t("裁剪失败", "Crop failed")))?;
-                if tw == c.w && th == c.h {
-                    clipper.cast::<IWICBitmapSource>().map_err(|e| e.to_string())?
-                } else {
-                    let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
-                    scaler
-                        .Initialize(&clipper, tw, th, WICBitmapInterpolationModeHighQualityCubic)
-                        .map_err(|e| format!("{}: {e}", t("缩放失败", "Scale failed")))?;
-                    scaler.cast::<IWICBitmapSource>().map_err(|e| e.to_string())?
-                }
-            } else if tw == sw && th == sh {
-                frame.cast::<IWICBitmapSource>().map_err(|e| e.to_string())?
-            } else {
-                let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
-                scaler
-                    .Initialize(&frame, tw, th, WICBitmapInterpolationModeHighQualityCubic)
-                    .map_err(|e| format!("{}: {e}", t("缩放失败", "Scale failed")))?;
-                scaler
-                    .cast::<IWICBitmapSource>()
-                    .map_err(|e| e.to_string())?
-            };
             let converter = factory.CreateFormatConverter().map_err(|e| e.to_string())?;
             converter
                 .Initialize(
@@ -992,15 +1333,32 @@ fn decode_one(
                     0.0,
                     Default::default(),
                 )
-                .map_err(|e| format!("{}: {e}", t("像素格式转换失败", "Pixel format conversion failed")))?;
+                .map_err(|e| {
+                    format!(
+                        "{}: {e}",
+                        t("像素格式转换失败", "Pixel format conversion failed")
+                    )
+                })?;
             converter
                 .CopyPixels(std::ptr::null(), stride, &mut buf)
                 .map_err(|e| format!("{}: {e}", t("读取像素失败", "Pixel read failed")))?;
         }
         let t_copy = t_all.elapsed();
 
-        // 自己处理方向：WIC 的 FlipRotator 在部分大图上会把进程打崩
-        let (buf, dw, dh) = apply_orientation(buf, tw, th, orientation);
+        let frame = frame_from_pixels(
+            gen,
+            refine,
+            buf,
+            tw,
+            th,
+            orientation,
+            sw,
+            sh,
+            page,
+            page_count,
+            rotate,
+            path,
+        );
         crate::log::line(&format!(
             "timing open={:?} scale_setup={:?} copy={:?} orient={:?} total={:?}",
             t_open,
@@ -1009,28 +1367,31 @@ fn decode_one(
             t_all.elapsed() - t_copy,
             t_all.elapsed()
         ));
-        Ok(Frame {
-            gen,
-            refine,
-            preview: false,
-            width: dw,
-            height: dh,
-            disp_w: if orientation >= 5 { sh } else { sw },
-            disp_h: if orientation >= 5 { sw } else { sh },
-            full_side: sw.max(sh),
-            has_alpha: alpha_capable(path) && has_alpha_px(&buf),
-            anim: None,
-            page,
-            pages: page_count,
-            crop: None,
-            pixels: buf,
-        })
+        Ok(frame)
     }
 }
 
+/// 打印专用解码：按目标像素尺寸解一帧，不用屏幕 base 放大。
+pub fn decode_for_print(
+    path: &std::path::Path,
+    page: u32,
+    max_side: u32,
+) -> std::result::Result<Frame, String> {
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("{}: {e}", t("WIC 初始化失败", "WIC init failed")))?;
+        decode_one(&factory, path, 0, max_side, true, page, None)
+    }
+}
 
 /// CMYK -> sRGB。用 lcms2，和 ImageMagick 同一个引擎。
-pub(crate) fn cmyk_to_bgra(embedded: Option<&[u8]>, raw: Vec<u8>, _w: u32, _h: u32) -> Result<Vec<u8>, String> {
+pub(crate) fn cmyk_to_bgra(
+    embedded: Option<&[u8]>,
+    raw: &[u8],
+    _w: u32,
+    _h: u32,
+) -> Result<Vec<u8>, String> {
     let profile_bytes = match embedded {
         Some(b) => b.to_vec(),
         None => {
@@ -1052,7 +1413,7 @@ pub(crate) fn cmyk_to_bgra(embedded: Option<&[u8]>, raw: Vec<u8>, _w: u32, _h: u
 
     let t1 = std::time::Instant::now();
     let mut out = vec![0u8; raw.len()];
-    tr.transform_pixels(&raw, &mut out);
+    tr.transform_pixels(raw, &mut out);
     crate::log::line(&format!(
         "lcms profile={:?} transform={:?}",
         t1 - t0,
@@ -1109,7 +1470,12 @@ fn system_cmyk_profile() -> Option<std::path::PathBuf> {
 /// 有些编码器（例如微信导出）把 JPEG 组件 ID 写成 0/1/2，
 /// WIC 会因此跳过 YCbCr 转换，画面变暗发绿。这里把 ID 改回 1/2/3。
 /// 把源像素按 EXIF 方向转成显示方向。像素格式是 4 字节 BGRA。
-pub(crate) fn apply_orientation(src: Vec<u8>, w: u32, h: u32, orientation: u16) -> (Vec<u8>, u32, u32) {
+pub(crate) fn apply_orientation(
+    src: Vec<u8>,
+    w: u32,
+    h: u32,
+    orientation: u16,
+) -> (Vec<u8>, u32, u32) {
     if orientation <= 1 || orientation > 8 {
         return (src, w, h);
     }

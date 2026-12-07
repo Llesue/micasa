@@ -77,6 +77,7 @@ pub const FORMAT_GROUPS: &[FormatGroup] = &[
     FormatGroup { key: "jxr", exts: &["jxr", "wdp", "hdp"] },
     FormatGroup { key: "dds", exts: &["dds"] },
     FormatGroup { key: "svg", exts: &["svg", "svgz"] },
+    FormatGroup { key: "cr2", exts: &["cr2"] },
 ];
 
 #[derive(Clone)]
@@ -256,6 +257,13 @@ impl Settings {
             }
             migrated = true;
         }
+        if version < 6 {
+            // CR2 预览是 v6 新增格式，老配置默认打开
+            if let Some(i) = FORMAT_GROUPS.iter().position(|g| g.key == "cr2") {
+                s.formats[i] = true;
+            }
+            migrated = true;
+        }
         crate::i18n::set(s.lang);
         if migrated {
             s.save();
@@ -269,7 +277,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=5\n");
+        let mut out = String::from("# micasa settings\nversion=6\n");
         out.push_str(&format!("lang={}\n", match self.lang {
             crate::i18n::Lang::Zh => "zh",
             crate::i18n::Lang::En => "en",
@@ -330,6 +338,17 @@ impl Settings {
             .position(|g| g.key == key)
             .map(|i| self.formats[i])
             .unwrap_or(false)
+    }
+
+    /// 缓存校验用：格式开关一变，文件夹列表缓存就失效。
+    pub fn formats_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (i, on) in self.formats.iter().enumerate() {
+            if *on {
+                mask |= 1 << i;
+            }
+        }
+        mask
     }
 
     pub fn allows_ext(&self, ext: &str) -> bool {

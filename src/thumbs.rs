@@ -8,8 +8,8 @@ use std::sync::Arc;
 use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Imaging::{
-    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic,
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat32bppPBGRA,
+    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -26,7 +26,11 @@ pub struct Thumb {
 }
 
 enum Job {
-    Load { gen: u64, path: PathBuf, target: u32 },
+    Load {
+        gen: u64,
+        path: PathBuf,
+        target: u32,
+    },
     Quit,
 }
 
@@ -52,7 +56,11 @@ impl ThumbWorker {
             })
             .expect("spawn thumb thread");
 
-        Self { tx: job_tx, latest, events: evt_rx }
+        Self {
+            tx: job_tx,
+            latest,
+            events: evt_rx,
+        }
     }
 
     pub fn set_gen(&self, gen: u64) {
@@ -122,9 +130,25 @@ fn decode_thumb(
     target: u32,
 ) -> Result<Thumb, String> {
     let target = target.clamp(64, 512);
+
+    // Explorer 已经缓存过的缩略图最快，而且方向/裁切都由 Shell 处理好了。
+    if let Some(t) = crate::shellthumb::cached(path, (target * 2).clamp(96, 1024)) {
+        let (mut buf, w, h) = box_down(t.pixels, t.width, t.height, target);
+        round_thumb(&mut buf, w, h);
+        return Ok(Thumb {
+            path: path.to_path_buf(),
+            width: w,
+            height: h,
+            pixels: buf,
+        });
+    }
+
     unsafe {
-        let (decoder, _stream) = crate::decode::open_decoder(factory, path)?;
-        let frame = decoder.GetFrame(0).map_err(|e| format!("读取帧失败: {e}"))?;
+        let opened = crate::decode::open_decoder(factory, path)?;
+        let decoder = &opened.decoder;
+        let frame = decoder
+            .GetFrame(0)
+            .map_err(|e| format!("读取帧失败: {e}"))?;
         let mut sw = 0u32;
         let mut sh = 0u32;
         let _ = frame.GetSize(&mut sw, &mut sh);
@@ -132,8 +156,10 @@ fn decode_thumb(
             return Err("尺寸为 0".into());
         }
         let orientation = crate::files::exif_orientation(path);
-        let is_cmyk =
-            frame.GetPixelFormat().map(|g| g == GUID_WICPixelFormat32bppCMYK).unwrap_or(false);
+        let is_cmyk = frame
+            .GetPixelFormat()
+            .map(|g| g == GUID_WICPixelFormat32bppCMYK)
+            .unwrap_or(false);
 
         // 目标尺寸按长边等比
         let scale = target as f64 / sw.max(sh) as f64;
@@ -161,7 +187,7 @@ fn decode_thumb(
                     .is_ok()
                     {
                         let icc = crate::decode::extract_icc(path);
-                        if let Ok(out) = crate::decode::cmyk_to_bgra(icc.as_deref(), raw, w, h) {
+                        if let Ok(out) = crate::decode::cmyk_to_bgra(icc.as_deref(), &raw, w, h) {
                             let (buf, dw, dh) =
                                 crate::decode::apply_orientation(out, w, h, orientation);
                             let (mut buf, dw, dh) = box_down(buf, dw, dh, target);
@@ -180,8 +206,7 @@ fn decode_thumb(
 
         let mut got = None;
         // JPEG 走 DCT 分级，1/8 通常约 680px，再在 CPU 上缩到 160
-        if let Ok(t) =
-            frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>()
+        if let Ok(t) = frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>()
         {
             let (mut w, mut h) = (tw, th);
             if t.GetClosestSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
@@ -210,8 +235,7 @@ fn decode_thumb(
                 scaler
                     .Initialize(&frame, tw, th, WICBitmapInterpolationModeHighQualityCubic)
                     .map_err(|e| format!("缩放失败: {e}"))?;
-                let converter =
-                    factory.CreateFormatConverter().map_err(|e| e.to_string())?;
+                let converter = factory.CreateFormatConverter().map_err(|e| e.to_string())?;
                 converter
                     .Initialize(
                         &scaler,
@@ -234,7 +258,12 @@ fn decode_thumb(
         let (buf, w, h) = crate::decode::apply_orientation(buf, w, h, orientation);
         let (mut buf, w, h) = box_down(buf, w, h, target);
         round_thumb(&mut buf, w, h);
-        Ok(Thumb { path: path.to_path_buf(), width: w, height: h, pixels: buf })
+        Ok(Thumb {
+            path: path.to_path_buf(),
+            width: w,
+            height: h,
+            pixels: buf,
+        })
     }
 }
 
