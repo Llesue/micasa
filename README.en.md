@@ -26,6 +26,7 @@ The name is Spanish **mi casa** ("my home"). Photos should live in your folders,
 - **Full screen, no toolbar.** Only a floating capsule and a bottom filmstrip; they fade away when the mouse is idle.
 - **Opens immediately.** A preview frame appears first, then the image is decoded at the size actually displayed.
 - **Large folders do not delay the first frame.** Folder lists are cached locally; the first frame only decodes the current image, while a background scan fills in the filmstrip and arrow navigation.
+- **Loading feedback:** main image, crops at any zoom, refine, rotation and 100% large-image loads show the loading animation; loads under 150 ms stay silent.
 - **Modern formats:** JPEG / PNG / APNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / HEIC / AVIF (depends on system codecs).
 - **RAW preview:** shows the camera's embedded JPEG preview for CR2 / CR3 / NEF / ARW / RAF / DNG / ORF / RW2 / PEF and more; no RAW decoding or demosaicing. RAW files are not tracked in folders by default; enable them in Settings.
 - **360° panorama:** 2:1 equirectangular images enter panorama mode automatically in window or fullscreen; drag to look around, wheel to change FOV, `P` or the menu exits, and a 360° badge appears in the top-right; double-click toggles between 75° and 35° FOV.
@@ -173,7 +174,7 @@ When a codec is missing, the app shows an install prompt with a Store button. Re
 - **PSD / AI / EPS / PDF:** not supported. These are editing/document formats, not image viewing formats.
 - **Animated WebP:** only the first frame. A full animation decoder would add code for a rarely used case.
 - **SVG text, gradients, filters, @media, pseudo-classes, var(), full CSS cascade:** not supported. The built-in renderer covers the common icon/illustration subset; a full SVG/CSS engine would be larger than the viewer itself.
-- **10-bit / HDR / wide-gamut output:** currently sRGB 8-bit; CMYK is converted to sRGB. The D2D/DXGI HDR and wide-gamut pipeline is complex and out of scope for 0.1.0.
+- **10-bit / HDR / wide-gamut output:** currently sRGB 8-bit; CMYK is converted to sRGB. The D2D/DXGI HDR and wide-gamut pipeline is complex and out of scope for 0.1.1.
 - **BigTIFF, tiled TIFF, some professional TIFFs:** support depends on WIC and is not guaranteed; adding libtiff would increase size.
 - **Very large PNG / TIFF / BMP:** WIC usually decodes the full frame, so multi-GB files may be very slow or run out of memory.
 - **Very large GIF / APNG:** all animation frames are read and cached, so multi-GB animations will likely exhaust memory.
@@ -187,7 +188,7 @@ Most of the “no” is about **size and complexity**:
 - No bundled HEIF / AVIF / WebP codecs; use Windows Store extensions and keep the exe around 1 MB.
 - No RAW / video / PDF decoders; each adds several MB to tens of MB and new security surface; CR2 reads only the embedded JPEG preview.
 - No full SVG/CSS engine; it would be larger than the whole viewer.
-- No library, database or thumbnail cache; this is a viewer, not a Picasa replacement. INI settings are enough.
+- No library, database or persistent thumbnail cache; folder lists are cached locally and thumbnails stay in memory for the current folder. This is a viewer, not a Picasa replacement; INI settings are enough.
 - No HDR / wide-gamut / 10-bit output; get sRGB and CMYK right first.
 
 ## Why it is fast and small
