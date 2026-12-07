@@ -971,6 +971,45 @@ impl App {
         }
     }
 
+    fn set_loupe_active(&mut self, active: bool) {
+        if active {
+            if self.pano_active || self.view.zoom >= 0.999 || self.loupe_active {
+                return;
+            }
+            self.loupe_active = true;
+            if self.loupe_cursor.is_none() {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt);
+                }
+                self.loupe_cursor = Some((pt.x as f32, pt.y as f32));
+            }
+        } else {
+            if !self.loupe_active {
+                return;
+            }
+            self.loupe_active = false;
+        }
+        self.loupe_view = None;
+        self.loupe_req = None;
+        self.loupe_gen += 1;
+        self.loupe_next = Instant::now();
+        self.invalidate();
+    }
+
+    fn set_loupe_point(&mut self, x: f32, y: f32) {
+        if !self.loupe_active {
+            return;
+        }
+        self.loupe_cursor = Some((x, y));
+        self.loupe_view = None;
+        self.loupe_req = None;
+        self.loupe_gen += 1;
+        self.loupe_next = Instant::now();
+        self.invalidate();
+    }
+
     fn tick_loupe(&mut self, now: Instant) {
         if !self.loupe_active {
             return;
@@ -1012,12 +1051,16 @@ impl App {
                 return;
             }
         }
+        let want = ((x, y), self.loupe_factor);
+        if self.loupe_req == Some(want) {
+            return;
+        }
         if now < self.loupe_next {
             return;
         }
         self.loupe_next = now + Duration::from_millis(40);
         self.loupe_gen += 1;
-        self.loupe_req = Some(((x, y), self.loupe_factor));
+        self.loupe_req = Some(want);
         let target = (LOUPE_DIAMETER * self.dpi).round() as u32;
         self.loupe_decoder.crop(
             self.path.clone(),
@@ -1115,6 +1158,34 @@ impl App {
                     self.renderer.pop_circle_clip();
                 }
             }
+        } else if let Some(frame) = &self.frame {
+            // 高清 loupe 解码期间先用当前主图对应区域占位，避免圆圈一直空白。
+            let (iw, ih) = self.image_dims;
+            if iw > 0.0 && ih > 0.0 && frame.width > 0 && frame.height > 0 {
+                let (vw, vh) = self.content();
+                let (ix, iy, _, _) =
+                    self.view
+                        .image_rect(iw, ih, vw as f64, vh as f64);
+                if self.view.zoom > 0.0 {
+                    let img_x = (x as f64 - ix) / self.view.zoom;
+                    let img_y = (y as f64 - iy) / self.view.zoom;
+                    let source = (LOUPE_DIAMETER / self.loupe_factor) as f64;
+                    let cw = source.min(iw).max(2.0);
+                    let ch = source.min(ih).max(2.0);
+                    let cx0 = (img_x - cw * 0.5).clamp(0.0, (iw - cw).max(0.0));
+                    let cy0 = (img_y - ch * 0.5).clamp(0.0, (ih - ch).max(0.0));
+                    let sx = (cx0 / iw * frame.width as f64) as f32;
+                    let sy = (cy0 / ih * frame.height as f64) as f32;
+                    let sw = (cw / iw * frame.width as f64) as f32;
+                    let sh = (ch / ih * frame.height as f64) as f32;
+                    let dst = rect(cx - r, cy - r, r * 2.0, r * 2.0);
+                    if self.renderer.push_circle_clip(cx, cy, r) {
+                        self.renderer
+                            .image_region(&frame.bitmap, rect(sx, sy, sw, sh), dst, 0.92, false);
+                        self.renderer.pop_circle_clip();
+                    }
+                }
+            }
         }
         self.renderer.stroke_round(
             circle,
@@ -1138,11 +1209,20 @@ impl App {
     }
 
     fn release_crop(&mut self, reason: &str) {
+        let was_pending = self.crop_pending;
         if self.crop.take().is_some() {
             crate::log::line(reason);
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
+        }
+        if was_pending
+            && matches!(
+                self.load_mark,
+                LoadMark::Pending { .. } | LoadMark::Spinning { .. }
+            )
+        {
+            self.load_mark = LoadMark::Idle;
         }
         self.crop_pending = false;
         self.crop_failed = false;
@@ -1221,6 +1301,12 @@ impl App {
         }
         self.crop_key = Some(key);
         self.crop_pending = true;
+        if self.zoom_target >= 0.999 {
+            // 100% 时主图可能只有屏幕分辨率，crop 到位前先复用加载动画。
+            self.load_mark = LoadMark::Pending {
+                since: Instant::now(),
+            };
+        }
         crate::log::line(&format!(
             "crop request at {},{} {}x{} target={} zoom={:.3}",
             cx0 as u32, cy0 as u32, cw, ch, target_long, z
@@ -1423,6 +1509,7 @@ impl App {
                     });
                     self.crop_pending = false;
                     self.crop_failed = false;
+                    self.settle_load(Instant::now());
                     log::line(&format!(
                         "crop {}x{} at {},{} {}x{} zoom={:.3}",
                         frame.width, frame.height, c.x, c.y, c.w, c.h, zoom
@@ -1434,6 +1521,7 @@ impl App {
                 Err(message) => {
                     self.crop_pending = false;
                     self.crop_failed = true;
+                    self.load_mark = LoadMark::Failed;
                     log::line(&format!("crop upload failed: {message}"));
                 }
             }
@@ -3288,7 +3376,7 @@ impl App {
             ("按住 ← / →", "加速切换", "Fast navigation", "2 秒最快"),
             ("R / Shift+R", "旋转 90°", "Rotate 90°", "写 EXIF"),
             ("I", "详情面板", "Details", ""),
-            ("M", "圆形放大镜", "Magnifier", "2×/4×/8×"),
+            ("Shift", "圆形放大镜", "Magnifier", "按住显示，点击定位"),
             ("P", "360° 全景", "360° panorama", "2:1 图"),
             ("Ctrl+P", "打印", "Print", "当前页"),
             ("F11", "窗口 / 全屏", "Window / fullscreen", ""),
@@ -4035,9 +4123,6 @@ impl App {
     }
 
     fn draw_load_mark(&mut self) {
-        if self.pinned_hidden {
-            return;
-        }
         let now = Instant::now();
         let d = self.dpi;
         let layout = self.layout();
@@ -4554,9 +4639,6 @@ impl App {
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
-        if self.loupe_active {
-            self.loupe_cursor = Some((x, y));
-        }
         if self.cursor_hidden {
             unsafe {
                 ShowCursor(true);
@@ -4924,6 +5006,25 @@ impl App {
         if self.hit_arrow(x, y).is_some() {
             return;
         }
+        if self.loupe_active && !self.pano_active {
+            let (vw, vh) = self.content();
+            let (ix, iy, iw, ih) = self.view.image_rect(
+                self.image_dims.0,
+                self.image_dims.1,
+                vw as f64,
+                vh as f64,
+            );
+            let inside = (x as f64) >= ix
+                && (x as f64) <= ix + iw
+                && (y as f64) >= iy
+                && (y as f64) <= iy + ih;
+            if inside {
+                self.set_loupe_point(x, y);
+            }
+            // Shift 按住期间的点击只用于定位，不能误触全屏/窗口切换。
+            self.modal_click_swallow = true;
+            return;
+        }
         // 标题条：先自己接管，拖动超过 4px 再交还给系统做原生移动
         if self.in_title_strip(x, y) {
             self.title_drag = Some((x, y));
@@ -5171,6 +5272,7 @@ impl App {
             };
             self.loupe_gen += 1;
             self.loupe_view = None;
+            self.loupe_req = None;
             self.loupe_next = Instant::now();
             self.invalidate();
             return;
@@ -5449,6 +5551,8 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                             if gen == app.gen {
                                 app.crop_pending = false;
                                 app.crop_failed = true;
+                                app.load_mark = LoadMark::Failed;
+                                app.invalidate();
                             }
                         }
                         Event::Error { gen, message } => {
@@ -5531,12 +5635,17 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                     app.release_nav(-1);
                 } else if vk == VK_RIGHT.0 {
                     app.release_nav(1);
+                } else if vk == 0x10 || vk == 0xA0 || vk == 0xA1 {
+                    app.set_loupe_active(false);
                 }
             });
             Some(LRESULT(0))
         }
         WM_KILLFOCUS => {
-            with_app(|app| app.stop_nav_hold());
+            with_app(|app| {
+                app.stop_nav_hold();
+                app.set_loupe_active(false);
+            });
             None
         }
         WM_COPYDATA => {
@@ -5682,27 +5791,11 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
         app.invalidate();
         return;
     }
-    if vk == 0x4D {
-        if app.pano_active || app.view.zoom >= 0.999 {
-            app.loupe_active = false;
-            app.loupe_view = None;
-            app.invalidate();
-            return;
+    // Shift 按住显示放大镜，松开隐藏；位置只由点击决定。
+    if vk == 0x10 || vk == 0xA0 || vk == 0xA1 {
+        if !repeat {
+            app.set_loupe_active(true);
         }
-        app.loupe_active = !app.loupe_active;
-        app.loupe_view = None;
-        app.loupe_req = None;
-        app.loupe_gen += 1;
-        app.loupe_next = Instant::now();
-        if app.loupe_active {
-            let mut pt = POINT::default();
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
-                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(app.hwnd, &mut pt);
-            }
-            app.loupe_cursor = Some((pt.x as f32, pt.y as f32));
-        }
-        app.invalidate();
         return;
     }
     if vk == 0x50 {

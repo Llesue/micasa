@@ -965,6 +965,26 @@ float4 ps_main(VSOut i) : SV_Target {
         }
     }
 
+    /// 只画位图的一块区域，用于放大镜高分辨率图还没到时先显示当前图。
+    pub fn image_region(
+        &mut self,
+        bmp: &Bitmap,
+        src: D2D_RECT_F,
+        dst: D2D_RECT_F,
+        opacity: f32,
+        high_quality: bool,
+    ) {
+        let mode = if high_quality {
+            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+        } else {
+            D2D1_INTERPOLATION_MODE_LINEAR
+        };
+        unsafe {
+            self.d2d
+                .DrawBitmap(&bmp.0, Some(&dst), opacity, mode, Some(&src), None);
+        }
+    }
+
     /// 用 Segoe MDL2 Assets 画一个图标字形，整体尺寸统一。
     pub fn icon(&mut self, glyph: char, r: D2D_RECT_F, color: Color) -> Result<()> {
         let mut buf = [0u16; 2];

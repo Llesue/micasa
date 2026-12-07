@@ -34,7 +34,7 @@ The name is Spanish **mi casa** ("my home"). Photos should live in your folders,
 - **Zoom follows the cursor.** Double-click, wheel and keyboard all zoom around the anchor; both large and small images can be dragged freely, with no forced recentring; maximum 8×fit / 150%.
 - **Rotation:** writes only EXIF orientation; already-decoded images rotate in memory, so huge files do not wait for a re-decode; rotate buttons hide when unsupported.
 - **Printing:** Ctrl+P or the print button in the capsule, single image/current page, system print dialog, A4/Letter/PDF, aspect-fit and centred.
-- **Circular magnifier:** `M` toggles a mouse-following loupe at 2× / 4× / 8× without re-decoding the full image.
+- **Circular magnifier:** hold `Shift` to show, release to hide; click the image to place it. Moving the mouse does not trigger re-decoding; wheel switches 2× / 4× / 8×.
 - **Background modes:** Acrylic / Mica / Mica Alt / tinted acrylic / blurred current image / Black; Acrylic by default. Window and fullscreen use the same mode.
 - **GIF / APNG animation:** plays automatically, pauses when unfocused/minimized, honours loop counts, and keeps playing after zoom.
 - **Multi-page TIFF:** use the arrow keys to turn pages.
@@ -106,7 +106,7 @@ You can also drag an image onto the window or the exe.
 | ← / → | Previous / next image; holding for ~2 s accelerates and eventually removes the transition |
 | ↑ / ↓ | Zoom in / out (1.1× per step, anchored at the viewport centre) |
 | P | Exit / re-enter 360° panorama (2:1 images enter automatically) |
-| M | Toggle the circular magnifier; while open, the wheel changes 2×/4×/8× |
+| Shift (hold) | Show the circular magnifier; click the image to place it; wheel changes 2×/4×/8× |
 | R / Shift+R | Rotate 90° CW / CCW (writes EXIF orientation; buttons hide when unsupported) |
 | Ctrl+P | Print the current image / page |
 | 0 / 1 | Fit / 100% |
