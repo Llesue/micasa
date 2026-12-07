@@ -24,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetCursor, SetTimer, SetWindowPlacement, SetWindowPos, ShowCursor, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT,
-    WM_CLOSE, WM_COPYDATA, WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SIZE,
+    WM_CLOSE, WM_COPYDATA, WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SIZE,
     WM_TIMER,
 };
 
@@ -72,6 +72,28 @@ const LOAD_DELAY: Duration = Duration::from_millis(150);
 const LOAD_SPIN_MIN: Duration = Duration::from_millis(300);
 const LOAD_CHECK_HOLD: f32 = 0.50;
 const LOAD_CHECK_FADE: f32 = 0.18;
+
+// 长按方向键：2 秒内从慢到快，同时把切换动画缩短到 0。
+const NAV_HOLD_RAMP: f32 = 2.0;
+const NAV_INTERVAL_START: f32 = 0.22;
+const NAV_INTERVAL_END: f32 = 0.045;
+const NAV_TRANSITION_BASE: f32 = 0.18;
+const NAV_TRANSITION_PREVIEW: f32 = 0.22;
+const NAV_TRANSITION_MIN: f32 = 0.05;
+
+#[derive(Clone, Copy)]
+struct NavHold {
+    dir: isize,
+    start: Instant,
+    next: Instant,
+}
+
+fn nav_hold_interval(elapsed: f32) -> Duration {
+    let t = (elapsed / NAV_HOLD_RAMP).clamp(0.0, 1.0);
+    let e = t * t * (3.0 - 2.0 * t);
+    let secs = NAV_INTERVAL_START + (NAV_INTERVAL_END - NAV_INTERVAL_START) * e;
+    Duration::from_secs_f32(secs)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -319,6 +341,8 @@ struct App {
     requested_side: u32,
     rotate_support: crate::rotate::Support,
     rot_anim: Option<RotAnim>,
+    nav_hold: Option<NavHold>,
+    nav_anim_scale: f32,
     print_status: Option<(String, Instant)>,
 
     overlay_alpha: f32,
@@ -497,6 +521,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         requested_side: 0,
         rotate_support: crate::rotate::Support::Unknown,
         rot_anim: None,
+        nav_hold: None,
+        nav_anim_scale: 1.0,
         print_status: None,
         overlay_alpha: 1.0,
         last_input: Instant::now(),
@@ -829,6 +855,7 @@ impl App {
         if self.closing.is_some() {
             return;
         }
+        self.stop_nav_hold();
         self.closing = Some(Instant::now());
         log::line("close requested");
         unsafe {
@@ -850,6 +877,7 @@ impl App {
     fn open_path(&mut self, path: PathBuf) {
         let (folder, index, needs_scan) = initial_folder(&path, &self.settings);
         self.scan_gen += 1;
+        self.nav_anim_scale = 1.0;
         self.path = path;
         self.folder = folder;
         self.index = index;
@@ -1023,12 +1051,20 @@ impl App {
                 self.transition = 0.0;
                 self.transition_dur = 0.14;
             } else if self.image_anim || was_preview {
-                self.prev = self.frame.take();
-                // 缩略图 -> 主图：同一矩形交叉淡入；翻页：带位移
-                self.prev_refine = was_preview;
-                self.prev_dir = self.pending_dir;
-                self.transition = 0.0;
-                self.transition_dur = if was_preview { 0.22 } else { 0.18 };
+                let scale = self.nav_anim_scale.clamp(0.0, 1.0);
+                let base = if was_preview { NAV_TRANSITION_PREVIEW } else { NAV_TRANSITION_BASE };
+                if scale >= NAV_TRANSITION_MIN / base {
+                    self.prev = self.frame.take();
+                    // 缩略图 -> 主图：同一矩形交叉淡入；翻页：带位移
+                    self.prev_refine = was_preview;
+                    self.prev_dir = self.pending_dir;
+                    self.transition = 0.0;
+                    self.transition_dur = base * scale;
+                } else {
+                    // 长按超过 2 秒：不再创建切换动画，新图直接上屏
+                    self.prev = None;
+                    self.transition = 1.0;
+                }
             }
         }
         crate::log::line(&format!(
@@ -1422,7 +1458,11 @@ impl App {
         }
     }
 
-    fn navigate(&mut self, delta: isize) {
+    fn navigate(&mut self, delta: isize) -> bool {
+        self.nav_anim_scale = match self.nav_hold {
+            Some(h) => (1.0 - h.start.elapsed().as_secs_f32() / NAV_HOLD_RAMP).clamp(0.0, 1.0),
+            None => 1.0,
+        };
         // 多页 TIFF：先在文件内部翻页，到边界再切文件
         if self.pages > 1 {
             let next = self.page as isize + delta;
@@ -1430,11 +1470,11 @@ impl App {
                 log::line(&format!("page {} -> {} of {}", self.page, next, self.pages));
                 self.pending_dir = delta as f32;
                 self.go_page(next as u32);
-                return;
+                return true;
             }
         }
         if self.folder.len() < 2 {
-            return;
+            return false;
         }
         let len = self.folder.len() as isize;
         let next = if self.settings.wrap {
@@ -1443,7 +1483,7 @@ impl App {
             (self.index as isize + delta).clamp(0, len - 1) as usize
         };
         if next == self.index {
-            return;
+            return false;
         }
         log::line(&format!("navigate {} -> {} n={}", self.index, next, len));
         self.pending_dir = delta as f32;
@@ -1451,6 +1491,48 @@ impl App {
         self.path = self.folder[next].clone();
         self.film.center_pending = true;
         self.open_current();
+        true
+    }
+
+    fn press_nav(&mut self, dir: isize) {
+        if self.nav_hold.map(|h| h.dir == dir).unwrap_or(false) {
+            return;
+        }
+        let now = Instant::now();
+        self.nav_hold = Some(NavHold { dir, start: now, next: now });
+        if self.navigate(dir) {
+            if let Some(h) = &mut self.nav_hold {
+                h.next = now + nav_hold_interval(0.0);
+            }
+        } else {
+            self.nav_hold = None;
+        }
+    }
+
+    fn release_nav(&mut self, dir: isize) {
+        if self.nav_hold.map(|h| h.dir == dir).unwrap_or(false) {
+            self.nav_hold = None;
+        }
+    }
+
+    fn stop_nav_hold(&mut self) {
+        self.nav_hold = None;
+    }
+
+    fn tick_nav_hold(&mut self, now: Instant) {
+        let Some(h) = self.nav_hold else { return };
+        if now < h.next {
+            return;
+        }
+        let dir = h.dir;
+        let start = h.start;
+        if self.navigate(dir) {
+            if let Some(h) = &mut self.nav_hold {
+                h.next = now + nav_hold_interval(now.duration_since(start).as_secs_f32());
+            }
+        } else {
+            self.nav_hold = None;
+        }
     }
 
     fn go_page(&mut self, page: u32) {
@@ -1684,6 +1766,7 @@ impl App {
             return;
         }
         self.pending_dir = if idx > self.index { 1.0 } else { -1.0 };
+        self.nav_anim_scale = 1.0;
         self.index = idx;
         self.path = self.folder[idx].clone();
         self.film.center_pending = true;
@@ -3378,6 +3461,11 @@ impl App {
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
         self.advance_gif(now);
+        if self.settings_ui.is_active() || self.menu_open || self.about_open || self.closing.is_some() {
+            self.stop_nav_hold();
+        } else {
+            self.tick_nav_hold(now);
+        }
         if let Some((_, at)) = self.zoom_hint {
             if at.elapsed().as_secs_f32() >= 1.0 {
                 self.zoom_hint = None;
@@ -4579,8 +4667,24 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_KEYDOWN => {
-            with_app(|app| on_key(app, wparam.0 as u16));
+            let repeat = (lparam.0 as u32 >> 30) & 1 != 0;
+            with_app(|app| on_key(app, wparam.0 as u16, repeat));
             Some(LRESULT(0))
+        }
+        WM_KEYUP => {
+            let vk = wparam.0 as u16;
+            with_app(|app| {
+                if vk == VK_LEFT.0 {
+                    app.release_nav(-1);
+                } else if vk == VK_RIGHT.0 {
+                    app.release_nav(1);
+                }
+            });
+            Some(LRESULT(0))
+        }
+        WM_KILLFOCUS => {
+            with_app(|app| app.stop_nav_hold());
+            None
         }
         WM_COPYDATA => {
             let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
@@ -4683,7 +4787,7 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
     }
 }
 
-fn on_key(app: &mut App, vk: u16) {
+fn on_key(app: &mut App, vk: u16, repeat: bool) {
     app.last_input = Instant::now();
     if app.settings_ui.open {
         if vk == VK_ESCAPE.0 {
@@ -4734,8 +4838,16 @@ fn on_key(app: &mut App, vk: u16) {
     }
     match vk {
         v if v == VK_ESCAPE.0 => app.begin_close(),
-        v if v == VK_LEFT.0 => app.navigate(-1),
-        v if v == VK_RIGHT.0 => app.navigate(1),
+        v if v == VK_LEFT.0 => {
+            if !repeat {
+                app.press_nav(-1);
+            }
+        }
+        v if v == VK_RIGHT.0 => {
+            if !repeat {
+                app.press_nav(1);
+            }
+        }
         v if v == VK_UP.0 => app.zoom_step(1.1),
         v if v == VK_DOWN.0 => app.zoom_step(1.0 / 1.1),
         v if v == VK_F11.0 => app.toggle_mode(),
