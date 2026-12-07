@@ -3326,7 +3326,7 @@ impl App {
         self.renderer
             .fill(rect(0.0, 0.0, cw, ch), Color::rgba(0, 0, 0, 0.55 * a));
         let w = (760.0 * d).min(cw - 40.0 * d);
-        let h = (500.0 * d).min(ch - 40.0 * d);
+        let h = (330.0 * d).min(ch - 40.0 * d);
         let x = (cw - w) * 0.5;
         let y = (ch - h) * 0.5;
         let panel = rect(x, y, w, h);
@@ -3366,33 +3366,35 @@ impl App {
         self.help_close = Some(close);
 
         let rows: [(&str, &str, &str, &str); 14] = [
-            ("← / →", "上一张 / 下一张", "Previous / next", "按住约 2 秒加速"),
-            ("↑ / ↓", "放大 / 缩小", "Zoom in / out", "每次 1.1×"),
+            ("← / →", "上一张 / 下一张", "Prev / next", "按住约 2 秒加速"),
+            ("↑ / ↓", "放大 / 缩小", "Zoom in/out", "每次 1.1×"),
             ("0 / 1", "适应窗口 / 100%", "Fit / 100%", ""),
             ("滚轮", "缩放 / 翻页", "Zoom / page", "看设置"),
             ("双击图片", "fit ↔ 100%", "fit ↔ 100%", ""),
-            ("按住 ← / →", "加速切换", "Fast navigation", "2 秒最快"),
+            ("按住 ← / →", "加速切换", "Fast nav", "2 秒最快"),
             ("R / Shift+R", "旋转 90°", "Rotate 90°", "写 EXIF"),
             ("I", "详情面板", "Details", ""),
             ("Shift", "圆形放大镜", "Magnifier", "按住显示，点击定位"),
             ("P", "360° 全景", "360° panorama", "2:1 图"),
             ("Ctrl+P", "打印", "Print", "当前页"),
-            ("F11", "窗口 / 全屏", "Window / fullscreen", ""),
+            ("F11", "窗口 / 全屏", "Window / full", ""),
             ("Esc", "关闭面板 / 退出", "Close / exit", ""),
-            ("Ctrl+I", "反色显示", "Invert colours", "隐藏功能"),
+            ("Ctrl+I", "反色显示", "Invert", "隐藏功能"),
         ];
-        let col_w = (w - pad * 2.0 - 16.0 * d) * 0.5;
+        let gap = 16.0 * d;
+        let col_w = (w - pad * 2.0 - gap * 2.0) / 3.0;
         let row_h = 38.0 * d;
+        let key_w = 104.0 * d;
         let start_y = y + 80.0 * d;
         for (i, (key, zh, en, note)) in rows.iter().enumerate() {
-            let col = i / 7;
-            let row = i % 7;
-            let rx = x + pad + col as f32 * (col_w + 16.0 * d);
+            let col = i / 5;
+            let row = i % 5;
+            let rx = x + pad + col as f32 * (col_w + gap);
             let ry = start_y + row as f32 * row_h;
             self.renderer
                 .text(
                     key,
-                    rect(rx, ry, 108.0 * d, 22.0 * d),
+                    rect(rx, ry, key_w, 22.0 * d),
                     13.5 * d,
                     Color::rgba(255, 255, 255, 1.0 * a),
                     Align::Left,
@@ -3402,7 +3404,7 @@ impl App {
             self.renderer
                 .text(
                     desc,
-                    rect(rx + 114.0 * d, ry, col_w - 114.0 * d, 22.0 * d),
+                    rect(rx + key_w, ry, col_w - key_w, 22.0 * d),
                     13.0 * d,
                     Color::rgba(255, 255, 255, 0.84 * a),
                     Align::Left,
