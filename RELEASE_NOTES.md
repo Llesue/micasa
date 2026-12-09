@@ -1,10 +1,11 @@
-# Micasa 0.1.2 beta.3
+# Micasa 0.1.2 beta.4
 
 0.1.1 以来的反馈修正，仍是测试版；验收通过后发布正式版。
 
 ## 大图性能
 
 - **progressive JPEG tile 缓存**：首次 100% 全解后切 1024px 块并缓存；之后只读附近块，远距离拖动不再每次重解整张图。
+- **超大 TIFF tile 缓存**：319MB / 119MP CMYK LZW TIFF 首次 100% 全解后切块约 7.2s，缓存 14.7MB；第二次打开 fit 读 base，100% crop 直接命中 tile。带 alpha 的 TIFF 暂不缓存。
 - 当前图的 WIC decoder 会话复用；fit 后的全解少一次重新打开/扫描。
 - 首次切块期间全图暂留内存，短幅平移直接切片；切完释放。
 - 第二次打开 fit 直接读 base.jpg，不再走 progressive 解码。

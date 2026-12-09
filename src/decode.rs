@@ -246,12 +246,13 @@ fn worker(
                 if latest.load(Ordering::SeqCst) == gen {
                     if crop.is_none()
                         && !refine
+                        && page == 0
                         && !frame.preview
                         && frame.anim.is_none()
                         && (frame.disp_w as u64 * frame.disp_h as u64) >= 50_000_000
                     {
                         if let Some(s) = session.as_mut() {
-                            if s.progressive && s.base.is_none() {
+                            if s.cacheable && s.base.is_none() {
                                 s.base = Some(BaseFrame {
                                     data: Arc::new(frame.pixels.clone()),
                                     w: frame.width,
@@ -432,7 +433,7 @@ struct Session {
     path: PathBuf,
     size: u64,
     mtime: u64,
-    progressive: bool,
+    cacheable: bool,
     opened: Opened,
     full: Option<FullPixels>,
     base: Option<BaseFrame>,
@@ -480,14 +481,14 @@ fn ensure_session<'a>(
             path: path.to_path_buf(),
             size,
             mtime,
-            progressive: jpeg_is_progressive(path),
+            cacheable: jpeg_is_progressive(path) || is_tiff(path),
             opened,
             full: None,
             base: None,
         });
     }
     let s = session.as_ref().expect("session");
-    Ok((s.opened.clone(), s.progressive))
+    Ok((s.opened.clone(), s.cacheable))
 }
 
 fn open_decoder_bytes(
@@ -943,6 +944,16 @@ fn frame_from_pixels(
     }
 }
 
+fn is_tiff(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("tif") | Some("tiff")
+    )
+}
+
 fn jpeg_is_progressive(path: &std::path::Path) -> bool {
     use std::io::Read;
     let mut head = vec![0u8; 2 * 1024 * 1024];
@@ -1004,6 +1015,7 @@ fn decode_one(
     // CR2 走的是内嵌 JPEG，DCT 分级裁剪同样适用。
     let is_jpeg =
         matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif") || crate::raw::is_raw(path);
+    let is_tiff = matches!(ext.as_str(), "tif" | "tiff");
 
     if path
         .file_name()
@@ -1133,7 +1145,7 @@ fn decode_one(
         crate::rotate::Support::Unknown
     };
 
-    let (opened, progressive) = match ensure_session(factory, session, path) {
+    let (opened, cacheable) = match ensure_session(factory, session, path) {
         Ok(o) => o,
         Err(e) if crate::raw::is_raw(path) && e == RAW_NO_PREVIEW => {
             return Err(t("该 RAW 没有可用预览", "No embedded preview in this RAW").into());
@@ -1168,7 +1180,7 @@ fn decode_one(
         if crop.is_none()
             && !refine
             && page == 0
-            && progressive
+            && cacheable
             && (sw as u64 * sh as u64) >= 50_000_000
         {
             if let Some(entry) = crate::tilecache::lookup(path, orientation) {
@@ -1237,10 +1249,9 @@ fn decode_one(
             None
         };
 
-        // 大 progressive JPEG：第一次 100% crop 时全解一次并切 tile；
+        // 大 progressive JPEG / 超大 TIFF：第一次 100% crop 时全解一次并切 tile；
         // 后续 crop 直接读缓存。缓存只用于屏幕显示，打印仍走原图。
-        if is_jpeg
-            && progressive
+        if cacheable
             && page == 0
             && src_crop.is_some()
             && (sw as u64 * sh as u64) >= 50_000_000
@@ -1307,7 +1318,7 @@ fn decode_one(
                 }
             }
 
-            if let Ok(t) = frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>() {
+            {
                 let fmt = if is_cmyk {
                     GUID_WICPixelFormat32bppCMYK
                 } else {
@@ -1315,18 +1326,47 @@ fn decode_one(
                 };
                 let stride = sw * 4;
                 let mut full = vec![0u8; (stride * sh) as usize];
-                let full_ok = t
-                    .CopyPixels(
-                        std::ptr::null(),
+                let t_full = std::time::Instant::now();
+                let mut full_ok = false;
+                if let Ok(t) =
+                    frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>()
+                {
+                    full_ok = t
+                        .CopyPixels(
+                            std::ptr::null(),
+                            sw,
+                            sh,
+                            &fmt,
+                            windows::Win32::Graphics::Imaging::WICBitmapTransformRotate0,
+                            stride,
+                            &mut full,
+                        )
+                        .is_ok();
+                }
+                if !full_ok {
+                    // TIFF 往往没有 IWICBitmapSourceTransform；直接按源尺寸
+                    // CopyPixels 也能拿到全图。
+                    if let Ok(src) = frame.cast::<IWICBitmapSource>() {
+                        full_ok = src
+                            .CopyPixels(std::ptr::null(), stride, &mut full)
+                            .is_ok();
+                    }
+                }
+                if !full_ok {
+                    crate::log::line("tile cache full decode failed");
+                } else {
+                    crate::log::line(&format!(
+                        "tile cache full decode {:?} {}x{}",
+                        t_full.elapsed(),
                         sw,
-                        sh,
-                        &fmt,
-                        windows::Win32::Graphics::Imaging::WICBitmapTransformRotate0,
-                        stride,
-                        &mut full,
-                    )
-                    .is_ok();
-                if full_ok {
+                        sh
+                    ));
+                }
+                let alpha = full_ok && is_tiff && !is_cmyk && has_alpha_px(&full);
+                if alpha {
+                    crate::log::line("tile cache skipped: tiff has alpha");
+                }
+                if full_ok && !alpha {
                     let region = crop_region(&full, sw, c.x, c.y, c.w, c.h);
                     let crop_px = if is_cmyk {
                         cmyk_to_bgra(icc.as_deref(), &region, c.w, c.h).ok()

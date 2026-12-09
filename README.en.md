@@ -38,7 +38,7 @@ The name is Spanish **mi casa** ("my home"). Photos should live in your folders,
 - **Circular magnifier:** hold `Shift` to show, release to hide; click the image to place it. Moving the mouse does not trigger re-decoding; wheel switches 2× / 4× / 8×.
 - **Background modes:** Acrylic / blurred current image / Black; Acrylic by default. Acrylic and image blur support brightness, opacity and a tint (presets or an HSV picker). Window and fullscreen use the same mode.
 - **GIF / APNG / animated WebP:** plays automatically, pauses when unfocused/minimized, honours loop counts, and keeps playing after zoom.
-- **Huge progressive JPEG acceleration:** the first 100% decode builds a 1024 px tile cache; later crops read only nearby tiles, and the next fit open uses a cached base image. Cache entries invalidate by source file and are removed after 7 days unused or above 2 GB.
+- **Huge-image tile cache:** progressive JPEG and large TIFF files build a 1024 px tile cache on the first 100% decode; later crops read only nearby tiles, and the next fit open uses a cached base image. TIFFs with alpha are not cached yet. Entries invalidate by source file and are removed after 7 days unused or above 2 GB.
 - **Multi-page TIFF:** use the arrow keys to turn pages.
 - **SVG / SVGZ:** built-in lightweight renderer for path / rect / circle / ellipse / line / polyline / polygon, viewBox, transform, opacity and simple CSS.
 - **Single instance:** opening another image reuses the existing window.
