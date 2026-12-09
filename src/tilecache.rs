@@ -12,7 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Graphics::Imaging::{
-    GUID_ContainerFormatJpeg, GUID_WICPixelFormat32bppPBGRA,
+    GUID_ContainerFormatJpeg, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+    GUID_WICPixelFormat32bppPBGRA,
     IWICBitmapDecoder, IWICBitmapFrameEncode, IWICBitmapSource, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICDecodeMetadataCacheOnDemand,
 };
@@ -20,7 +21,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use crate::decode::CropRect;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const TILE: u32 = 1024;
 const MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -32,6 +33,7 @@ pub struct Entry {
     pub disp_w: u32,
     pub disp_h: u32,
     pub tile: u32,
+    pub alpha: bool,
     pub base: Option<(u32, u32)>,
 }
 
@@ -95,6 +97,7 @@ struct Meta {
     bytes: u64,
     base_w: u32,
     base_h: u32,
+    alpha: bool,
 }
 
 fn read_meta(dir: &Path) -> Option<Meta> {
@@ -108,6 +111,7 @@ fn read_meta(dir: &Path) -> Option<Meta> {
         bytes: 0,
         base_w: 0,
         base_h: 0,
+        alpha: false,
     };
     let mut complete = false;
     for line in text.lines() {
@@ -123,6 +127,7 @@ fn read_meta(dir: &Path) -> Option<Meta> {
             "bytes" => m.bytes = v.trim().parse().unwrap_or(0),
             "base_w" => m.base_w = v.trim().parse().unwrap_or(0),
             "base_h" => m.base_h = v.trim().parse().unwrap_or(0),
+            "alpha" => m.alpha = v.trim() == "1",
             "complete" => complete = v.trim() == "1",
             _ => {}
         }
@@ -141,7 +146,8 @@ pub fn lookup(path: &Path, orientation: u16) -> Option<Entry> {
     if !dir.join("full").is_dir() {
         return None;
     }
-    let base = if meta.base_w > 0 && meta.base_h > 0 && dir.join("base.jpg").is_file() {
+    let base_name = if meta.alpha { "base.png" } else { "base.jpg" };
+    let base = if meta.base_w > 0 && meta.base_h > 0 && dir.join(base_name).is_file() {
         Some((meta.base_w, meta.base_h))
     } else {
         None
@@ -153,6 +159,7 @@ pub fn lookup(path: &Path, orientation: u16) -> Option<Entry> {
         disp_w: if meta.disp_w > 0 { meta.disp_w } else { meta.w },
         disp_h: if meta.disp_h > 0 { meta.disp_h } else { meta.h },
         tile: TILE,
+        alpha: meta.alpha,
         base,
     })
 }
@@ -162,13 +169,76 @@ pub fn touch(entry: &Entry) {
     let _ = fs::write(entry.dir.join("used"), now_secs().to_string());
 }
 
-fn write_jpeg(
+fn write_png(
     factory: &IWICImagingFactory,
     path: &Path,
     w: u32,
     h: u32,
     bgra: &[u8],
 ) -> Result<(), String> {
+    // WIC 的 PNG 编码器要直通 alpha；缓存里统一存 PBGRA，先反预乘。
+    let mut straight = bgra.to_vec();
+    for px in straight.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((px[0] as u32 * 255) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255) / a).min(255) as u8;
+        }
+    }
+    unsafe {
+        let bitmap = factory
+            .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGRA, w * 4, &straight)
+            .map_err(|e| e.to_string())?;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let stream = factory.CreateStream().map_err(|e| e.to_string())?;
+        stream
+            .InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0)
+            .map_err(|e| e.to_string())?;
+        let encoder = factory
+            .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+            .map_err(|e| e.to_string())?;
+        encoder
+            .Initialize(&stream, WICBitmapEncoderNoCache)
+            .map_err(|e| e.to_string())?;
+        let mut frame: Option<IWICBitmapFrameEncode> = None;
+        encoder
+            .CreateNewFrame(&mut frame, std::ptr::null_mut())
+            .map_err(|e| e.to_string())?;
+        let frame = frame.ok_or("no png frame")?;
+        frame.Initialize(None).map_err(|e| e.to_string())?;
+        frame.SetSize(w, h).map_err(|e| e.to_string())?;
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut fmt).map_err(|e| e.to_string())?;
+        frame
+            .WriteSource(&bitmap, std::ptr::null())
+            .map_err(|e| e.to_string())?;
+        frame.Commit().map_err(|e| e.to_string())?;
+        encoder.Commit().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn write_image(
+    factory: &IWICImagingFactory,
+    path: &Path,
+    alpha: bool,
+    w: u32,
+    h: u32,
+    bgra: &[u8],
+) -> Result<(), String> {
+    if alpha {
+        return write_png(factory, path, w, h, bgra);
+    }
     unsafe {
         let bitmap = factory
             .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, bgra)
@@ -233,6 +303,7 @@ pub fn build<F>(
     h: u32,
     gen: u64,
     latest: &std::sync::atomic::AtomicU64,
+    alpha: bool,
     base: Option<(&[u8], u32, u32)>,
     mut tile_pixels: F,
 ) -> bool
@@ -254,7 +325,8 @@ where
         return false;
     }
     if let Some((px, bw, bh)) = base {
-        if write_jpeg(factory, &tmp.join("base.jpg"), bw, bh, px).is_err() {
+        let name = if alpha { "base.png" } else { "base.jpg" };
+        if write_image(factory, &tmp.join(name), alpha, bw, bh, px).is_err() {
             let _ = fs::remove_dir_all(&tmp);
             return false;
         }
@@ -276,8 +348,9 @@ where
                 ok = false;
                 break 'outer;
             };
-            let file = tmp.join("full").join(format!("{tx}_{ty}.jpg"));
-            if write_jpeg(factory, &file, tw, th, &px).is_err() {
+            let ext = if alpha { "png" } else { "jpg" };
+            let file = tmp.join("full").join(format!("{tx}_{ty}.{ext}"));
+            if write_image(factory, &file, alpha, tw, th, &px).is_err() {
                 ok = false;
                 break 'outer;
             }
@@ -291,7 +364,7 @@ where
     let (disp_w, disp_h) = if orientation >= 5 { (h, w) } else { (w, h) };
     let (base_w, base_h) = base.map(|(_, bw, bh)| (bw, bh)).unwrap_or((0, 0));
     let meta = format!(
-        "version={VERSION}\nw={w}\nh={h}\ndisp_w={disp_w}\ndisp_h={disp_h}\nbase_w={base_w}\nbase_h={base_h}\ntile={TILE}\nbytes={bytes}\ncomplete=1\n"
+        "version={VERSION}\nw={w}\nh={h}\ndisp_w={disp_w}\ndisp_h={disp_h}\nbase_w={base_w}\nbase_h={base_h}\nalpha={}\ntile={TILE}\nbytes={bytes}\ncomplete=1\n", if alpha { 1 } else { 0 }
     );
     let meta_ok = fs::File::create(tmp.join("meta.txt"))
         .and_then(|mut f| f.write_all(meta.as_bytes()))
@@ -361,8 +434,9 @@ pub fn load_base(
     entry: &Entry,
 ) -> Option<(Vec<u8>, u32, u32)> {
     let (bw, bh) = entry.base?;
+    let ext = if entry.alpha { "png" } else { "jpg" };
     unsafe {
-        load_tile(factory, &entry.dir.join("base.jpg"), bw, bh)
+        load_tile(factory, &entry.dir.join(format!("base.{ext}")), bw, bh)
     }
     .map(|buf| (buf, bw, bh))
 }
@@ -393,7 +467,8 @@ pub fn load_crop(
                 let y = ty * entry.tile;
                 let tw = (entry.w - x).min(entry.tile);
                 let th = (entry.h - y).min(entry.tile);
-                let file = entry.dir.join("full").join(format!("{tx}_{ty}.jpg"));
+                let ext = if entry.alpha { "png" } else { "jpg" };
+                let file = entry.dir.join("full").join(format!("{tx}_{ty}.{ext}"));
                 let tile = load_tile(factory, &file, tw, th)?;
                 let ix0 = crop.x.max(x);
                 let iy0 = crop.y.max(y);

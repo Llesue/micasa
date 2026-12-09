@@ -131,6 +131,9 @@ pub struct Settings {
     pub acrylic_brightness: f32,
     pub acrylic_opacity: f32,
     pub image_blur_brightness: f32,
+    pub cache_auto: bool,
+    pub cache_trigger_ms: u32,
+    pub cache_ms_per_mp: [f32; 4],
 }
 
 impl Default for Settings {
@@ -152,6 +155,9 @@ impl Default for Settings {
             acrylic_brightness: 1.0,
             acrylic_opacity: 1.0,
             image_blur_brightness: 1.0,
+            cache_auto: true,
+            cache_trigger_ms: 500,
+            cache_ms_per_mp: [8.0, 20.0, 3.0, 4.0],
         }
     }
 }
@@ -222,6 +228,24 @@ impl Settings {
                         "off" => ImageAnim::Off,
                         _ => ImageAnim::System,
                     };
+                }
+                "cache_auto" => {
+                    s.cache_auto = matches!(value, "1" | "true" | "yes" | "on");
+                }
+                "cache_trigger_ms" => {
+                    s.cache_trigger_ms = value.parse::<u32>().unwrap_or(500).clamp(0, 5000);
+                }
+                "cache_ms_mp_progressive" => {
+                    s.cache_ms_per_mp[0] = value.parse::<f32>().unwrap_or(8.0).clamp(0.05, 1000.0);
+                }
+                "cache_ms_mp_tiff" => {
+                    s.cache_ms_per_mp[1] = value.parse::<f32>().unwrap_or(20.0).clamp(0.05, 1000.0);
+                }
+                "cache_ms_mp_png" => {
+                    s.cache_ms_per_mp[2] = value.parse::<f32>().unwrap_or(3.0).clamp(0.05, 1000.0);
+                }
+                "cache_ms_mp_other" => {
+                    s.cache_ms_per_mp[3] = value.parse::<f32>().unwrap_or(4.0).clamp(0.05, 1000.0);
                 }
                 "formats" => {
                     s.formats = [false; FORMAT_GROUPS.len()];
@@ -407,7 +431,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=10\n");
+        let mut out = String::from("# micasa settings\nversion=11\n");
         out.push_str(&format!("lang={}\n", match self.lang {
             crate::i18n::Lang::Zh => "zh",
             crate::i18n::Lang::En => "en",
@@ -474,9 +498,37 @@ impl Settings {
         out.push_str(&format!("acrylic_brightness={:.4}\n", self.acrylic_brightness));
         out.push_str(&format!("acrylic_opacity={:.4}\n", self.acrylic_opacity));
         out.push_str(&format!("image_blur_brightness={:.4}\n", self.image_blur_brightness));
+        out.push_str(&format!("cache_auto={}\n", if self.cache_auto { 1 } else { 0 }));
+        out.push_str(&format!("cache_trigger_ms={}\n", self.cache_trigger_ms));
+        out.push_str(&format!("cache_ms_mp_progressive={:.4}\n", self.cache_ms_per_mp[0]));
+        out.push_str(&format!("cache_ms_mp_tiff={:.4}\n", self.cache_ms_per_mp[1]));
+        out.push_str(&format!("cache_ms_mp_png={:.4}\n", self.cache_ms_per_mp[2]));
+        out.push_str(&format!("cache_ms_mp_other={:.4}\n", self.cache_ms_per_mp[3]));
         if let Err(e) = std::fs::write(&path, out) {
             crate::log::line(&format!("settings save failed: {e}"));
         }
+    }
+
+    pub fn cache_policy(&self) -> crate::decode::CachePolicy {
+        crate::decode::CachePolicy {
+            enabled: self.cache_auto,
+            trigger_ms: self.cache_trigger_ms,
+            min_pixels: 8_000_000,
+            max_pixels: 300_000_000,
+            ms_per_mp: self.cache_ms_per_mp,
+        }
+    }
+
+    /// 用实际 crop 耗时校准这台机器的每百万像素成本；钳制避免异常样本。
+    pub fn observe_cache_sample(&mut self, class: u8, elapsed_ms: u32, pixels: u64) {
+        if pixels < 1_000_000 {
+            return;
+        }
+        let per_mp = (elapsed_ms as f32 / (pixels as f32 / 1_000_000.0)).clamp(0.05, 1000.0);
+        let Some(v) = self.cache_ms_per_mp.get_mut(class as usize) else {
+            return;
+        };
+        *v = *v * 0.7 + per_mp * 0.3;
     }
 
     /// 未知扩展名一律不放行；当前打开的文件由 files::siblings 单独兜底。

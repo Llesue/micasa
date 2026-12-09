@@ -552,7 +552,7 @@ pub fn run(path: PathBuf) -> Result<()> {
     unsafe {
         DragAcceptFiles(hwnd, true);
     }
-    let decoder = Decoder::spawn(hwnd);
+    let decoder = Decoder::spawn_with_policy(hwnd, settings.cache_policy());
     let loupe_decoder = Decoder::spawn(hwnd);
     let pano_decoder = Decoder::spawn(hwnd);
     let thumb_worker = ThumbWorker::spawn(hwnd);
@@ -3586,6 +3586,7 @@ impl App {
             SettingsAction::Changed | SettingsAction::Reset => {}
         }
         self.settings.save();
+        self.decoder.set_cache_policy(self.settings.cache_policy());
         self.system_bg = crate::window::set_backdrop(self.hwnd, self.settings.background);
         self.refresh_background_art();
         self.image_anim = self.settings.image_anim.enabled(self.animations);
@@ -5663,6 +5664,20 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                                 app.invalidate();
                             }
                         }
+                        Event::CacheSample {
+                            class,
+                            elapsed_ms,
+                            pixels,
+                        } => {
+                            app.settings.observe_cache_sample(class, elapsed_ms, pixels);
+                            app.decoder.set_cache_policy(app.settings.cache_policy());
+                            app.settings.save();
+                            crate::log::line(&format!(
+                                "cache sample class={class} {}ms {}mp",
+                                elapsed_ms,
+                                pixels / 1_000_000
+                            ));
+                        }
                         Event::Error { gen, message } => {
                             crate::log::line(&format!("decode error gen={gen}: {message}"));
                             if gen == app.gen {
@@ -5687,6 +5702,7 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                         Event::CropFailed { gen, message } => {
                             log::line(&format!("loupe crop failed gen={gen}: {message}"));
                         }
+                        Event::CacheSample { .. } => {}
                         Event::Error { gen, message } => {
                             log::line(&format!("loupe decode error gen={gen}: {message}"));
                         }
@@ -5696,6 +5712,7 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                     match ev {
                         Event::Frame(frame) => app.apply_pano_frame(frame),
                         Event::CropFailed { .. } => {}
+                        Event::CacheSample { .. } => {}
                         Event::Error { gen, message } => {
                             log::line(&format!("pano decode error gen={gen}: {message}"));
                         }

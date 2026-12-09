@@ -38,7 +38,7 @@
 - **圆形放大镜**：按住 `Shift` 显示，松开隐藏；点击图片定位，移动鼠标不重新解码；2× / 4× / 8×
 - **背景模式**：亚克力 / 当前图片模糊 / 纯黑，默认亚克力；亚克力和图片模糊支持亮度、透明度与叠加色（预设或 HSV 色盘）；窗口和全屏使用同一套效果
 - **GIF / APNG / 动画 WebP**：自动播放，失焦/最小化暂停，循环次数遵循文件；缩放后不重置动画
-- **超大图 tile 缓存**：progressive JPEG / 超大 TIFF 首次 100% 全解后切 1024px tile；后续局部浏览只读附近块，第二次打开 fit 直接读缓存 base；带 alpha 的 TIFF 暂不缓存；缓存按源文件失效，7 天未用或超过 2GB 自动清理
+- **超大图 tile 缓存**：progressive JPEG / 超大 TIFF / 静态 PNG 首次 100% 全解后切 1024px tile；后续局部浏览只读附近块，第二次打开 fit 直接读缓存 base；带 alpha 的 PNG / RGBA TIFF 用无损 PNG tile 保留透明通道。缓存按源文件失效，7 天未用或超过 2GB 自动清理；`settings.ini` 会按机器学习 `cache_ms_mp_*` 和 `cache_trigger_ms`，自动决定多大的图值得缓存
 - **多页 TIFF**：左右键在文件内部翻页
 - **SVG / SVGZ**：内置轻量矢量渲染，支持 path / rect / circle / ellipse / line / polyline / polygon、viewBox、transform、透明度和简单 CSS
 - **单实例**：再次打开图片会复用已有窗口
@@ -129,6 +129,7 @@ micasa.exe "D:\Photos\example.jpg"
 | 背景亮度 / 透明度 | 滑块调节；只影响亚克力和图片模糊 |
 | 背景叠加色 | 无 / 红 / 橙 / 黄 / 绿 / 青 / 蓝 / 紫 / 粉；自定义打开弹出式 HSV 取色对话框，可取消或应用 |
 | 默认浏览格式 | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / RAW 预览；WebP 动画 / HEIC / AVIF 需要系统扩展，RAW 默认关闭 |
+| 大图缓存 | 自动；`settings.ini` 的 `cache_auto` / `cache_trigger_ms` / `cache_ms_mp_*` 会按实测耗时学习。`cache_trigger_ms=0` 表示满足像素下限就缓存 |
 | 工具栏自动隐藏 | 1 秒 / 2.5 秒 / 5 秒 / 从不 |
 | 滚轮行为 | 缩放 / 翻页 |
 | 首尾循环 | 开 / 关 |

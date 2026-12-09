@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
@@ -24,6 +24,53 @@ use crate::files;
 use crate::i18n::t;
 
 pub const WM_FRAME_READY: u32 = WM_APP + 1;
+
+#[derive(Clone, Copy)]
+pub struct CachePolicy {
+    pub enabled: bool,
+    pub trigger_ms: u32,
+    pub min_pixels: u64,
+    pub max_pixels: u64,
+    /// progressive JPEG / TIFF / PNG / other 的每百万像素耗时估计
+    pub ms_per_mp: [f32; 4],
+}
+
+impl CachePolicy {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            trigger_ms: 0,
+            min_pixels: u64::MAX,
+            max_pixels: 0,
+            ms_per_mp: [0.0; 4],
+        }
+    }
+
+    pub fn should_cache(&self, class: u8, pixels: u64) -> bool {
+        if !self.enabled || pixels < self.min_pixels || pixels > self.max_pixels {
+            return false;
+        }
+        let estimate = pixels as f32 / 1_000_000.0 * self.ms_per_mp[class as usize];
+        self.trigger_ms == 0 || estimate >= self.trigger_ms as f32
+    }
+}
+
+pub fn cache_class(path: &std::path::Path) -> u8 {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if (matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif")) && jpeg_is_progressive(path) {
+        0
+    } else if matches!(ext.as_str(), "tif" | "tiff") {
+        1
+    } else if ext == "png" {
+        2
+    } else {
+        3
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct CropRect {
@@ -64,6 +111,7 @@ pub enum Event {
     Frame(Frame),
     Error { gen: u64, message: String },
     CropFailed { gen: u64, message: String },
+    CacheSample { class: u8, elapsed_ms: u32, pixels: u64 },
 }
 
 pub enum Job {
@@ -93,15 +141,22 @@ pub enum Job {
 pub struct Decoder {
     tx: Sender<Job>,
     latest: Arc<AtomicU64>,
+    policy: Arc<RwLock<CachePolicy>>,
     pub events: Receiver<Event>,
 }
 
 impl Decoder {
     pub fn spawn(hwnd: HWND) -> Self {
+        Self::spawn_with_policy(hwnd, CachePolicy::disabled())
+    }
+
+    pub fn spawn_with_policy(hwnd: HWND, policy: CachePolicy) -> Self {
         let (job_tx, job_rx) = channel::<Job>();
         let (evt_tx, evt_rx) = channel::<Event>();
         let latest = Arc::new(AtomicU64::new(0));
         let latest_for_worker = latest.clone();
+        let policy = Arc::new(RwLock::new(policy));
+        let policy_for_worker = policy.clone();
 
         let hwnd_raw = hwnd.0 as isize;
         let job_tx_for_worker = job_tx.clone();
@@ -109,14 +164,28 @@ impl Decoder {
             .name("wic-decode".into())
             .spawn(move || {
                 let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-                worker(hwnd, evt_tx, job_rx, latest_for_worker, job_tx_for_worker);
+                worker(
+                    hwnd,
+                    evt_tx,
+                    job_rx,
+                    latest_for_worker,
+                    job_tx_for_worker,
+                    policy_for_worker,
+                );
             })
             .expect("spawn decode thread");
 
         Self {
             tx: job_tx,
             latest,
+            policy,
             events: evt_rx,
+        }
+    }
+
+    pub fn set_cache_policy(&self, policy: CachePolicy) {
+        if let Ok(mut p) = self.policy.write() {
+            *p = policy;
         }
     }
 
@@ -170,6 +239,7 @@ fn worker(
     rx: Receiver<Job>,
     latest: Arc<AtomicU64>,
     job_tx: Sender<Job>,
+    policy: Arc<RwLock<CachePolicy>>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -241,7 +311,26 @@ fn worker(
             }
         }
 
-        match decode_one(&factory, &mut session, &latest, &job_tx, &path, gen, max_side, refine, page, crop) {
+        let policy_now = *policy.read().unwrap();
+        let sample_ok = policy_now.enabled
+            && crop.is_some()
+            && page == 0
+            && session.as_ref().and_then(|s| s.full.as_ref()).is_none()
+            && crate::tilecache::lookup(&path, files::exif_orientation(&path)).is_none();
+        let t_job = std::time::Instant::now();
+        match decode_one(
+            &factory,
+            &mut session,
+            &latest,
+            &job_tx,
+            &policy_now,
+            &path,
+            gen,
+            max_side,
+            refine,
+            page,
+            crop,
+        ) {
             Ok(mut frame) => {
                 if latest.load(Ordering::SeqCst) == gen {
                     if crop.is_none()
@@ -249,7 +338,7 @@ fn worker(
                         && page == 0
                         && !frame.preview
                         && frame.anim.is_none()
-                        && (frame.disp_w as u64 * frame.disp_h as u64) >= 50_000_000
+                        && (frame.disp_w as u64 * frame.disp_h as u64) >= policy_now.min_pixels
                     {
                         if let Some(s) = session.as_mut() {
                             if s.cacheable && s.base.is_none() {
@@ -262,7 +351,15 @@ fn worker(
                         }
                     }
                     frame.crop = crop;
+                    let pixels = frame.disp_w as u64 * frame.disp_h as u64;
                     let _ = tx.send(Event::Frame(frame));
+                    if sample_ok && pixels >= 1_000_000 {
+                        let _ = tx.send(Event::CacheSample {
+                            class: cache_class(&path),
+                            elapsed_ms: t_job.elapsed().as_millis().min(u32::MAX as u128) as u32,
+                            pixels,
+                        });
+                    }
                 }
             }
             Err(message) => {
@@ -481,7 +578,7 @@ fn ensure_session<'a>(
             path: path.to_path_buf(),
             size,
             mtime,
-            cacheable: jpeg_is_progressive(path) || is_tiff(path),
+            cacheable: jpeg_is_progressive(path) || is_tiff(path) || is_static_png(path),
             opened,
             full: None,
             base: None,
@@ -944,6 +1041,14 @@ fn frame_from_pixels(
     }
 }
 
+fn is_static_png(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("png"))
+        .unwrap_or(false)
+        && !crate::apng::is_apng(path)
+}
+
 fn is_tiff(path: &std::path::Path) -> bool {
     matches!(
         path.extension()
@@ -995,6 +1100,7 @@ fn decode_one(
     session: &mut Option<Session>,
     latest: &Arc<AtomicU64>,
     job_tx: &Sender<Job>,
+    cache_policy: &CachePolicy,
     path: &std::path::Path,
     gen: u64,
     max_side: u32,
@@ -1016,6 +1122,7 @@ fn decode_one(
     let is_jpeg =
         matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif") || crate::raw::is_raw(path);
     let is_tiff = matches!(ext.as_str(), "tif" | "tiff");
+    let is_png = ext == "png" && !crate::apng::is_apng(path);
 
     if path
         .file_name()
@@ -1251,11 +1358,12 @@ fn decode_one(
 
         // 大 progressive JPEG / 超大 TIFF：第一次 100% crop 时全解一次并切 tile；
         // 后续 crop 直接读缓存。缓存只用于屏幕显示，打印仍走原图。
+        let cache_pixels = sw as u64 * sh as u64;
+        let cache_class = cache_class(path);
         if cacheable
             && page == 0
             && src_crop.is_some()
-            && (sw as u64 * sh as u64) >= 50_000_000
-            && (sw as u64 * sh as u64) <= 300_000_000
+            && cache_policy.should_cache(cache_class, cache_pixels)
         {
             let c = src_crop.unwrap();
             if let Some(full) = session.as_ref().and_then(|s| s.full.as_ref()) {
@@ -1362,11 +1470,10 @@ fn decode_one(
                         sh
                     ));
                 }
-                let alpha = full_ok && is_tiff && !is_cmyk && has_alpha_px(&full);
-                if alpha {
-                    crate::log::line("tile cache skipped: tiff has alpha");
-                }
-                if full_ok && !alpha {
+                let alpha = full_ok
+                    && !is_cmyk
+                    && ((is_tiff || is_png) && has_alpha_px(&full));
+                if full_ok {
                     let region = crop_region(&full, sw, c.x, c.y, c.w, c.h);
                     let crop_px = if is_cmyk {
                         cmyk_to_bgra(icc.as_deref(), &region, c.w, c.h).ok()
@@ -1419,6 +1526,7 @@ fn decode_one(
                                         sh,
                                         gen,
                                         &latest_build,
+                                        alpha,
                                         base_build
                                             .as_ref()
                                             .map(|(a, bw, bh)| (a.as_slice(), *bw, *bh)),
@@ -1917,7 +2025,19 @@ pub fn decode_for_print(
         let mut session = None;
         let latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (job_tx, _job_rx) = channel();
-        decode_one(&factory, &mut session, &latest, &job_tx, path, 0, max_side, true, page, None)
+        decode_one(
+            &factory,
+            &mut session,
+            &latest,
+            &job_tx,
+            &CachePolicy::disabled(),
+            path,
+            0,
+            max_side,
+            true,
+            page,
+            None,
+        )
     }
 }
 

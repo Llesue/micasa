@@ -38,7 +38,7 @@ The name is Spanish **mi casa** ("my home"). Photos should live in your folders,
 - **Circular magnifier:** hold `Shift` to show, release to hide; click the image to place it. Moving the mouse does not trigger re-decoding; wheel switches 2× / 4× / 8×.
 - **Background modes:** Acrylic / blurred current image / Black; Acrylic by default. Acrylic and image blur support brightness, opacity and a tint (presets or an HSV picker). Window and fullscreen use the same mode.
 - **GIF / APNG / animated WebP:** plays automatically, pauses when unfocused/minimized, honours loop counts, and keeps playing after zoom.
-- **Huge-image tile cache:** progressive JPEG and large TIFF files build a 1024 px tile cache on the first 100% decode; later crops read only nearby tiles, and the next fit open uses a cached base image. TIFFs with alpha are not cached yet. Entries invalidate by source file and are removed after 7 days unused or above 2 GB.
+- **Huge-image tile cache:** progressive JPEG, large TIFF and static PNG files build a 1024 px tile cache on the first 100% decode; later crops read only nearby tiles, and the next fit open uses a cached base image. Alpha PNG and RGBA TIFF use lossless PNG tiles to preserve transparency. Entries invalidate by source file and are removed after 7 days unused or above 2 GB; `settings.ini` learns `cache_ms_mp_*` / `cache_trigger_ms` per machine.
 - **Multi-page TIFF:** use the arrow keys to turn pages.
 - **SVG / SVGZ:** built-in lightweight renderer for path / rect / circle / ellipse / line / polyline / polygon, viewBox, transform, opacity and simple CSS.
 - **Single instance:** opening another image reuses the existing window.
@@ -129,6 +129,7 @@ Click the three-dot menu in the top-right: **Settings / Keyboard shortcuts / Lan
 | Background brightness / opacity | Sliders; affect Acrylic and image blur only |
 | Background tint | None / red / orange / yellow / green / cyan / blue / purple / pink; Custom opens a modal HSV picker with Cancel and Apply |
 | Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / RAW preview; WebP animation / HEIC / AVIF need system extensions; RAW is off by default |
+| Large-image cache | Automatic; `settings.ini` learns `cache_auto` / `cache_trigger_ms` / `cache_ms_mp_*` from measured decode time. `cache_trigger_ms=0` caches anything above the pixel floor |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
 | Wheel action | Zoom / paging |
 | Wrap navigation | On / off |
