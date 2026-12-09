@@ -20,6 +20,7 @@ mod settings_ui;
 mod shellthumb;
 mod svg;
 mod thumbs;
+mod tilecache;
 mod view;
 mod window;
 
@@ -61,6 +62,7 @@ fn main() {
         return;
     }
     // Primary 已拿到锁；Unavailable 时退回窗口查找
+    tilecache::cleanup_thread();
     let path = match arg {
         Some(path) => path,
         None => {

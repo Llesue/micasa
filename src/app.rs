@@ -1312,7 +1312,9 @@ impl App {
             }
         }
 
-        let margin = (vis_w.max(vis_h) * 0.15).clamp(64.0, 512.0);
+        // 比视口多留一圈：短幅平移直接复用，不必每次重新解码。
+        // 对大 progressive 图尤其值：WIC 反正要走完整扫描，多解一圈更划算。
+        let margin = (vis_w.max(vis_h) * 0.35).clamp(128.0, 1024.0);
         let cx0 = (vx0 - margin).max(0.0).floor();
         let cy0 = (vy0 - margin).max(0.0).floor();
         let cx1 = (vx1 + margin).min(iw).ceil();

@@ -1,0 +1,490 @@
+//! 大图 tile 缓存。
+//!
+//! 只缓存 progressive JPEG 首次全解后的全分辨率块；每块是独立 JPEG，
+//! 后续 100% 局部浏览只读附近几块。缓存是可丢弃数据，不需要数据库：
+//! 一个 meta.txt + 一组块文件，坏了就删掉重建。
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::GENERIC_WRITE;
+use windows::Win32::Graphics::Imaging::{
+    GUID_ContainerFormatJpeg, GUID_WICPixelFormat32bppPBGRA,
+    IWICBitmapDecoder, IWICBitmapFrameEncode, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+use crate::decode::CropRect;
+
+const VERSION: u32 = 1;
+const TILE: u32 = 1024;
+const MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+pub struct Entry {
+    dir: PathBuf,
+    pub w: u32,
+    pub h: u32,
+    pub disp_w: u32,
+    pub disp_h: u32,
+    pub tile: u32,
+    pub base: Option<(u32, u32)>,
+}
+
+fn base_dir() -> Option<PathBuf> {
+    if let Some(custom) = std::env::var_os("MICASA_CACHE_DIR") {
+        return Some(PathBuf::from(custom));
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    if exe_dir.join("micasa.ini").exists() {
+        return Some(exe_dir.join("micasa-cache"));
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    Some(base.join("micasa"))
+}
+
+fn root() -> Option<PathBuf> {
+    let dir = base_dir()?.join("tiles-v1");
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn hash_key(path: &Path, size: u64, mtime: u64, orientation: u16) -> String {
+    let mut h = 1469598103934665603u64;
+    for u in path.as_os_str().to_string_lossy().encode_utf16() {
+        h ^= u as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    for v in [size, mtime, orientation as u64, VERSION as u64, TILE as u64] {
+        h ^= v;
+        h = h.wrapping_mul(1099511628211);
+    }
+    format!("{h:016x}")
+}
+
+fn meta_now(path: &Path, orientation: u16) -> Option<(u64, u64, String)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some((meta.len(), mtime, hash_key(path, meta.len(), mtime, orientation)))
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+struct Meta {
+    w: u32,
+    h: u32,
+    disp_w: u32,
+    disp_h: u32,
+    bytes: u64,
+    base_w: u32,
+    base_h: u32,
+}
+
+fn read_meta(dir: &Path) -> Option<Meta> {
+    let text = fs::read_to_string(dir.join("meta.txt")).ok()?;
+    let mut ver = 0u32;
+    let mut m = Meta {
+        w: 0,
+        h: 0,
+        disp_w: 0,
+        disp_h: 0,
+        bytes: 0,
+        base_w: 0,
+        base_h: 0,
+    };
+    let mut complete = false;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "version" => ver = v.trim().parse().unwrap_or(0),
+            "w" => m.w = v.trim().parse().unwrap_or(0),
+            "h" => m.h = v.trim().parse().unwrap_or(0),
+            "disp_w" => m.disp_w = v.trim().parse().unwrap_or(0),
+            "disp_h" => m.disp_h = v.trim().parse().unwrap_or(0),
+            "bytes" => m.bytes = v.trim().parse().unwrap_or(0),
+            "base_w" => m.base_w = v.trim().parse().unwrap_or(0),
+            "base_h" => m.base_h = v.trim().parse().unwrap_or(0),
+            "complete" => complete = v.trim() == "1",
+            _ => {}
+        }
+    }
+    if ver != VERSION || m.w == 0 || m.h == 0 || !complete {
+        return None;
+    }
+    Some(m)
+}
+
+/// 查找可用的完整缓存。源文件大小/mtime/方向变化都会 miss。
+pub fn lookup(path: &Path, orientation: u16) -> Option<Entry> {
+    let (_size, _mtime, key) = meta_now(path, orientation)?;
+    let dir = root()?.join(key);
+    let meta = read_meta(&dir)?;
+    if !dir.join("full").is_dir() {
+        return None;
+    }
+    let base = if meta.base_w > 0 && meta.base_h > 0 && dir.join("base.jpg").is_file() {
+        Some((meta.base_w, meta.base_h))
+    } else {
+        None
+    };
+    Some(Entry {
+        dir,
+        w: meta.w,
+        h: meta.h,
+        disp_w: if meta.disp_w > 0 { meta.disp_w } else { meta.w },
+        disp_h: if meta.disp_h > 0 { meta.disp_h } else { meta.h },
+        tile: TILE,
+        base,
+    })
+}
+
+/// 命中后刷新 last_used；失败无所谓。
+pub fn touch(entry: &Entry) {
+    let _ = fs::write(entry.dir.join("used"), now_secs().to_string());
+}
+
+fn write_jpeg(
+    factory: &IWICImagingFactory,
+    path: &Path,
+    w: u32,
+    h: u32,
+    bgra: &[u8],
+) -> Result<(), String> {
+    unsafe {
+        let bitmap = factory
+            .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, bgra)
+            .map_err(|e| e.to_string())?;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let stream = factory.CreateStream().map_err(|e| e.to_string())?;
+        stream
+            .InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0)
+            .map_err(|e| e.to_string())?;
+        let encoder = factory
+            .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+            .map_err(|e| e.to_string())?;
+        encoder
+            .Initialize(&stream, WICBitmapEncoderNoCache)
+            .map_err(|e| e.to_string())?;
+        let mut frame: Option<IWICBitmapFrameEncode> = None;
+        encoder
+            .CreateNewFrame(&mut frame, std::ptr::null_mut())
+            .map_err(|e| e.to_string())?;
+        let frame = frame.ok_or("no jpeg frame")?;
+        frame.Initialize(None).map_err(|e| e.to_string())?;
+        frame.SetSize(w, h).map_err(|e| e.to_string())?;
+        let mut fmt = GUID_WICPixelFormat32bppPBGRA;
+        frame.SetPixelFormat(&mut fmt).map_err(|e| e.to_string())?;
+        frame
+            .WriteSource(&bitmap, std::ptr::null())
+            .map_err(|e| e.to_string())?;
+        frame.Commit().map_err(|e| e.to_string())?;
+        encoder.Commit().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            total += dir_size(&e.path());
+        } else if let Ok(m) = e.metadata() {
+            total += m.len();
+        }
+    }
+    total
+}
+
+/// 从全分辨率像素切 tile 写盘。`tile_pixels(level,x,y,w,h)` 返回 BGRA。
+/// 缓存写入是临时目录 + 原子 rename，半途失败不会留下可用标记。
+pub fn build<F>(
+    factory: &IWICImagingFactory,
+    path: &Path,
+    orientation: u16,
+    w: u32,
+    h: u32,
+    gen: u64,
+    latest: &std::sync::atomic::AtomicU64,
+    base: Option<(&[u8], u32, u32)>,
+    mut tile_pixels: F,
+) -> bool
+where
+    F: FnMut(u32, u32, u32, u32) -> Option<Vec<u8>>,
+{
+    use std::sync::atomic::Ordering;
+    let Some(root) = root() else { return false };
+    let Some((_size, _mtime, key)) = meta_now(path, orientation) else {
+        return false;
+    };
+    let dest = root.join(&key);
+    if read_meta(&dest).is_some() {
+        return true;
+    }
+    let tmp = root.join(format!(".tmp-{}-{key}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    if fs::create_dir_all(tmp.join("full")).is_err() {
+        return false;
+    }
+    if let Some((px, bw, bh)) = base {
+        if write_jpeg(factory, &tmp.join("base.jpg"), bw, bh, px).is_err() {
+            let _ = fs::remove_dir_all(&tmp);
+            return false;
+        }
+    }
+    let nx = (w + TILE - 1) / TILE;
+    let ny = (h + TILE - 1) / TILE;
+    let mut ok = true;
+    'outer: for ty in 0..ny {
+        for tx in 0..nx {
+            if latest.load(Ordering::SeqCst) != gen {
+                ok = false;
+                break 'outer;
+            }
+            let x = tx * TILE;
+            let y = ty * TILE;
+            let tw = (w - x).min(TILE);
+            let th = (h - y).min(TILE);
+            let Some(px) = tile_pixels(x, y, tw, th) else {
+                ok = false;
+                break 'outer;
+            };
+            let file = tmp.join("full").join(format!("{tx}_{ty}.jpg"));
+            if write_jpeg(factory, &file, tw, th, &px).is_err() {
+                ok = false;
+                break 'outer;
+            }
+        }
+    }
+    if !ok {
+        let _ = fs::remove_dir_all(&tmp);
+        return false;
+    }
+    let bytes = dir_size(&tmp);
+    let (disp_w, disp_h) = if orientation >= 5 { (h, w) } else { (w, h) };
+    let (base_w, base_h) = base.map(|(_, bw, bh)| (bw, bh)).unwrap_or((0, 0));
+    let meta = format!(
+        "version={VERSION}\nw={w}\nh={h}\ndisp_w={disp_w}\ndisp_h={disp_h}\nbase_w={base_w}\nbase_h={base_h}\ntile={TILE}\nbytes={bytes}\ncomplete=1\n"
+    );
+    let meta_ok = fs::File::create(tmp.join("meta.txt"))
+        .and_then(|mut f| f.write_all(meta.as_bytes()))
+        .is_ok();
+    if !meta_ok {
+        let _ = fs::remove_dir_all(&tmp);
+        return false;
+    }
+    if dest.exists() {
+        let _ = fs::remove_dir_all(&dest);
+    }
+    if fs::rename(&tmp, &dest).is_err() {
+        let _ = fs::remove_dir_all(&tmp);
+        return false;
+    }
+    true
+}
+
+unsafe fn load_tile(
+    factory: &IWICImagingFactory,
+    file: &Path,
+    tw: u32,
+    th: u32,
+) -> Option<Vec<u8>> {
+    let wide: Vec<u16> = file
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let decoder: IWICBitmapDecoder = factory
+        .CreateDecoderFromFilename(
+            PCWSTR(wide.as_ptr()),
+            None,
+            windows::Win32::Foundation::GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand,
+        )
+        .ok()?;
+    let frame = decoder.GetFrame(0).ok()?;
+    let mut sw = 0u32;
+    let mut sh = 0u32;
+    frame.GetSize(&mut sw, &mut sh).ok()?;
+    if sw != tw || sh != th {
+        return None;
+    }
+    let converter = factory.CreateFormatConverter().ok()?;
+    converter
+        .Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            Default::default(),
+        )
+        .ok()?;
+    let stride = tw * 4;
+    let mut buf = vec![0u8; (stride * th) as usize];
+    let src: IWICBitmapSource = converter.cast().ok()?;
+    src.CopyPixels(std::ptr::null(), stride, &mut buf).ok()?;
+    Some(buf)
+}
+
+/// 读 fit 用的 base 图（已转正），返回 BGRA。
+pub fn load_base(
+    factory: &IWICImagingFactory,
+    entry: &Entry,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let (bw, bh) = entry.base?;
+    unsafe {
+        load_tile(factory, &entry.dir.join("base.jpg"), bw, bh)
+    }
+    .map(|buf| (buf, bw, bh))
+}
+
+/// 读一个源坐标 crop（未旋转），返回未旋转 BGRA。
+pub fn load_crop(
+    factory: &IWICImagingFactory,
+    entry: &Entry,
+    crop: CropRect,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if crop.w == 0
+        || crop.h == 0
+        || crop.x as u64 + crop.w as u64 > entry.w as u64
+        || crop.y as u64 + crop.h as u64 > entry.h as u64
+    {
+        return None;
+    }
+    let stride = crop.w * 4;
+    let mut out = vec![0u8; (stride * crop.h) as usize];
+    let tx0 = crop.x / entry.tile;
+    let ty0 = crop.y / entry.tile;
+    let tx1 = (crop.x + crop.w - 1) / entry.tile;
+    let ty1 = (crop.y + crop.h - 1) / entry.tile;
+    unsafe {
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let x = tx * entry.tile;
+                let y = ty * entry.tile;
+                let tw = (entry.w - x).min(entry.tile);
+                let th = (entry.h - y).min(entry.tile);
+                let file = entry.dir.join("full").join(format!("{tx}_{ty}.jpg"));
+                let tile = load_tile(factory, &file, tw, th)?;
+                let ix0 = crop.x.max(x);
+                let iy0 = crop.y.max(y);
+                let ix1 = (crop.x + crop.w).min(x + tw);
+                let iy1 = (crop.y + crop.h).min(y + th);
+                if ix1 <= ix0 || iy1 <= iy0 {
+                    continue;
+                }
+                let n = ((ix1 - ix0) * 4) as usize;
+                for row in iy0..iy1 {
+                    let so = (((row - y) * tw + (ix0 - x)) * 4) as usize;
+                    let do_ = (((row - crop.y) * crop.w + (ix0 - crop.x)) * 4) as usize;
+                    out[do_..do_ + n].copy_from_slice(&tile[so..so + n]);
+                }
+            }
+        }
+    }
+    Some((out, crop.w, crop.h))
+}
+
+/// 启动后台清理：7 天未用或总量超过 2GB 的旧缓存删掉。
+pub fn cleanup() {
+    let Some(root) = root() else { return };
+    let now = now_secs();
+    let mut entries: Vec<(u64, u64, PathBuf)> = Vec::new();
+    let Ok(rd) = fs::read_dir(&root) else { return };
+    for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".tmp-") {
+            if let Ok(m) = e.metadata() {
+                if let Ok(t) = m.modified() {
+                    if now.saturating_sub(t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(now)) > 86400 {
+                        let _ = fs::remove_dir_all(e.path());
+                    }
+                }
+            }
+            continue;
+        }
+        let dir = e.path();
+        let Some(meta) = read_meta(&dir) else {
+            let _ = fs::remove_dir_all(&dir);
+            continue;
+        };
+        let bytes = meta.bytes;
+        let used = fs::read_to_string(dir.join("used"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| {
+                fs::metadata(dir.join("meta.txt"))
+                    .ok()?
+                    .modified()
+                    .ok()?
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_secs())
+            })
+            .unwrap_or(0);
+        if now.saturating_sub(used) > MAX_AGE_SECS {
+            let _ = fs::remove_dir_all(&dir);
+            continue;
+        }
+        entries.push((used, bytes, dir));
+    }
+    let mut total: u64 = entries.iter().map(|(_, b, _)| *b).sum();
+    if total <= MAX_BYTES {
+        return;
+    }
+    entries.sort_by_key(|(used, _, _)| *used);
+    for (_, bytes, dir) in entries {
+        if total <= MAX_BYTES {
+            break;
+        }
+        let _ = fs::remove_dir_all(&dir);
+        total = total.saturating_sub(bytes);
+    }
+}
+
+/// 给启动线程用：COM 初始化后清理，不阻塞 UI。
+pub fn cleanup_thread() {
+    std::thread::Builder::new()
+        .name("tile-cache-clean".into())
+        .spawn(|| unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            cleanup();
+        })
+        .ok();
+}
+
+

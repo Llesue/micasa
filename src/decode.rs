@@ -86,6 +86,7 @@ pub enum Job {
         max_side: u32,
         page: u32,
     },
+    CacheDone { gen: u64 },
     Quit,
 }
 
@@ -103,11 +104,12 @@ impl Decoder {
         let latest_for_worker = latest.clone();
 
         let hwnd_raw = hwnd.0 as isize;
+        let job_tx_for_worker = job_tx.clone();
         std::thread::Builder::new()
             .name("wic-decode".into())
             .spawn(move || {
                 let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-                worker(hwnd, evt_tx, job_rx, latest_for_worker);
+                worker(hwnd, evt_tx, job_rx, latest_for_worker, job_tx_for_worker);
             })
             .expect("spawn decode thread");
 
@@ -162,11 +164,18 @@ impl Drop for Decoder {
     }
 }
 
-fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU64>) {
+fn worker(
+    hwnd: HWND,
+    tx: Sender<Event>,
+    rx: Receiver<Job>,
+    latest: Arc<AtomicU64>,
+    job_tx: Sender<Job>,
+) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 
+    let mut session: Option<Session> = None;
     let factory: IWICImagingFactory =
         match unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) } {
             Ok(f) => f,
@@ -180,6 +189,15 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
         };
 
     while let Ok(job) = rx.recv() {
+        if let Job::CacheDone { gen } = job {
+            if let Some(s) = session.as_mut() {
+                if s.full.as_ref().map(|f| f.gen) == Some(gen) {
+                    s.full = None;
+                    crate::log::line("tile cache full buffer released");
+                }
+            }
+            continue;
+        }
         let (path, gen, max_side, refine, page, crop) = match job {
             Job::Open {
                 path,
@@ -200,7 +218,7 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
                 max_side,
                 page,
             } => (path, gen, max_side, false, page, Some(crop)),
-            Job::Quit => break,
+            Job::CacheDone { .. } | Job::Quit => break,
         };
 
         if latest.load(Ordering::SeqCst) != gen {
@@ -208,7 +226,7 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
         }
 
         if crop.is_none() && !refine && page == 0 {
-            if let Some(p) = decode_preview(&factory, &path, gen) {
+            if let Some(p) = decode_preview(&factory, &mut session, &path, gen) {
                 if latest.load(Ordering::SeqCst) == gen {
                     let _ = tx.send(Event::Frame(p));
                     unsafe {
@@ -223,9 +241,25 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
             }
         }
 
-        match decode_one(&factory, &path, gen, max_side, refine, page, crop) {
+        match decode_one(&factory, &mut session, &latest, &job_tx, &path, gen, max_side, refine, page, crop) {
             Ok(mut frame) => {
                 if latest.load(Ordering::SeqCst) == gen {
+                    if crop.is_none()
+                        && !refine
+                        && !frame.preview
+                        && frame.anim.is_none()
+                        && (frame.disp_w as u64 * frame.disp_h as u64) >= 50_000_000
+                    {
+                        if let Some(s) = session.as_mut() {
+                            if s.progressive && s.base.is_none() {
+                                s.base = Some(BaseFrame {
+                                    data: Arc::new(frame.pixels.clone()),
+                                    w: frame.width,
+                                    h: frame.height,
+                                });
+                            }
+                        }
+                    }
                     frame.crop = crop;
                     let _ = tx.send(Event::Frame(frame));
                 }
@@ -239,6 +273,17 @@ fn worker(hwnd: HWND, tx: Sender<Event>, rx: Receiver<Job>, latest: Arc<AtomicU6
                     }
                 }
             }
+        }
+
+        // 先把刚解出的 crop 通知 UI，再切 tile；否则第一次 100% 会被
+        // 312 个 JPEG 编码拖到十几秒后才上屏。
+        unsafe {
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_FRAME_READY,
+                Default::default(),
+                Default::default(),
+            );
         }
 
         unsafe {
@@ -374,10 +419,75 @@ fn patch_component_ids(buf: &mut [u8]) -> bool {
 pub(crate) const RAW_NO_PREVIEW: &str = "RAW_NO_PREVIEW";
 
 /// 解码器的生命周期容器。内联字节流的缓冲必须和 stream 一起活着。
+#[derive(Clone)]
 pub(crate) struct Opened {
     pub decoder: IWICBitmapDecoder,
     _stream: Option<IWICStream>,
-    _data: Option<Vec<u8>>,
+    _data: Option<Arc<Vec<u8>>>,
+}
+
+/// 当前图片的 WIC 会话。progressive 的 fit 解码和后续全解共用同一 decoder，
+/// 实测 28740x8169 的图第二次全解从 11.3s 降到 7.0s。
+struct Session {
+    path: PathBuf,
+    size: u64,
+    mtime: u64,
+    progressive: bool,
+    opened: Opened,
+    full: Option<FullPixels>,
+    base: Option<BaseFrame>,
+}
+
+struct BaseFrame {
+    data: Arc<Vec<u8>>,
+    w: u32,
+    h: u32,
+}
+
+struct FullPixels {
+    path: PathBuf,
+    w: u32,
+    gen: u64,
+    cmyk: bool,
+    icc: Option<Vec<u8>>,
+    data: Arc<Vec<u8>>,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    let mtime = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some((m.len(), mtime))
+}
+
+fn ensure_session<'a>(
+    factory: &IWICImagingFactory,
+    session: &'a mut Option<Session>,
+    path: &std::path::Path,
+) -> std::result::Result<(Opened, bool), String> {
+    let (size, mtime) = file_stamp(path).ok_or_else(|| t("文件不存在或无法读取", "File not found or unreadable").to_string())?;
+    let reuse = session
+        .as_ref()
+        .map(|s| s.path == path && s.size == size && s.mtime == mtime)
+        .unwrap_or(false);
+    if !reuse {
+        let opened = open_decoder(factory, path)?;
+        *session = Some(Session {
+            path: path.to_path_buf(),
+            size,
+            mtime,
+            progressive: jpeg_is_progressive(path),
+            opened,
+            full: None,
+            base: None,
+        });
+    }
+    let s = session.as_ref().expect("session");
+    Ok((s.opened.clone(), s.progressive))
 }
 
 fn open_decoder_bytes(
@@ -396,7 +506,7 @@ fn open_decoder_bytes(
         Ok(Opened {
             decoder,
             _stream: Some(stream),
-            _data: Some(data),
+            _data: Some(Arc::new(data)),
         })
     }
 }
@@ -578,11 +688,16 @@ fn blur_preview(buf: &mut [u8], w: usize, h: usize, radius: i32) {
     }
 }
 
-fn decode_preview(factory: &IWICImagingFactory, path: &std::path::Path, gen: u64) -> Option<Frame> {
+fn decode_preview(
+    factory: &IWICImagingFactory,
+    session: &mut Option<Session>,
+    path: &std::path::Path,
+    gen: u64,
+) -> Option<Frame> {
     let rotate = crate::rotate::probe(path);
     let mut known: Option<(u32, u32, u16, u32)> = None;
     unsafe {
-        if let Ok(opened) = open_decoder(factory, path) {
+        if let Ok((opened, _)) = ensure_session(factory, session, path) {
             let decoder = &opened.decoder;
             if let Ok(frame) = decoder.GetFrame(0) {
                 let mut sw = 0u32;
@@ -828,8 +943,47 @@ fn frame_from_pixels(
     }
 }
 
+fn jpeg_is_progressive(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut head = vec![0u8; 2 * 1024 * 1024];
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let n = f.read(&mut head).unwrap_or(0);
+    let head = &head[..n];
+    if head.len() < 4 || head[0] != 0xFF || head[1] != 0xD8 {
+        return false;
+    }
+    let mut i = 2usize;
+    while i + 4 <= head.len() {
+        if head[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let m = head[i + 1];
+        if m == 0xD8 || m == 0x01 || (0xD0..=0xD7).contains(&m) {
+            i += 2;
+            continue;
+        }
+        if m == 0xDA || m == 0xD9 {
+            return false;
+        }
+        let len = u16::from_be_bytes([head[i + 2], head[i + 3]]) as usize;
+        if len < 2 || i + 2 + len > head.len() {
+            return false;
+        }
+        // SOF2/6/10/14 = progressive (Huffman / arithmetic)
+        if matches!(m, 0xC2 | 0xC6 | 0xCA | 0xCE) {
+            return true;
+        }
+        i += 2 + len;
+    }
+    false
+}
+
 fn decode_one(
     factory: &IWICImagingFactory,
+    session: &mut Option<Session>,
+    latest: &Arc<AtomicU64>,
+    job_tx: &Sender<Job>,
     path: &std::path::Path,
     gen: u64,
     max_side: u32,
@@ -979,7 +1133,7 @@ fn decode_one(
         crate::rotate::Support::Unknown
     };
 
-    let opened = match open_decoder(factory, path) {
+    let (opened, progressive) = match ensure_session(factory, session, path) {
         Ok(o) => o,
         Err(e) if crate::raw::is_raw(path) && e == RAW_NO_PREVIEW => {
             return Err(t("该 RAW 没有可用预览", "No embedded preview in this RAW").into());
@@ -1009,6 +1163,43 @@ fn decode_one(
             files::exif_orientation(path)
         };
         let (disp_w, disp_h) = if orientation >= 5 { (sh, sw) } else { (sw, sh) };
+
+        // 有 base 缓存时，第二次打开 fit 直接读小图，不再走 progressive 解码。
+        if crop.is_none()
+            && !refine
+            && page == 0
+            && progressive
+            && (sw as u64 * sh as u64) >= 50_000_000
+        {
+            if let Some(entry) = crate::tilecache::lookup(path, orientation) {
+                if let Some((pixels, bw, bh)) = crate::tilecache::load_base(factory, &entry) {
+                    let scale = (max_side as f64 / bw.max(bh) as f64).min(1.0);
+                    let tw2 = ((bw as f64 * scale).round() as u32).max(1);
+                    let th2 = ((bh as f64 * scale).round() as u32).max(1);
+                    if let Ok((out, ow, oh)) = scale_bgra(factory, &pixels, bw, bh, tw2, th2) {
+                        crate::tilecache::touch(&entry);
+                        crate::log::line(&format!(
+                            "tile cache base {}x{} -> {}x{}",
+                            bw, bh, ow, oh
+                        ));
+                        return Ok(frame_from_pixels(
+                            gen,
+                            refine,
+                            out,
+                            ow,
+                            oh,
+                            1,
+                            entry.disp_w,
+                            entry.disp_h,
+                            page,
+                            1,
+                            rotate,
+                            path,
+                        ));
+                    }
+                }
+            }
+        }
 
         // 把显示方向裁剪矩形映射回文件原始方向，WIC 只认原始方向。
         let src_crop = match crop {
@@ -1045,6 +1236,190 @@ fn decode_one(
         } else {
             None
         };
+
+        // 大 progressive JPEG：第一次 100% crop 时全解一次并切 tile；
+        // 后续 crop 直接读缓存。缓存只用于屏幕显示，打印仍走原图。
+        if is_jpeg
+            && progressive
+            && page == 0
+            && src_crop.is_some()
+            && (sw as u64 * sh as u64) >= 50_000_000
+            && (sw as u64 * sh as u64) <= 300_000_000
+        {
+            let c = src_crop.unwrap();
+            if let Some(full) = session.as_ref().and_then(|s| s.full.as_ref()) {
+                if full.gen == gen && full.path == path {
+                    let region = crop_region(&full.data, full.w, c.x, c.y, c.w, c.h);
+                    let crop_px = if full.cmyk {
+                        cmyk_to_bgra(full.icc.as_deref(), &region, c.w, c.h).ok()
+                    } else {
+                        Some(region)
+                    };
+                    if let Some(crop_px) = crop_px {
+                        if let Ok((out, ow, oh)) =
+                            scale_bgra(factory, &crop_px, c.w, c.h, tw, th)
+                        {
+                            crate::log::line(&format!(
+                                "full session crop {}x{} at {},{}",
+                                c.w, c.h, c.x, c.y
+                            ));
+                            return Ok(frame_from_pixels(
+                                gen,
+                                refine,
+                                out,
+                                ow,
+                                oh,
+                                orientation,
+                                sw,
+                                sh,
+                                page,
+                                page_count,
+                                rotate,
+                                path,
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(entry) = crate::tilecache::lookup(path, orientation) {
+                if let Some((buf, cw, ch)) = crate::tilecache::load_crop(factory, &entry, c) {
+                    if let Ok((out, ow, oh)) = scale_bgra(factory, &buf, cw, ch, tw, th) {
+                        crate::tilecache::touch(&entry);
+                        crate::log::line(&format!(
+                            "tile cache hit {}x{} -> {}x{} at {},{}",
+                            cw, ch, ow, oh, c.x, c.y
+                        ));
+                        return Ok(frame_from_pixels(
+                            gen,
+                            refine,
+                            out,
+                            ow,
+                            oh,
+                            orientation,
+                            sw,
+                            sh,
+                            page,
+                            page_count,
+                            rotate,
+                            path,
+                        ));
+                    }
+                }
+            }
+
+            if let Ok(t) = frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>() {
+                let fmt = if is_cmyk {
+                    GUID_WICPixelFormat32bppCMYK
+                } else {
+                    GUID_WICPixelFormat32bppPBGRA
+                };
+                let stride = sw * 4;
+                let mut full = vec![0u8; (stride * sh) as usize];
+                let full_ok = t
+                    .CopyPixels(
+                        std::ptr::null(),
+                        sw,
+                        sh,
+                        &fmt,
+                        windows::Win32::Graphics::Imaging::WICBitmapTransformRotate0,
+                        stride,
+                        &mut full,
+                    )
+                    .is_ok();
+                if full_ok {
+                    let region = crop_region(&full, sw, c.x, c.y, c.w, c.h);
+                    let crop_px = if is_cmyk {
+                        cmyk_to_bgra(icc.as_deref(), &region, c.w, c.h).ok()
+                    } else {
+                        Some(region)
+                    };
+                    if let Some(crop_px) = crop_px {
+                        if let Ok((out, ow, oh)) = scale_bgra(factory, &crop_px, c.w, c.h, tw, th) {
+                            // 全图留在内存里供后续 crop 直接切片；tile 编码
+                            // 放到独立线程，解码线程继续响应平移。
+                            let full = Arc::new(full);
+                            if let Some(sess) = session.as_mut() {
+                                sess.full = Some(FullPixels {
+                                    path: path.to_path_buf(),
+                                    w: sw,
+                                    gen,
+                                    cmyk: is_cmyk,
+                                    icc: icc.clone(),
+                                    data: full.clone(),
+                                });
+                            }
+                            let path_build = path.to_path_buf();
+                            let icc_build = icc.clone();
+                            let latest_build = latest.clone();
+                            let job_tx_build = job_tx.clone();
+                            let full_build = full.clone();
+                            let base_build = session
+                                .as_ref()
+                                .and_then(|s| s.base.as_ref())
+                                .map(|b| (b.data.clone(), b.w, b.h));
+                            std::thread::Builder::new()
+                                .name("tile-cache-build".into())
+                                .spawn(move || {
+                                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                                    let factory = CoCreateInstance(
+                                        &CLSID_WICImagingFactory,
+                                        None,
+                                        CLSCTX_INPROC_SERVER,
+                                    );
+                                    let Ok(factory) = factory else {
+                                        let _ = job_tx_build.send(Job::CacheDone { gen });
+                                        return;
+                                    };
+                                    let t = std::time::Instant::now();
+                                    let ok = crate::tilecache::build(
+                                        &factory,
+                                        &path_build,
+                                        orientation,
+                                        sw,
+                                        sh,
+                                        gen,
+                                        &latest_build,
+                                        base_build
+                                            .as_ref()
+                                            .map(|(a, bw, bh)| (a.as_slice(), *bw, *bh)),
+                                        |x, y, cw, ch| {
+                                            let region =
+                                                crop_region(&full_build, sw, x, y, cw, ch);
+                                            if is_cmyk {
+                                                cmyk_to_bgra(icc_build.as_deref(), &region, cw, ch)
+                                                    .ok()
+                                            } else {
+                                                Some(region)
+                                            }
+                                        },
+                                    );
+                                    crate::log::line(&format!(
+                                        "tile cache build ok={} in {:?}",
+                                        ok,
+                                        t.elapsed()
+                                    ));
+                                    let _ = job_tx_build.send(Job::CacheDone { gen });
+                                })
+                                .ok();
+                            return Ok(frame_from_pixels(
+                                gen,
+                                refine,
+                                out,
+                                ow,
+                                oh,
+                                orientation,
+                                sw,
+                                sh,
+                                page,
+                                page_count,
+                                rotate,
+                                path,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
 
         // 动画 WebP：WIC 已经能逐帧取，自己缓存并按 ANMF duration 播放，
         // 不引入 libwebp。只有首帧（page 0）触发一次性加载。
@@ -1499,7 +1874,10 @@ pub fn decode_for_print(
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("{}: {e}", t("WIC 初始化失败", "WIC init failed")))?;
-        decode_one(&factory, path, 0, max_side, true, page, None)
+        let mut session = None;
+        let latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (job_tx, _job_rx) = channel();
+        decode_one(&factory, &mut session, &latest, &job_tx, path, 0, max_side, true, page, None)
     }
 }
 
@@ -1617,6 +1995,16 @@ fn decode_webp_anim(
     }
 }
 
+fn crop_region(src: &[u8], sw: u32, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for row in 0..h {
+        let so = (((y + row) * sw + x) * 4) as usize;
+        let do_ = (row * w * 4) as usize;
+        out[do_..do_ + (w * 4) as usize].copy_from_slice(&src[so..so + (w * 4) as usize]);
+    }
+    out
+}
+
 fn scale_bgra(
     factory: &IWICImagingFactory,
     buf: &[u8],
@@ -1684,11 +2072,13 @@ pub(crate) fn cmyk_to_bgra(
     let t1 = std::time::Instant::now();
     let mut out = vec![0u8; raw.len()];
     tr.transform_pixels(raw, &mut out);
-    crate::log::line(&format!(
-        "lcms profile={:?} transform={:?}",
-        t1 - t0,
-        t1.elapsed()
-    ));
+    if std::env::var_os("MICASA_LCMS_LOG").is_some() {
+        crate::log::line(&format!(
+            "lcms profile={:?} transform={:?}",
+            t1 - t0,
+            t1.elapsed()
+        ));
+    }
     // lcms 输出的 alpha 未定义，统一置为不透明
     for px in out.chunks_exact_mut(4) {
         px[3] = 255;
