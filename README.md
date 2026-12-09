@@ -24,7 +24,7 @@
 
 | 软件 | 定位 | 体积量级 | 便携 | 开源 | 现代格式 | RAW | 360° 全景 | 超大图 tile 缓存 |
 |---|---|---|---|---|---|---|---|---|
-| **Micasa** | 极简全屏、打开就看 | **约 1.2 MB** | ✅ | ✅ MIT | WIC 系统扩展 | 仅内嵌预览 | ✅ | ✅ |
+| **Micasa** | 极简全屏、打开就看 | **约 1.2 MB** | ✅ | ✅ MIT | WIC（需扩展） | 仅内嵌预览 | ✅ | ✅ |
 | Picasa Photo Viewer | 直接对标：极简看图（已停止更新） | 小（提取版） | ✅ 提取版 | ❌ | 旧格式 | 有限 | — | — |
 | void Image Viewer | Everything 作者出品，轻量快速 | 约 0.4 MB | ✅ | ✅ MIT | WebP / GIF | —（原版） | — | — |
 | ImageGlass | 现代通用看图工具 | 几十 MB | ✅ | ✅ GPL | WIC / 插件 | 插件/扩展 | — | — |
@@ -32,6 +32,8 @@
 | XnView MP | 格式覆盖很全 | 几十 MB | ✅ | ❌ | 内置 / 插件 | 完整 | — | — |
 | JPEGView | 极简小工具 | 约 1 MB | ✅ | ✅ GPL | 基础格式 | — | — | — |
 | Windows 照片 | 系统默认查看器 | 系统内置 | ❌ | ❌ | 系统扩展 | 有限 | — | — |
+
+> “WIC（需扩展）”表示使用 Windows 自带或 Microsoft Store 解码器，不是 Micasa 内置。JPEG / PNG / GIF / APNG / TIFF / BMP 等使用系统自带能力；WebP / HEIC / AVIF 需要安装对应扩展，未安装时 Micasa 会提示并给出商店入口。
 
 Picasa Photo Viewer 已于 2016 年停止更新；这里比较的是可独立运行的提取版。Micasa 基本沿用了它的“双击就看、几乎没有界面”的思路，同时补上现代格式、CMYK/ICC 颜色、全景和大图 tile 缓存。
 

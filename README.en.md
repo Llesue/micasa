@@ -24,7 +24,7 @@ This is a positioning comparison, not a complete specification sheet. Sizes and 
 
 | Software | Positioning | Size class | Portable | Open source | Modern formats | RAW | 360° panorama | Huge-image tile cache |
 |---|---|---|---|---|---|---|---|---|
-| **Micasa** | Minimal full-screen, open and view | **About 1.2 MB** | ✅ | ✅ MIT | WIC system extensions | Embedded preview only | ✅ | ✅ |
+| **Micasa** | Minimal full-screen, open and view | **About 1.2 MB** | ✅ | ✅ MIT | WIC (extension required) | Embedded preview only | ✅ | ✅ |
 | Picasa Photo Viewer | The direct inspiration: minimal viewing (discontinued) | Small (extracted build) | ✅ extracted | ❌ | Legacy formats | Limited | — | — |
 | void Image Viewer | By the Everything author; lightweight and fast | About 0.4 MB | ✅ | ✅ MIT | WebP / GIF | — (original) | — | — |
 | ImageGlass | Modern general-purpose viewer | Tens of MB | ✅ | ✅ GPL | WIC / plugins | Plugins/extensions | — | — |
@@ -32,6 +32,8 @@ This is a positioning comparison, not a complete specification sheet. Sizes and 
 | XnView MP | Broad format coverage | Tens of MB | ✅ | ❌ | Built-in / plugins | Full | — | — |
 | JPEGView | Tiny minimal viewer | About 1 MB | ✅ | ✅ GPL | Basic formats | — | — | — |
 | Windows Photos | Built-in system viewer | Part of Windows | ❌ | ❌ | System extensions | Limited | — | — |
+
+> “WIC (extension required)” means Windows built-in or Microsoft Store codecs, not codecs bundled with Micasa. JPEG / PNG / GIF / APNG / TIFF / BMP use built-in Windows support; WebP / HEIC / AVIF need their extensions, and Micasa offers a Store prompt when one is missing.
 
 Picasa Photo Viewer was discontinued in 2016; this row refers to the standalone extracted build. Micasa follows its “double-click and view, almost no interface” idea, while adding modern formats, CMYK/ICC colour, panorama viewing and a huge-image tile cache.
 
