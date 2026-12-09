@@ -1,4 +1,4 @@
-# Micasa 0.1.2 beta.5
+# Micasa 0.1.2 beta.6
 
 0.1.1 以来的反馈修正，仍是测试版；验收通过后发布正式版。
 
@@ -8,6 +8,7 @@
 - **超大 TIFF tile 缓存**：319MB / 119MP CMYK LZW TIFF 首次 100% 全解后切块约 7.2s，缓存 14.7MB；第二次打开 fit 读 base，100% crop 直接命中 tile。
 - **alpha tile**：静态 PNG / RGBA TIFF 使用无损 PNG tile，保留透明通道；不透明图继续用 JPEG tile。缓存升到 v2。
 - **自适应阈值**：`settings.ini` 记录 `cache_trigger_ms` 和按格式学习的 `cache_ms_mp_*`；慢机器自动缓存更小的图，快机器不为快速 PNG 浪费磁盘。
+- **负载感知**：CPU >65% 或可用内存不足时推迟建缓存，不采样；切块线程用低于普通优先级。采样至少 2 个后才拒绝 3× 离群值，变化小于 12% 不写回，避免阈值抖动。
 - 当前图的 WIC decoder 会话复用；fit 后的全解少一次重新打开/扫描。
 - 首次切块期间全图暂留内存，短幅平移直接切片；切完释放。
 - 第二次打开 fit 直接读 base.jpg，不再走 progressive 解码。

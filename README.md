@@ -129,7 +129,7 @@ micasa.exe "D:\Photos\example.jpg"
 | 背景亮度 / 透明度 | 滑块调节；只影响亚克力和图片模糊 |
 | 背景叠加色 | 无 / 红 / 橙 / 黄 / 绿 / 青 / 蓝 / 紫 / 粉；自定义打开弹出式 HSV 取色对话框，可取消或应用 |
 | 默认浏览格式 | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / RAW 预览；WebP 动画 / HEIC / AVIF 需要系统扩展，RAW 默认关闭 |
-| 大图缓存 | 自动；`settings.ini` 的 `cache_auto` / `cache_trigger_ms` / `cache_ms_mp_*` 会按实测耗时学习。`cache_trigger_ms=0` 表示满足像素下限就缓存 |
+| 大图缓存 | 自动；`settings.ini` 的 `cache_auto` / `cache_trigger_ms` / `cache_ms_mp_*` 会按实测耗时学习。`cache_trigger_ms=0` 表示满足像素下限就缓存。CPU >65% 或内存不足时推迟建缓存 |
 | 工具栏自动隐藏 | 1 秒 / 2.5 秒 / 5 秒 / 从不 |
 | 滚轮行为 | 缩放 / 翻页 |
 | 首尾循环 | 开 / 关 |

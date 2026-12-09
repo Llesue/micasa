@@ -129,7 +129,7 @@ Click the three-dot menu in the top-right: **Settings / Keyboard shortcuts / Lan
 | Background brightness / opacity | Sliders; affect Acrylic and image blur only |
 | Background tint | None / red / orange / yellow / green / cyan / blue / purple / pink; Custom opens a modal HSV picker with Cancel and Apply |
 | Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / RAW preview; WebP animation / HEIC / AVIF need system extensions; RAW is off by default |
-| Large-image cache | Automatic; `settings.ini` learns `cache_auto` / `cache_trigger_ms` / `cache_ms_mp_*` from measured decode time. `cache_trigger_ms=0` caches anything above the pixel floor |
+| Large-image cache | Automatic; `settings.ini` learns `cache_auto` / `cache_trigger_ms` / `cache_ms_mp_*` from measured decode time. `cache_trigger_ms=0` caches anything above the pixel floor. Cache building is deferred above 65% CPU or when memory is low |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
 | Wheel action | Zoom / paging |
 | Wrap navigation | On / off |

@@ -55,6 +55,54 @@ impl CachePolicy {
     }
 }
 
+fn available_physical() -> u64 {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    unsafe {
+        let mut m = MEMORYSTATUSEX::default();
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut m).is_ok() {
+            m.ullAvailPhys
+        } else {
+            u64::MAX
+        }
+    }
+}
+
+fn cpu_busy_percent() -> Option<f32> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetSystemTimes;
+    fn val(ft: FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
+    }
+    unsafe {
+        let mut idle1 = FILETIME::default();
+        let mut kernel1 = FILETIME::default();
+        let mut user1 = FILETIME::default();
+        GetSystemTimes(Some(&mut idle1), Some(&mut kernel1), Some(&mut user1)).ok()?;
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let mut idle2 = FILETIME::default();
+        let mut kernel2 = FILETIME::default();
+        let mut user2 = FILETIME::default();
+        GetSystemTimes(Some(&mut idle2), Some(&mut kernel2), Some(&mut user2)).ok()?;
+        let idle = val(idle2).saturating_sub(val(idle1));
+        let kernel = val(kernel2).saturating_sub(val(kernel1));
+        let user = val(user2).saturating_sub(val(user1));
+        let total = kernel + user;
+        if total == 0 {
+            None
+        } else {
+            Some((1.0 - idle as f32 / total as f32).clamp(0.0, 1.0) * 100.0)
+        }
+    }
+}
+
+/// 采样/建缓存前看负载：CPU 过高或可用内存不足就先不建，避免和重任务互相拖慢。
+fn cache_load_ok(min_free_bytes: u64) -> bool {
+    let busy = cpu_busy_percent().unwrap_or(0.0);
+    let free = available_physical();
+    busy <= 65.0 && free >= min_free_bytes
+}
+
 pub fn cache_class(path: &std::path::Path) -> u8 {
     let ext = path
         .extension()
@@ -353,7 +401,7 @@ fn worker(
                     frame.crop = crop;
                     let pixels = frame.disp_w as u64 * frame.disp_h as u64;
                     let _ = tx.send(Event::Frame(frame));
-                    if sample_ok && pixels >= 1_000_000 {
+                    if sample_ok && pixels >= 1_000_000 && cache_load_ok(256 * 1024 * 1024) {
                         let _ = tx.send(Event::CacheSample {
                             class: cache_class(&path),
                             elapsed_ms: t_job.elapsed().as_millis().min(u32::MAX as u128) as u32,
@@ -1360,11 +1408,7 @@ fn decode_one(
         // 后续 crop 直接读缓存。缓存只用于屏幕显示，打印仍走原图。
         let cache_pixels = sw as u64 * sh as u64;
         let cache_class = cache_class(path);
-        if cacheable
-            && page == 0
-            && src_crop.is_some()
-            && cache_policy.should_cache(cache_class, cache_pixels)
-        {
+        if cacheable && page == 0 && src_crop.is_some() {
             let c = src_crop.unwrap();
             if let Some(full) = session.as_ref().and_then(|s| s.full.as_ref()) {
                 if full.gen == gen && full.path == path {
@@ -1426,7 +1470,17 @@ fn decode_one(
                 }
             }
 
-            {
+            let cache_due = cache_policy.should_cache(cache_class, cache_pixels);
+            let cache_mem = cache_pixels
+                .saturating_mul(4)
+                .saturating_add(768 * 1024 * 1024);
+            let cache_load = cache_due && cache_load_ok(cache_mem);
+            if !cache_due {
+                crate::log::line("tile cache deferred: estimate below threshold");
+            } else if !cache_load {
+                crate::log::line("tile cache deferred: system busy or low memory");
+            }
+            if cache_load {
                 let fmt = if is_cmyk {
                     GUID_WICPixelFormat32bppCMYK
                 } else {
@@ -1508,6 +1562,11 @@ fn decode_one(
                                 .name("tile-cache-build".into())
                                 .spawn(move || {
                                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                                    // 切块是纯后台工作：低于普通优先级，别和用户交互抢 CPU。
+                                    let _ = windows::Win32::System::Threading::SetThreadPriority(
+                                        windows::Win32::System::Threading::GetCurrentThread(),
+                                        windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                                    );
                                     let factory = CoCreateInstance(
                                         &CLSID_WICImagingFactory,
                                         None,

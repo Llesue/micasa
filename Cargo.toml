@@ -1,6 +1,6 @@
 [package]
 name = "micasa"
-version = "0.1.2-beta.5"
+version = "0.1.2-beta.6"
 edition = "2021"
 description = "Minimal Windows photo viewer"
 license = "MIT"
@@ -32,6 +32,7 @@ windows = { version = "0.101", features = [
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Variant",

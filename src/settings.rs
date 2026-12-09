@@ -134,6 +134,7 @@ pub struct Settings {
     pub cache_auto: bool,
     pub cache_trigger_ms: u32,
     pub cache_ms_per_mp: [f32; 4],
+    pub cache_samples: [u32; 4],
 }
 
 impl Default for Settings {
@@ -158,6 +159,7 @@ impl Default for Settings {
             cache_auto: true,
             cache_trigger_ms: 500,
             cache_ms_per_mp: [8.0, 20.0, 3.0, 4.0],
+            cache_samples: [0; 4],
         }
     }
 }
@@ -246,6 +248,18 @@ impl Settings {
                 }
                 "cache_ms_mp_other" => {
                     s.cache_ms_per_mp[3] = value.parse::<f32>().unwrap_or(4.0).clamp(0.05, 1000.0);
+                }
+                "cache_samples_progressive" => {
+                    s.cache_samples[0] = value.parse().unwrap_or(0);
+                }
+                "cache_samples_tiff" => {
+                    s.cache_samples[1] = value.parse().unwrap_or(0);
+                }
+                "cache_samples_png" => {
+                    s.cache_samples[2] = value.parse().unwrap_or(0);
+                }
+                "cache_samples_other" => {
+                    s.cache_samples[3] = value.parse().unwrap_or(0);
                 }
                 "formats" => {
                     s.formats = [false; FORMAT_GROUPS.len()];
@@ -431,7 +445,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=11\n");
+        let mut out = String::from("# micasa settings\nversion=12\n");
         out.push_str(&format!("lang={}\n", match self.lang {
             crate::i18n::Lang::Zh => "zh",
             crate::i18n::Lang::En => "en",
@@ -504,6 +518,10 @@ impl Settings {
         out.push_str(&format!("cache_ms_mp_tiff={:.4}\n", self.cache_ms_per_mp[1]));
         out.push_str(&format!("cache_ms_mp_png={:.4}\n", self.cache_ms_per_mp[2]));
         out.push_str(&format!("cache_ms_mp_other={:.4}\n", self.cache_ms_per_mp[3]));
+        out.push_str(&format!("cache_samples_progressive={}\n", self.cache_samples[0]));
+        out.push_str(&format!("cache_samples_tiff={}\n", self.cache_samples[1]));
+        out.push_str(&format!("cache_samples_png={}\n", self.cache_samples[2]));
+        out.push_str(&format!("cache_samples_other={}\n", self.cache_samples[3]));
         if let Err(e) = std::fs::write(&path, out) {
             crate::log::line(&format!("settings save failed: {e}"));
         }
@@ -520,15 +538,38 @@ impl Settings {
     }
 
     /// 用实际 crop 耗时校准这台机器的每百万像素成本；钳制避免异常样本。
-    pub fn observe_cache_sample(&mut self, class: u8, elapsed_ms: u32, pixels: u64) {
+    pub fn observe_cache_sample(&mut self, class: u8, elapsed_ms: u32, pixels: u64) -> bool {
         if pixels < 1_000_000 {
-            return;
+            return false;
         }
         let per_mp = (elapsed_ms as f32 / (pixels as f32 / 1_000_000.0)).clamp(0.05, 1000.0);
         let Some(v) = self.cache_ms_per_mp.get_mut(class as usize) else {
-            return;
+            return false;
         };
-        *v = *v * 0.7 + per_mp * 0.3;
+        let Some(count) = self.cache_samples.get_mut(class as usize) else {
+            return false;
+        };
+        // 至少两个样本后才开始拒绝离群值；重任务/杀毒扫描的异常样本不污染基线。
+        if *count >= 2 && (per_mp > *v * 3.0 || per_mp < *v / 3.0) {
+            *count = count.saturating_add(1);
+            return false;
+        }
+        let new = if *count == 0 {
+            per_mp
+        } else {
+            *v * 0.72 + per_mp * 0.28
+        };
+        let rel = if *v > 0.0 {
+            (new - *v).abs() / *v
+        } else {
+            1.0
+        };
+        let changed = *count == 0 || rel >= 0.12;
+        if changed {
+            *v = new;
+        }
+        *count = count.saturating_add(1);
+        changed
     }
 
     /// 未知扩展名一律不放行；当前打开的文件由 files::siblings 单独兜底。

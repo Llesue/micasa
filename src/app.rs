@@ -5669,11 +5669,14 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                             elapsed_ms,
                             pixels,
                         } => {
-                            app.settings.observe_cache_sample(class, elapsed_ms, pixels);
-                            app.decoder.set_cache_policy(app.settings.cache_policy());
+                            let changed =
+                                app.settings.observe_cache_sample(class, elapsed_ms, pixels);
                             app.settings.save();
+                            if changed {
+                                app.decoder.set_cache_policy(app.settings.cache_policy());
+                            }
                             crate::log::line(&format!(
-                                "cache sample class={class} {}ms {}mp",
+                                "cache sample class={class} {}ms {}mp changed={changed}",
                                 elapsed_ms,
                                 pixels / 1_000_000
                             ));
