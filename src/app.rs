@@ -80,6 +80,7 @@ const NAV_INTERVAL_START: f32 = 0.22;
 const NAV_INTERVAL_END: f32 = 0.045;
 // 长按期间最多等这么久让当前图的主帧上屏；超时则继续，避免坏图卡死。
 const NAV_WAIT_TIMEOUT: Duration = Duration::from_millis(300);
+const NAV_WAIT_HARD_TIMEOUT: Duration = Duration::from_secs(15);
 const NAV_TRANSITION_BASE: f32 = 0.18;
 const NAV_TRANSITION_PREVIEW: f32 = 0.22;
 const NAV_TRANSITION_MIN: f32 = 0.05;
@@ -1631,7 +1632,7 @@ impl App {
                         None
                     } else {
                         let buf = hist_pixels(&hist);
-                        self.renderer.upload(256, 96, &buf).ok()
+                        self.renderer.upload(256, 171, &buf).ok()
                     }
                 } else {
                     None
@@ -2143,9 +2144,16 @@ impl App {
             return;
         }
         // 上一张的主帧还没上屏时先不切，否则每次都会把解码中的 gen 作废，
-        // 解码器永远追不上，画面就会停住。超时后放行，避免坏图卡死。
+        // 解码器永远追不上，画面就会停住。解码线程正在处理当前 gen 时
+        // 必须继续等（大图可能好几秒）；只有解码器空闲超时或硬超时才放行。
         if h.awaiting_frame {
-            if now.duration_since(h.wait_since) < NAV_WAIT_TIMEOUT {
+            let waited = now.duration_since(h.wait_since);
+            if self.decoder.is_busy_for(self.gen) {
+                if waited < NAV_WAIT_HARD_TIMEOUT {
+                    return;
+                }
+                log::line("nav hold decoder hard timeout");
+            } else if waited < NAV_WAIT_TIMEOUT {
                 return;
             }
             log::line("nav hold frame timeout");
@@ -2389,7 +2397,7 @@ impl App {
             return;
         }
         let buf = hist_pixels(&frame.hist);
-        if let Ok(b) = self.renderer.upload(256, 96, &buf) {
+        if let Ok(b) = self.renderer.upload(256, 171, &buf) {
             self.hist_bmp = Some(b);
         }
     }
@@ -3725,7 +3733,8 @@ impl App {
         self.details_copy_hit = Some(copy);
 
         self.ensure_hist();
-        let chart = rect(px + pad, 132.0 * d, pw - pad * 2.0, 84.0 * d);
+        let chart_w = pw - pad * 2.0;
+        let chart = rect(px + pad, 132.0 * d, chart_w, chart_w * 2.0 / 3.0);
         self.renderer
             .fill_round(chart, 6.0 * d, Color::rgba(10, 10, 12, 0.75));
         self.renderer
@@ -3760,7 +3769,7 @@ impl App {
         }
 
         // 滚动区
-        let top = 226.0 * d;
+        let top = chart.bottom + 8.0 * d;
         let view_h = (ch - top - 8.0 * d).max(1.0);
         let mut total = 0.0;
         if let Some(details) = &self.details {
@@ -5478,8 +5487,8 @@ fn hist_pixels(hist: &[u32]) -> Vec<u8> {
         max = max.max(*v);
     }
     let mut heights = [0f32; 3];
-    let mut buf = vec![0u8; 256 * 96 * 4];
-    for y in 0..96 {
+    let mut buf = vec![0u8; 256 * 171 * 4];
+    for y in 0..171 {
         for x in 0..256 {
             let i = (y * 256 + x) * 4;
             buf[i] = 28;
@@ -5496,15 +5505,15 @@ fn hist_pixels(hist: &[u32]) -> Vec<u8> {
     for x in 0..256 {
         for c in 0..3 {
             let v = hist[c * 256 + x] as f32 / max as f32;
-            heights[c] = v.sqrt() * 94.0;
+            heights[c] = v.sqrt() * 169.0;
         }
-        for y in 0..96 {
+        for y in 0..171 {
             let mut br = 0.0f32;
             let mut bg = 0.0f32;
             let mut bb = 0.0f32;
             for c in 0..3 {
                 let h = heights[c];
-                if h > 0.0 && y as f32 >= 94.0 - h {
+                if h > 0.0 && y as f32 >= 169.0 - h {
                     br += colors[c].0 * 0.45;
                     bg += colors[c].1 * 0.45;
                     bb += colors[c].2 * 0.45;

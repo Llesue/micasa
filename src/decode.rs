@@ -189,6 +189,7 @@ pub enum Job {
 pub struct Decoder {
     tx: Sender<Job>,
     latest: Arc<AtomicU64>,
+    busy: Arc<AtomicU64>,
     policy: Arc<RwLock<CachePolicy>>,
     pub events: Receiver<Event>,
 }
@@ -203,6 +204,8 @@ impl Decoder {
         let (evt_tx, evt_rx) = channel::<Event>();
         let latest = Arc::new(AtomicU64::new(0));
         let latest_for_worker = latest.clone();
+        let busy = Arc::new(AtomicU64::new(0));
+        let busy_for_worker = busy.clone();
         let policy = Arc::new(RwLock::new(policy));
         let policy_for_worker = policy.clone();
 
@@ -219,6 +222,7 @@ impl Decoder {
                     latest_for_worker,
                     job_tx_for_worker,
                     policy_for_worker,
+                    busy_for_worker,
                 );
             })
             .expect("spawn decode thread");
@@ -226,6 +230,7 @@ impl Decoder {
         Self {
             tx: job_tx,
             latest,
+            busy,
             policy,
             events: evt_rx,
         }
@@ -273,6 +278,10 @@ impl Decoder {
     pub fn is_latest(&self, gen: u64) -> bool {
         self.latest.load(Ordering::SeqCst) == gen
     }
+
+    pub fn is_busy_for(&self, gen: u64) -> bool {
+        self.busy.load(Ordering::SeqCst) == gen
+    }
 }
 
 impl Drop for Decoder {
@@ -288,6 +297,7 @@ fn worker(
     latest: Arc<AtomicU64>,
     job_tx: Sender<Job>,
     policy: Arc<RwLock<CachePolicy>>,
+    busy: Arc<AtomicU64>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -342,6 +352,7 @@ fn worker(
         if latest.load(Ordering::SeqCst) != gen {
             continue;
         }
+        busy.store(gen, Ordering::SeqCst);
 
         if crop.is_none() && !refine && page == 0 {
             if let Some(p) = decode_preview(&factory, &mut session, &path, gen) {
@@ -440,6 +451,7 @@ fn worker(
                 Default::default(),
             );
         }
+        busy.store(0, Ordering::SeqCst);
     }
 }
 
@@ -1605,6 +1617,9 @@ fn decode_one(
                                         ok,
                                         t.elapsed()
                                     ));
+                                    if ok {
+                                        crate::tilecache::cleanup();
+                                    }
                                     let _ = job_tx_build.send(Job::CacheDone { gen });
                                 })
                                 .ok();
