@@ -1632,7 +1632,7 @@ impl App {
                         None
                     } else {
                         let buf = hist_pixels(&hist);
-                        self.renderer.upload(256, 171, &buf).ok()
+                        self.renderer.upload(256, 128, &buf).ok()
                     }
                 } else {
                     None
@@ -2397,7 +2397,7 @@ impl App {
             return;
         }
         let buf = hist_pixels(&frame.hist);
-        if let Ok(b) = self.renderer.upload(256, 171, &buf) {
+        if let Ok(b) = self.renderer.upload(256, 128, &buf) {
             self.hist_bmp = Some(b);
         }
     }
@@ -3705,7 +3705,7 @@ impl App {
 
         self.ensure_hist();
         let chart_w = pw - pad * 2.0;
-        let chart = rect(px + pad, 104.0 * d, chart_w, chart_w * 2.0 / 3.0);
+        let chart = rect(px + pad, 104.0 * d, chart_w, chart_w * 0.5);
         self.renderer
             .fill_round(chart, 6.0 * d, Color::rgba(10, 10, 12, 0.75));
         self.renderer
@@ -5488,8 +5488,8 @@ fn hist_pixels(hist: &[u32]) -> Vec<u8> {
         max = max.max(*v);
     }
     let mut heights = [0f32; 3];
-    let mut buf = vec![0u8; 256 * 171 * 4];
-    for y in 0..171 {
+    let mut buf = vec![0u8; 256 * 128 * 4];
+    for y in 0..128 {
         for x in 0..256 {
             let i = (y * 256 + x) * 4;
             buf[i] = 28;
@@ -5506,15 +5506,15 @@ fn hist_pixels(hist: &[u32]) -> Vec<u8> {
     for x in 0..256 {
         for c in 0..3 {
             let v = hist[c * 256 + x] as f32 / max as f32;
-            heights[c] = v.sqrt() * 169.0;
+            heights[c] = v.sqrt() * 126.0;
         }
-        for y in 0..171 {
+        for y in 0..128 {
             let mut br = 0.0f32;
             let mut bg = 0.0f32;
             let mut bb = 0.0f32;
             for c in 0..3 {
                 let h = heights[c];
-                if h > 0.0 && y as f32 >= 169.0 - h {
+                if h > 0.0 && y as f32 >= 126.0 - h {
                     br += colors[c].0 * 0.45;
                     bg += colors[c].1 * 0.45;
                     bb += colors[c].2 * 0.45;
