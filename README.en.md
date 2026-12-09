@@ -25,11 +25,14 @@ This is a positioning comparison, not a complete specification sheet. Sizes and 
 | Software | Positioning | Size class | Portable | Open source | Modern formats | RAW | 360° panorama | Huge-image tile cache |
 |---|---|---|---|---|---|---|---|---|
 | **Micasa** | Minimal full-screen, open and view | **About 1.2 MB** | ✅ | ✅ MIT | WIC system extensions | Embedded preview only | ✅ | ✅ |
+| Picasa Photo Viewer | The direct inspiration: minimal viewing (discontinued) | Small (extracted build) | ✅ extracted | ❌ | Legacy formats | Limited | — | — |
 | ImageGlass | Modern general-purpose viewer | Tens of MB | ✅ | ✅ GPL | WIC / plugins | Plugins/extensions | — | — |
 | IrfanView | Classic utility viewer | A few MB + plugins | ✅ | ❌ | Plugins | Plugins | — | — |
 | XnView MP | Broad format coverage | Tens of MB | ✅ | ❌ | Built-in / plugins | Full | — | — |
 | JPEGView | Tiny minimal viewer | About 1 MB | ✅ | ✅ GPL | Basic formats | — | — | — |
 | Windows Photos | Built-in system viewer | Part of Windows | ❌ | ❌ | System extensions | Limited | — | — |
+
+Picasa Photo Viewer was discontinued in 2016; this row refers to the standalone extracted build. Micasa follows its “double-click and view, almost no interface” idea, while adding modern formats, CMYK/ICC colour, panorama viewing and a huge-image tile cache.
 
 Micasa is not trying to cover every professional format. It focuses on: **one exe, no runtime, fast startup, correct CMYK colour, plus a tile cache for huge images and panorama viewing**. If you need full RAW editing, library management or video playback, another tool is a better fit.
 
