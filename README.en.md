@@ -39,6 +39,7 @@ The name is Spanish **mi casa** ("my home"). Photos should live in your folders,
 - **Background modes:** Acrylic / blurred current image / Black; Acrylic by default. Acrylic and image blur support brightness, opacity and a tint (presets or an HSV picker). Window and fullscreen use the same mode.
 - **GIF / APNG / animated WebP:** plays automatically, pauses when unfocused/minimized, honours loop counts, and keeps playing after zoom.
 - **Huge-image tile cache:** progressive JPEG, large TIFF and static PNG files build a 1024 px tile cache on the first 100% decode; later crops read only nearby tiles, and the next fit open uses a cached base image. Alpha PNG and RGBA TIFF use lossless PNG tiles to preserve transparency. Entries invalidate by source file and are removed after 7 days unused or above 2 GB; `settings.ini` learns `cache_ms_mp_*` / `cache_trigger_ms` per machine.
+- **Details panel:** two-column label/value layout with name, path and created time; long names and paths wrap; the histogram is 2:1 and section headings are clearer.
 - **Multi-page TIFF:** use the arrow keys to turn pages.
 - **SVG / SVGZ:** built-in lightweight renderer for path / rect / circle / ellipse / line / polyline / polygon, viewBox, transform, opacity and simple CSS.
 - **Single instance:** opening another image reuses the existing window.
@@ -105,7 +106,7 @@ You can also drag an image onto the window or the exe.
 | Click outside image | Toggle window / fullscreen |
 | Double-click title strip | Fullscreen |
 | Drag title strip | Move the window |
-| ← / → | Previous / next image; holding for ~2 s accelerates and eventually removes the transition |
+| ← / → | Previous / next image; holding accelerates and switches instantly from the second image; waits for the current frame before continuing |
 | ↑ / ↓ | Zoom in / out (1.1× per step, anchored at the viewport centre) |
 | P | Exit / re-enter 360° panorama (2:1 images enter automatically) |
 | Shift (hold) | Show the circular magnifier; click the image to place it; wheel changes 2×/4×/8× |
@@ -190,7 +191,7 @@ Most of the “no” is about **size and complexity**:
 - No bundled HEIF / AVIF / WebP codecs; use Windows Store extensions and keep the exe around 1 MB.
 - No RAW / video / PDF decoders; each adds several MB to tens of MB and new security surface; CR2 reads only the embedded JPEG preview.
 - No full SVG/CSS engine; it would be larger than the whole viewer.
-- No library, database or persistent thumbnail cache; folder lists are cached locally and thumbnails stay in memory for the current folder. This is a viewer, not a Picasa replacement; INI settings are enough.
+- No library, database or persistent thumbnail cache; folder lists are cached locally and thumbnails stay in memory for the current folder. The huge-image tile cache is disposable acceleration data, not a thumbnail library. This is a viewer, not a Picasa replacement; INI settings are enough.
 - No HDR / wide-gamut / 10-bit output; get sRGB and CMYK right first.
 
 ## Why it is fast and small
@@ -210,9 +211,10 @@ Most of the “no” is about **size and complexity**:
 A conventional viewer decodes the full image to BGRA; 100 MP is about 400 MB. Micasa does this instead:
 
 1. **Base**: decode only to viewport size. JPEG uses WIC DCT scaled decoding (1/8, 1/4, 1/2).
-2. **Crop**: at 100%, decode only the visible area plus a 15% margin and draw it over the base.
-3. **Release**: when returning to fit, or when the viewport covers most of the image, release the crop.
-4. **Free pan**: dragging is not clamped to the image/screen edges; position comes from the anchor and the drag.
+2. **Crop**: at 100%, decode only the visible area plus about a 35% margin and draw it over the base.
+3. **Tile cache**: after the first 100% decode of a huge image, split it into 1024 px tiles; later far pans read nearby tiles instead of re-decoding the whole image.
+4. **Release**: when returning to fit, or when the viewport covers most of the image, release the crop; release the temporary full-image buffer after tiling.
+5. **Free pan**: dragging is not clamped to the image/screen edges; position comes from the anchor and the drag.
 
 Measured with a 15685×6443 JPEG:
 
@@ -224,7 +226,7 @@ fit:  about 90–100 MB (base only, no full-image re-decode)
 ### Rendering details
 
 - Per-monitor DPI V2; multi-monitor fullscreen; window position/size/maximized state restored when leaving fullscreen.
-- Background: Mica / Mica Alt use a translucent desktop snapshot, the rest use DWM materials; image blur is downscaled to 192 px on the long side, box-blurred three times, darkened, then scaled proportionally.
+- Background: Acrylic / blurred current image / Black. Acrylic and image blur support brightness, opacity and a tint; image blur is downscaled to 192 px on the long side, box-blurred, then scaled proportionally.
 - Transparent images: checkerboard drawn by a GPU bitmap brush.
 - Closing the window calls `TerminateProcess` directly to avoid hangs in D3D/DComp/DLL detach.
 
