@@ -81,7 +81,6 @@ enum Kind {
     Toggle { slot: usize },
     Slider { slot: usize },
     ColorPreset { opt: usize },
-    ColorDone,
     Format(usize),
     Reset,
     Done,
@@ -122,6 +121,7 @@ pub struct SettingsUi {
     slider_drag: Option<usize>,
     slider_tracks: Vec<(usize, D2D_RECT_F)>,
     color_open: bool,
+    color_prev: Option<BackgroundTint>,
     color_drag: Option<ColorDrag>,
     picker_h: f32,
     picker_s: f32,
@@ -130,6 +130,9 @@ pub struct SettingsUi {
     picker_hue: f32,
     sv_rect: D2D_RECT_F,
     hue_rect: D2D_RECT_F,
+    color_panel: D2D_RECT_F,
+    color_cancel: D2D_RECT_F,
+    color_apply: D2D_RECT_F,
     dirty: bool,
     items: Vec<Item>,
     info_rects: Vec<(usize, D2D_RECT_F)>,
@@ -155,6 +158,7 @@ impl SettingsUi {
             slider_drag: None,
             slider_tracks: Vec::new(),
             color_open: false,
+            color_prev: None,
             color_drag: None,
             picker_h: 0.6,
             picker_s: 0.6,
@@ -163,6 +167,9 @@ impl SettingsUi {
             picker_hue: -1.0,
             sv_rect: rect(0.0, 0.0, 0.0, 0.0),
             hue_rect: rect(0.0, 0.0, 0.0, 0.0),
+            color_panel: rect(0.0, 0.0, 0.0, 0.0),
+            color_cancel: rect(0.0, 0.0, 0.0, 0.0),
+            color_apply: rect(0.0, 0.0, 0.0, 0.0),
             dirty: false,
             items: Vec::new(),
             info_rects: Vec::new(),
@@ -181,6 +188,8 @@ impl SettingsUi {
         self.mouse = None;
         self.slider_drag = None;
         self.color_drag = None;
+        self.color_open = false;
+        self.color_prev = None;
         self.dirty = false;
         self.info_hover = None;
         self.info_pinned = false;
@@ -231,15 +240,9 @@ impl SettingsUi {
             BackgroundMode::Black => 0.0,
         };
         let color_row = if s.background != BackgroundMode::Black { 1.0 } else { 0.0 };
-        let picker_h = if self.color_open && s.background != BackgroundMode::Black {
-            176.0 * d
-        } else {
-            0.0
-        };
         let content_h = 10.0 * d
             + sec_h
             + (3.0 + bg_rows + color_row) * row_h
-            + picker_h
             + gap
             + sec_h
             + 7.0 * row_h
@@ -384,10 +387,6 @@ impl SettingsUi {
         if s.background != BackgroundMode::Black {
             self.row_color(r, s, left, right, cy, row_h, d, a);
             cy += row_h;
-            if self.color_open {
-                self.draw_color_picker(r, s, left, right, cy, d, a);
-                cy += 176.0 * d;
-            }
         }
         cy += gap;
 
@@ -654,6 +653,10 @@ impl SettingsUi {
                     }
                 }
             }
+        }
+
+        if self.color_open {
+            self.draw_color_modal(r, s, d, cw, ch, a);
         }
     }
 
@@ -926,23 +929,61 @@ impl SettingsUi {
         });
     }
 
-    fn draw_color_picker(
+    fn draw_color_modal(
         &mut self,
         r: &mut Renderer,
         _s: &Settings,
-        left: f32,
-        right: f32,
-        y: f32,
         d: f32,
+        cw: f32,
+        ch: f32,
         a: f32,
     ) {
-        let size = 140.0 * d;
-        let sv = rect(left, y + 4.0 * d, size, size);
-        let hue = rect(sv.right + 14.0 * d, sv.top, 16.0 * d, size);
+        r.fill(rect(0.0, 0.0, cw, ch), Color::rgba(0, 0, 0, 0.50 * a));
+        let w = (460.0 * d).min((cw - 40.0 * d).max(280.0 * d));
+        let h = (340.0 * d).min((ch - 40.0 * d).max(260.0 * d));
+        let x = (cw - w) * 0.5;
+        let y = (ch - h) * 0.5;
+        let panel = rect(x, y, w, h);
+        self.color_panel = panel;
+        r.fill_round(
+            rect(x - 2.0 * d, y + 5.0 * d, w + 4.0 * d, h + 4.0 * d),
+            16.0 * d,
+            Color::rgba(0, 0, 0, 0.32 * a),
+        );
+        r.fill_round(panel, 14.0 * d, Color::rgba(22, 22, 26, 0.99 * a));
+        r.stroke_round(panel, 14.0 * d, fade(Color::rgba(255, 255, 255, 0.16), a), 1.0);
+        r.text(
+            t("自定义背景颜色", "Custom background colour"),
+            rect(x + 24.0 * d, y + 18.0 * d, w - 48.0 * d, 24.0 * d),
+            15.0 * d,
+            fade(TEXT, a),
+            Align::Left,
+        )
+        .ok();
+        r.text(
+            t(
+                "拖动色块和色相条选择颜色",
+                "Drag the square and hue strip to pick a colour",
+            ),
+            rect(x + 24.0 * d, y + 40.0 * d, w - 48.0 * d, 16.0 * d),
+            10.5 * d,
+            fade(DIMTEXT, a),
+            Align::Left,
+        )
+        .ok();
+
+        let top = y + 66.0 * d;
+        let footer = y + h - 56.0 * d;
+        let sv_size = (footer - top - 10.0 * d)
+            .clamp(100.0 * d, 210.0 * d)
+            .min((w - 24.0 * d * 2.0 - 14.0 * d - 18.0 * d - 24.0 * d - 96.0 * d).max(100.0 * d));
+        let sv = rect(x + 24.0 * d, top, sv_size, sv_size);
+        let hue = rect(sv.right + 14.0 * d, top, 18.0 * d, sv_size);
         self.sv_rect = sv;
         self.hue_rect = hue;
+
         if self.picker_bmp.is_none() || (self.picker_hue - self.picker_h).abs() > 0.001 {
-            let n = 128u32;
+            let n = 256u32;
             let mut buf = vec![0u8; (n * n * 4) as usize];
             for yy in 0..n {
                 let v = 1.0 - yy as f32 / (n - 1) as f32;
@@ -961,25 +1002,25 @@ impl SettingsUi {
                 self.picker_hue = self.picker_h;
             }
         }
-        r.fill_round(sv, 6.0 * d, fade(Color::rgba(255, 255, 255, 0.05), a));
+        r.fill_round(sv, 8.0 * d, fade(Color::rgba(255, 255, 255, 0.05), a));
         if let Some(bmp) = &self.picker_bmp {
-            r.image(bmp, sv, 1.0, true);
+            r.image(bmp, sv, a, true);
         }
-        r.stroke_round(sv, 6.0 * d, fade(FAINT, a), 1.0);
-        for i in 0..48 {
-            let h = i as f32 / 47.0;
-            let (rr, gg, bb) = hsv_to_rgb(h, 1.0, 1.0);
+        r.stroke_round(sv, 8.0 * d, fade(FAINT, a), 1.0);
+        for i in 0..192 {
+            let hh = i as f32 / 191.0;
+            let (rr, gg, bb) = hsv_to_rgb(hh, 1.0, 1.0);
             r.fill(
                 rect(
                     hue.left,
-                    hue.top + (hue.bottom - hue.top) * i as f32 / 48.0,
+                    hue.top + (hue.bottom - hue.top) * i as f32 / 191.0,
                     hue.right - hue.left,
-                    (hue.bottom - hue.top) / 47.0 + 1.0,
+                    (hue.bottom - hue.top) / 191.0 + 1.0,
                 ),
-                Color::rgba(rr, gg, bb, 1.0),
+                fade(Color::rgba(rr, gg, bb, 1.0), a),
             );
         }
-        r.stroke_round(hue, 6.0 * d, fade(FAINT, a), 1.0);
+        r.stroke_round(hue, 8.0 * d, fade(FAINT, a), 1.0);
         let sx = sv.left + (sv.right - sv.left) * self.picker_s;
         let sy = sv.top + (sv.bottom - sv.top) * (1.0 - self.picker_v);
         r.stroke_round(
@@ -997,37 +1038,83 @@ impl SettingsUi {
             fade(Color::rgba(255, 255, 255, 0.96), a),
             2.0 * d,
         );
+
+        let info_x = hue.right + 24.0 * d;
         let (rr, gg, bb) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+        let preview = rect(info_x, top, 56.0 * d, 56.0 * d);
+        r.fill_round(preview, 10.0 * d, fade(Color::rgba(rr, gg, bb, 1.0), a));
+        r.stroke_round(
+            preview,
+            10.0 * d,
+            fade(Color::rgba(255, 255, 255, 0.22), a),
+            1.0,
+        );
         r.text(
             &format!("#{rr:02X}{gg:02X}{bb:02X}"),
-            rect(hue.right + 18.0 * d, sv.top + 4.0 * d, 105.0 * d, 20.0 * d),
-            11.0 * d,
+            rect(info_x, top + 68.0 * d, 150.0 * d, 20.0 * d),
+            12.0 * d,
             fade(TEXT, a),
             Align::Left,
         )
         .ok();
         r.text(
-            t("拖动方块和色相条选色", "Drag the square and hue bar"),
-            rect(hue.right + 18.0 * d, sv.top + 30.0 * d, 110.0 * d, 36.0 * d),
+            t(
+                "取消会恢复原来的颜色",
+                "Cancel restores the previous colour",
+            ),
+            rect(
+                info_x,
+                top + 94.0 * d,
+                (panel.right - 24.0 * d - info_x).max(80.0 * d),
+                42.0 * d,
+            ),
             9.0 * d,
             fade(DIMTEXT, a),
             Align::Left,
         )
         .ok();
-        let done = rect(right - 58.0 * d, sv.top + size - 26.0 * d, 58.0 * d, 24.0 * d);
-        r.fill_round(done, 6.0 * d, fade(HOVER, a));
+
+        let bw = 84.0 * d;
+        let bh = 32.0 * d;
+        let by = footer + 12.0 * d;
+        let apply = rect(x + w - 24.0 * d - bw, by, bw, bh);
+        let cancel = rect(apply.left - 10.0 * d - bw, by, bw, bh);
+        self.color_apply = apply;
+        self.color_cancel = cancel;
+        r.fill_round(
+            cancel,
+            8.0 * d,
+            fade(
+                if self.hover_rect(cancel) {
+                    HOVER
+                } else {
+                    Color::rgba(255, 255, 255, 0.04)
+                },
+                a,
+            ),
+        );
         r.text(
-            t("完成", "Done"),
-            rect(done.left, done.top, done.right - done.left, done.bottom - done.top),
-            10.0 * d,
-            fade(TEXT, a),
+            t("取消", "Cancel"),
+            rect(cancel.left, cancel.top, cancel.right - cancel.left, cancel.bottom - cancel.top),
+            11.5 * d,
+            fade(DIMTEXT, a),
             Align::Center,
         )
         .ok();
-        self.items.push(Item {
-            rect: done,
-            kind: Kind::ColorDone,
-        });
+        let apply_bg = if self.hover_rect(apply) {
+            Color::rgba(255, 255, 255, 1.0)
+        } else {
+            Color::rgba(255, 255, 255, 0.92)
+        };
+        r.fill_round(apply, 8.0 * d, fade(apply_bg, a));
+        r.text(
+            t("应用", "Apply"),
+            rect(apply.left, apply.top, apply.right - apply.left, apply.bottom - apply.top),
+            11.5 * d,
+            fade(Color::rgba(20, 20, 23, 0.92), a),
+            Align::Center,
+        )
+        .ok();
     }
 
     fn hover_rect(&self, rect: D2D_RECT_F) -> bool {
@@ -1070,6 +1157,9 @@ impl SettingsUi {
             self.dirty = true;
             return true;
         }
+        if self.color_open {
+            return true;
+        }
         if self.info_pinned {
             return true;
         }
@@ -1108,6 +1198,21 @@ impl SettingsUi {
         self.color_drag = None;
     }
 
+    /// Esc / 点遮罩 / 取消：恢复打开取色弹窗前的颜色。
+    pub fn cancel_color(&mut self, s: &mut Settings) -> bool {
+        if !self.color_open {
+            return false;
+        }
+        if let Some(prev) = self.color_prev.take() {
+            s.background_tint = prev;
+        }
+        self.color_open = false;
+        self.color_drag = None;
+        self.dirty = true;
+        crate::log::line("color modal cancel");
+        true
+    }
+
     pub fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
     }
@@ -1117,6 +1222,10 @@ impl SettingsUi {
             return Action::None;
         }
         if !contains(self.panel, x, y) {
+            if self.color_open {
+                self.cancel_color(s);
+                return Action::Changed;
+            }
             crate::log::line(&format!("settings down {x:.0},{y:.0} outside"));
             self.hide();
             return Action::Close;
@@ -1141,6 +1250,19 @@ impl SettingsUi {
                 self.dirty = true;
                 return Action::Changed;
             }
+            if contains(self.color_apply, x, y) {
+                self.color_open = false;
+                self.color_prev = None;
+                self.color_drag = None;
+                self.dirty = true;
+                crate::log::line("color modal apply");
+                return Action::Changed;
+            }
+            if contains(self.color_cancel, x, y) || !contains(self.color_panel, x, y) {
+                self.cancel_color(s);
+                return Action::Changed;
+            }
+            return Action::None;
         }
         if let Some((_, id)) = self
             .info_buttons
@@ -1199,17 +1321,17 @@ impl SettingsUi {
                     self.picker_h = h;
                     self.picker_s = sat;
                     self.picker_v = v;
+                    if !self.color_open {
+                        self.color_prev = Some(s.background_tint);
+                    }
                     self.color_open = true;
                     s.background_tint = BackgroundTint::Custom(r, g, b);
+                    crate::log::line(&format!("color modal open rgb={r},{g},{b}"));
                 } else {
                     s.background_tint = tint_for_opt(opt);
                     self.color_open = false;
                 }
                 self.dirty = true;
-                Action::Changed
-            }
-            Kind::ColorDone => {
-                self.color_open = false;
                 Action::Changed
             }
             Kind::Toggle { slot } => {

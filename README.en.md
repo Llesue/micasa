@@ -126,7 +126,7 @@ Click the three-dot menu in the top-right: **Settings / Keyboard shortcuts / Lan
 | Image animations | Follow system / on / off (GIF / APNG / animated WebP) |
 | Background | Acrylic / blurred image / Black; Acrylic by default |
 | Background brightness / opacity | Sliders; affect Acrylic and image blur only |
-| Background tint | None / red / orange / yellow / green / cyan / blue / purple / pink, or a custom HSV picker |
+| Background tint | None / red / orange / yellow / green / cyan / blue / purple / pink; Custom opens a modal HSV picker with Cancel and Apply |
 | Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / RAW preview; WebP animation / HEIC / AVIF need system extensions; RAW is off by default |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
 | Wheel action | Zoom / paging |

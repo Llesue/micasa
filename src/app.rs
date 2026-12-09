@@ -5859,9 +5859,13 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
     app.last_input = Instant::now();
     if app.settings_ui.open {
         if vk == VK_ESCAPE.0 {
-            app.settings_ui.hide();
-            unsafe {
-                let _ = InvalidateRect(Some(app.hwnd), None, false);
+            if app.settings_ui.cancel_color(&mut app.settings) {
+                app.apply_settings_action(SettingsAction::Changed);
+            } else {
+                app.settings_ui.hide();
+                unsafe {
+                    let _ = InvalidateRect(Some(app.hwnd), None, false);
+                }
             }
         }
         return;
