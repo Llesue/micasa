@@ -851,6 +851,19 @@ fn decode_one(
     let is_jpeg =
         matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif") || crate::raw::is_raw(path);
 
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.starts_with("._"))
+        .unwrap_or(false)
+    {
+        return Err(t(
+            "这是 macOS 元数据文件，不是图片",
+            "This is a macOS metadata file, not an image",
+        )
+        .into());
+    }
+
     if crop.is_some() {
         let is_anim =
             ext == "gif" || (matches!(ext.as_str(), "png" | "apng") && crate::apng::is_apng(path));

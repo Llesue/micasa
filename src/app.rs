@@ -387,6 +387,8 @@ struct App {
     pano_pitch: f32,
     pano_fov: f32,
     pano_fov_target: f32,
+    pano_auto: bool,
+    pano_auto_dir: f32,
     print_status: Option<(String, Instant)>,
 
     overlay_alpha: f32,
@@ -616,6 +618,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         pano_pitch: 0.0,
         pano_fov: 75.0_f32.to_radians(),
         pano_fov_target: 75.0_f32.to_radians(),
+        pano_auto: false,
+        pano_auto_dir: 1.0,
         print_status: None,
         overlay_alpha: 1.0,
         last_input: Instant::now(),
@@ -937,6 +941,7 @@ impl App {
     fn toggle_panorama(&mut self) {
         if self.pano_active {
             self.pano_active = false;
+            self.pano_auto = false;
             self.pano_ready = false;
             self.pano_gen += 1;
             self.invalidate();
@@ -946,6 +951,8 @@ impl App {
             return;
         }
         self.pano_active = true;
+        self.pano_auto = true;
+        self.pano_auto_dir = pano_auto_dir(&self.path);
         self.pano_ready = false;
         self.pano_yaw = 0.0;
         self.pano_pitch = 0.0;
@@ -1442,12 +1449,17 @@ impl App {
             self.prev_hold = true;
             self.transition = 1.0;
             self.appear_dur = (0.22 * scale).max(0.01);
-            self.appear = if scale <= 0.001 { 1.0 } else { 0.0 };
+            // 第一下可以保留过渡；长按进入第二张起直接瞬时切换，
+            // 避免慢机/连续解码时动画把图片吃掉。
+            self.appear = if scale < 0.999 { 1.0 } else { 0.0 };
             self.anim_logged = 0;
         } else if self.prev.is_none() {
             self.appear_dur = 0.22;
             self.appear = 0.0;
             self.anim_logged = 0;
+        } else if scale < 0.999 {
+            self.appear = 1.0;
+            self.appear_dur = 0.01;
         }
         self.crop = None;
         self.crop_pending = false;
@@ -1554,6 +1566,15 @@ impl App {
 
         // 布局永远按原图尺寸，位图只是这个矩形里的内容
         let disp = (frame.disp_w as f64, frame.disp_h as f64);
+        let shrink_alpha_png = frame.has_alpha
+            && matches!(
+                self.path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref(),
+                Some("png") | Some("apng")
+            );
 
         if !first {
             if frame.refine {
@@ -1682,7 +1703,10 @@ impl App {
                     let fit = View::fit_zoom(iw, ih, vwf, vhf);
                     match self.settings.open_zoom {
                         OpenZoom::Smart => {
-                            let z = View::smart_zoom(iw, ih, vwf, vhf);
+                            let mut z = View::smart_zoom(iw, ih, vwf, vhf);
+                            if shrink_alpha_png && (z - fit).abs() < 0.01 {
+                                z = fit * 0.5;
+                            }
                             self.view.set_zoom_centered(z, iw, ih);
                             self.zoom_target = z;
                             self.zoom_anchor = (vwf * 0.5, vhf * 0.5);
@@ -1692,8 +1716,12 @@ impl App {
                             ));
                         }
                         OpenZoom::Fit => {
-                            self.view.reset_fit(iw, ih, vwf, vhf);
-                            self.zoom_target = self.view.zoom;
+                            let mut z = fit;
+                            if shrink_alpha_png {
+                                z *= 0.5;
+                            }
+                            self.view.set_zoom_centered(z, iw, ih);
+                            self.zoom_target = z;
                         }
                         OpenZoom::Actual => {
                             if self.image_anim {
@@ -4336,6 +4364,12 @@ impl App {
         }
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
+        if self.pano_active && self.pano_auto {
+            // 非常缓慢的自动环视；任何鼠标输入都会在事件处理里停掉。
+            self.pano_yaw = (self.pano_yaw + self.pano_auto_dir * 0.012 * dt)
+                .rem_euclid(std::f32::consts::TAU);
+            self.invalidate();
+        }
         self.advance_gif(now);
         if self.settings_ui.is_active() || self.menu_open || self.about_open || self.closing.is_some() {
             self.stop_nav_hold();
@@ -4691,6 +4725,9 @@ impl App {
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
+        if self.pano_active {
+            self.pano_auto = false;
+        }
         if self.cursor_hidden {
             unsafe {
                 ShowCursor(true);
@@ -4977,6 +5014,9 @@ impl App {
 
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
+        if self.pano_active {
+            self.pano_auto = false;
+        }
         if self.about_open {
             self.about_click(x, y);
             self.modal_click_swallow = true;
@@ -5320,6 +5360,7 @@ impl App {
             return;
         }
         if self.pano_active {
+            self.pano_auto = false;
             self.pano_fov = (self.pano_fov - delta * 0.06).clamp(0.35, 1.6);
             self.pano_fov_target = self.pano_fov;
             self.invalidate();
@@ -5979,6 +6020,24 @@ fn post_nc_click(hwnd: HWND) {
     unsafe {
         use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
         let _ = PostMessageW(Some(hwnd), WM_LBUTTONDBLCLK, WPARAM(0), LPARAM(lp));
+    }
+}
+
+fn pano_auto_dir(path: &std::path::Path) -> f32 {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .as_bytes();
+    let mut h = 1469598103934665603u64;
+    for b in name {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    if h & 1 == 0 {
+        1.0
+    } else {
+        -1.0
     }
 }
 

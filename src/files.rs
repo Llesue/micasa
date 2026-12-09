@@ -33,7 +33,7 @@ pub fn siblings(path: &Path, settings: &Settings) -> (Vec<PathBuf>, usize) {
 pub fn from_names(dir: &Path, names: &[String], path: &Path) -> (Vec<PathBuf>, usize) {
     let list: Vec<PathBuf> = names
         .iter()
-        .filter(|n| !n.is_empty())
+        .filter(|n| !n.is_empty() && !n.starts_with("._"))
         .map(|n| dir.join(n))
         .collect();
     finish_list(list, path)
@@ -72,6 +72,15 @@ pub fn sort_paths(list: &mut [PathBuf]) {
 
 /// 只按扩展名/设置过滤。枚举阶段不打开文件探测 WebP 动画。
 pub fn allows_path(settings: &Settings, path: &Path) -> bool {
+    // macOS 在压缩包/网络盘旁边生成的 AppleDouble 元数据，不是图片。
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.starts_with("._"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if ext.eq_ignore_ascii_case("webp") {
         // 动画和静态 WebP 共用扩展名；列目录时不再逐个读文件头。
