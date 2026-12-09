@@ -94,6 +94,7 @@ struct NavHold {
     next: Instant,
     awaiting_frame: bool,
     wait_since: Instant,
+    steps: u8,
 }
 
 fn nav_hold_interval(elapsed: f32) -> Duration {
@@ -2059,9 +2060,11 @@ impl App {
     }
 
     fn navigate(&mut self, delta: isize) -> bool {
+        // 第一下保留过渡；长按从第二张起直接硬切，不再让任何淡入/位移动画
+        // 参与，避免慢机连续解码时旧帧或新帧被动画吃掉。
         self.nav_anim_scale = match self.nav_hold {
-            Some(h) => (1.0 - h.start.elapsed().as_secs_f32() / NAV_HOLD_RAMP).clamp(0.0, 1.0),
-            None => 1.0,
+            Some(h) if h.steps > 0 => 0.0,
+            _ => 1.0,
         };
         // 多页 TIFF：先在文件内部翻页，到边界再切文件
         if self.pages > 1 {
@@ -2108,9 +2111,11 @@ impl App {
             next: now,
             awaiting_frame: false,
             wait_since: now,
+            steps: 0,
         });
         if self.navigate(dir) {
             if let Some(h) = &mut self.nav_hold {
+                h.steps = 1;
                 h.awaiting_frame = true;
                 h.wait_since = now;
                 h.next = now + nav_hold_interval(0.0);
@@ -2147,6 +2152,7 @@ impl App {
         let start = h.start;
         if self.navigate(dir) {
             if let Some(h) = &mut self.nav_hold {
+                h.steps = h.steps.saturating_add(1);
                 h.awaiting_frame = true;
                 h.wait_since = now;
                 h.next = now + nav_hold_interval(now.duration_since(start).as_secs_f32());
