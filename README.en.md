@@ -26,6 +26,7 @@ This is a positioning comparison, not a complete specification sheet. Sizes and 
 |---|---|---|---|---|---|---|---|---|
 | **Micasa** | Minimal full-screen, open and view | **About 1.2 MB** | ✅ | ✅ MIT | WIC system extensions | Embedded preview only | ✅ | ✅ |
 | Picasa Photo Viewer | The direct inspiration: minimal viewing (discontinued) | Small (extracted build) | ✅ extracted | ❌ | Legacy formats | Limited | — | — |
+| void Image Viewer | Lightweight, fast, animation/RAW | Under 5 MB | ✅ | ✅ MIT | WebP / GIF | Full (LibRaw) | — | — |
 | ImageGlass | Modern general-purpose viewer | Tens of MB | ✅ | ✅ GPL | WIC / plugins | Plugins/extensions | — | — |
 | IrfanView | Classic utility viewer | A few MB + plugins | ✅ | ❌ | Plugins | Plugins | — | — |
 | XnView MP | Broad format coverage | Tens of MB | ✅ | ❌ | Built-in / plugins | Full | — | — |
