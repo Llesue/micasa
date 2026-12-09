@@ -26,7 +26,7 @@
 |---|---|---|---|---|---|---|---|---|
 | **Micasa** | 极简全屏、打开就看 | **约 1.2 MB** | ✅ | ✅ MIT | WIC 系统扩展 | 仅内嵌预览 | ✅ | ✅ |
 | Picasa Photo Viewer | 直接对标：极简看图（已停止更新） | 小（提取版） | ✅ 提取版 | ❌ | 旧格式 | 有限 | — | — |
-| void Image Viewer | 轻量快速、动画/RAW | 不到 5 MB | ✅ | ✅ MIT | WebP / GIF | 完整（LibRaw） | — | — |
+| void Image Viewer | Everything 作者出品，轻量快速 | 约 0.4 MB | ✅ | ✅ MIT | WebP / GIF | —（原版） | — | — |
 | ImageGlass | 现代通用看图工具 | 几十 MB | ✅ | ✅ GPL | WIC / 插件 | 插件/扩展 | — | — |
 | IrfanView | 经典工具型看图 | 几 MB + 插件 | ✅ | ❌ | 插件 | 插件 | — | — |
 | XnView MP | 格式覆盖很全 | 几十 MB | ✅ | ❌ | 内置 / 插件 | 完整 | — | — |
@@ -34,6 +34,8 @@
 | Windows 照片 | 系统默认查看器 | 系统内置 | ❌ | ❌ | 系统扩展 | 有限 | — | — |
 
 Picasa Photo Viewer 已于 2016 年停止更新；这里比较的是可独立运行的提取版。Micasa 基本沿用了它的“双击就看、几乎没有界面”的思路，同时补上现代格式、CMYK/ICC 颜色、全景和大图 tile 缓存。
+
+void Image Viewer 这里指 voidtools 原版；社区 fork 额外带 LibRaw RAW 支持，和原版不是同一个构建。
 
 Micasa 的重点不是覆盖所有专业格式，而是：**一个 exe、无运行时、打开快、CMYK 颜色正确，并给大图做 tile 缓存和全景浏览**。需要完整 RAW 编辑、图库管理或视频播放时，其他工具更合适。
 
