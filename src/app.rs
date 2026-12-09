@@ -4371,8 +4371,9 @@ impl App {
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
         if self.pano_active && self.pano_auto {
-            // 非常缓慢的自动环视；任何鼠标输入都会在事件处理里停掉。
-            self.pano_yaw = (self.pano_yaw + self.pano_auto_dir * 0.012 * dt)
+            // 非常缓慢的自动环视；只有拖动、点击或滚轮才停，
+            // 鼠标悬停移动不打断，否则用户一动鼠标就看不到转动。
+            self.pano_yaw = (self.pano_yaw + self.pano_auto_dir * 0.02 * dt)
                 .rem_euclid(std::f32::consts::TAU);
             self.invalidate();
         }
@@ -4731,9 +4732,6 @@ impl App {
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
-        if self.pano_active {
-            self.pano_auto = false;
-        }
         if self.cursor_hidden {
             unsafe {
                 ShowCursor(true);
