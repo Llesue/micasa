@@ -36,8 +36,8 @@ The name is Spanish **mi casa** ("my home"). Photos should live in your folders,
 - **Rotation:** writes only EXIF orientation; already-decoded images rotate in memory, so huge files do not wait for a re-decode; rotate buttons hide when unsupported.
 - **Printing:** Ctrl+P or the print button in the capsule, single image/current page, system print dialog, A4/Letter/PDF, aspect-fit and centred.
 - **Circular magnifier:** hold `Shift` to show, release to hide; click the image to place it. Moving the mouse does not trigger re-decoding; wheel switches 2× / 4× / 8×.
-- **Background modes:** Acrylic / Mica / Mica Alt / tinted acrylic / blurred current image / Black; Acrylic by default. Window and fullscreen use the same mode.
-- **GIF / APNG animation:** plays automatically, pauses when unfocused/minimized, honours loop counts, and keeps playing after zoom.
+- **Background modes:** Acrylic / blurred current image / Black; Acrylic by default. Acrylic and image blur support brightness, opacity and a tint (presets or an HSV picker). Window and fullscreen use the same mode.
+- **GIF / APNG / animated WebP:** plays automatically, pauses when unfocused/minimized, honours loop counts, and keeps playing after zoom.
 - **Multi-page TIFF:** use the arrow keys to turn pages.
 - **SVG / SVGZ:** built-in lightweight renderer for path / rect / circle / ellipse / line / polyline / polygon, viewBox, transform, opacity and simple CSS.
 - **Single instance:** opening another image reuses the existing window.
@@ -123,9 +123,10 @@ Click the three-dot menu in the top-right: **Settings / Keyboard shortcuts / Lan
 | Setting | Options |
 |---|---|
 | Transparent background | None / light checker / dark checker / solid black / solid white |
-| Image animations | Follow system / on / off |
-| Background | Acrylic / Mica / Mica Alt / tinted acrylic / blurred image / Black; Acrylic by default |
-| Tinted acrylic colour | Auto (dominant image colour) / Blue / Purple / Green / Orange / Pink |
+| Image animations | Follow system / on / off (GIF / APNG / animated WebP) |
+| Background | Acrylic / blurred image / Black; Acrylic by default |
+| Background brightness / opacity | Sliders; affect Acrylic and image blur only |
+| Background tint | None / red / orange / yellow / green / cyan / blue / purple / pink, or a custom HSV picker |
 | Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / RAW preview; WebP animation / HEIC / AVIF need system extensions; RAW is off by default |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
 | Wheel action | Zoom / paging |
@@ -163,7 +164,7 @@ When a codec is missing, the app shows an install prompt with a Store button. Re
 | JPEG XR / JXR / WDP / HDP | Depends on the system WIC codec |
 | DDS | Depends on the system WIC codec |
 | SVG / SVGZ | Built-in lightweight renderer; see limitations |
-| WebP | Static through the system extension; animation shows only the first frame |
+| WebP | Static through the system extension; animations autoplay when WIC exposes multiple frames, with durations read from ANMF |
 | HEIC / HEIF | Through the system extension; requires HEIF + HEVC |
 | AVIF | Through the system extension; requires AV1 |
 
@@ -172,12 +173,11 @@ When a codec is missing, the app shows an install prompt with a Store button. Re
 - **Full RAW** (sensor data from any RAW format): **not supported.** Only the embedded JPEG preview written by the camera is read. LibRaw would add size, dependencies and maintenance for a feature that does not fit a lightweight viewer.
 - **Video** (MP4 / MOV / WebM etc.): not supported. Video playback is a different product.
 - **PSD / AI / EPS / PDF:** not supported. These are editing/document formats, not image viewing formats.
-- **Animated WebP:** only the first frame. A full animation decoder would add code for a rarely used case.
 - **SVG text, gradients, filters, @media, pseudo-classes, var(), full CSS cascade:** not supported. The built-in renderer covers the common icon/illustration subset; a full SVG/CSS engine would be larger than the viewer itself.
 - **10-bit / HDR / wide-gamut output:** currently sRGB 8-bit; CMYK is converted to sRGB. The D2D/DXGI HDR and wide-gamut pipeline is complex and out of scope for 0.1.1.
 - **BigTIFF, tiled TIFF, some professional TIFFs:** support depends on WIC and is not guaranteed; adding libtiff would increase size.
 - **Very large PNG / TIFF / BMP:** WIC usually decodes the full frame, so multi-GB files may be very slow or run out of memory.
-- **Very large GIF / APNG:** all animation frames are read and cached, so multi-GB animations will likely exhaust memory.
+- **Very large GIF / APNG / animated WebP:** all animation frames are read and cached, so multi-GB animations will likely exhaust memory.
 - **Very large JPEG:** fit uses DCT 1/8 decoding and memory is usually bounded, but the compressed bitstream still has to be entropy-decoded; a 1 GB JPEG may take tens of seconds. DCT goes no lower than 1/8, so a 65535 px JPEG still decodes to 8192 px at 1/8.
 - **100% crop on multi-page TIFF:** falls back to the full base to keep page handling correct. Rotated images are supported.
 

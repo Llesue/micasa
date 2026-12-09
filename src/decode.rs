@@ -1046,6 +1046,43 @@ fn decode_one(
             None
         };
 
+        // 动画 WebP：WIC 已经能逐帧取，自己缓存并按 ANMF duration 播放，
+        // 不引入 libwebp。只有首帧（page 0）触发一次性加载。
+        if !refine && crop.is_none() && ext == "webp" && page_count > 1 && page == 0 {
+            if let Some(anim) = decode_webp_anim(
+                factory,
+                decoder,
+                page_count,
+                max_side,
+                path,
+                rotate,
+            ) {
+                crate::log::line(&format!(
+                    "webp anim frames={} loops={}",
+                    anim.frames.len(),
+                    anim.loops
+                ));
+                let first_pixels = anim.frames[0].clone();
+                return Ok(Frame {
+                    gen,
+                    refine: false,
+                    preview: false,
+                    width: anim.width,
+                    height: anim.height,
+                    disp_w: anim.disp_w,
+                    disp_h: anim.disp_h,
+                    full_side: anim.disp_w.max(anim.disp_h),
+                    has_alpha: anim.has_alpha,
+                    anim: Some(anim),
+                    page: 0,
+                    pages: 1,
+                    rotate,
+                    crop: None,
+                    pixels: first_pixels,
+                });
+            }
+        }
+
         // DCT 分级解码只对 JPEG 有意义，其他格式走通用缩放路径
         if !is_cmyk && is_jpeg {
             if let Ok(t) =
@@ -1463,6 +1500,120 @@ pub fn decode_for_print(
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("{}: {e}", t("WIC 初始化失败", "WIC init failed")))?;
         decode_one(&factory, path, 0, max_side, true, page, None)
+    }
+}
+
+fn webp_anim_info(path: &std::path::Path) -> Option<(Vec<u32>, u16)> {
+    let data = std::fs::read(path).ok()?;
+    if data.len() < 20 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut delays = Vec::new();
+    let mut loops = 0u16;
+    while pos + 8 <= data.len() {
+        let typ = &data[pos..pos + 4];
+        let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let body = pos + 8;
+        if body + len > data.len() {
+            break;
+        }
+        match typ {
+            b"ANIM" if len >= 6 => {
+                loops = u16::from_le_bytes([data[body + 4], data[body + 5]]);
+            }
+            b"ANMF" if len >= 16 => {
+                let d = &data[body + 12..body + 15];
+                let ms = d[0] as u32 | ((d[1] as u32) << 8) | ((d[2] as u32) << 16);
+                delays.push(ms.max(20));
+            }
+            _ => {}
+        }
+        pos = body + len + (len & 1);
+    }
+    if delays.is_empty() {
+        None
+    } else {
+        Some((delays, loops))
+    }
+}
+
+fn decode_webp_anim(
+    factory: &IWICImagingFactory,
+    decoder: &IWICBitmapDecoder,
+    page_count: u32,
+    max_side: u32,
+    path: &std::path::Path,
+    _rotate: crate::rotate::Support,
+) -> Option<crate::gif::Anim> {
+    if page_count == 0 || page_count > 240 {
+        return None;
+    }
+    unsafe {
+    let frame0 = decoder.GetFrame(0).ok()?;
+    let mut sw = 0u32;
+    let mut sh = 0u32;
+    frame0.GetSize(&mut sw, &mut sh).ok()?;
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let scale = (max_side.max(64) as f64 / sw.max(sh) as f64).min(1.0);
+    let tw = ((sw as f64 * scale).round() as u32).max(1);
+    let th = ((sh as f64 * scale).round() as u32).max(1);
+    if tw as u64 * th as u64 * page_count as u64 > 100_000_000 {
+        return None;
+    }
+    let (delays, loops) = webp_anim_info(path)?;
+    if delays.len() != page_count as usize {
+        return None;
+    }
+    let mut frames = Vec::with_capacity(page_count as usize);
+    let mut has_alpha = false;
+    for i in 0..page_count {
+        let frame = if i == 0 {
+            frame0.clone()
+        } else {
+            decoder.GetFrame(i).ok()?
+        };
+        let source: IWICBitmapSource = frame.cast().ok()?;
+        let source: IWICBitmapSource = if tw == sw && th == sh {
+            source
+        } else {
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&source, tw, th, WICBitmapInterpolationModeHighQualityCubic)
+                .ok()?;
+            scaler.cast().ok()?
+        };
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &source,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                Default::default(),
+            )
+            .ok()?;
+        let stride = tw * 4;
+        let mut buf = vec![0u8; (stride * th) as usize];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut buf)
+            .ok()?;
+        has_alpha |= buf.chunks_exact(4).any(|p| p[3] != 255);
+        frames.push(buf);
+    }
+    Some(crate::gif::Anim {
+        frames,
+        delays,
+        loops,
+        width: tw,
+        height: th,
+        disp_w: sw,
+        disp_h: sh,
+        has_alpha,
+    })
     }
 }
 
