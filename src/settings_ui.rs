@@ -3,9 +3,9 @@
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use crate::i18n::t;
-use crate::render::{rect, Align, Color, Renderer};
+use crate::render::{rect, Align, Bitmap, Color, Renderer};
 use crate::settings::{
-    AlphaBg, BackgroundMode, ImageAnim, OpenZoom, OverlayIdle, Settings, TintColor, WheelMode,
+    AlphaBg, BackgroundMode, BackgroundTint, ImageAnim, OpenZoom, OverlayIdle, Settings, WheelMode,
     FORMAT_GROUPS,
 };
 
@@ -79,10 +79,19 @@ fn fade(c: Color, a: f32) -> Color {
 enum Kind {
     Segment { slot: usize, opt: usize },
     Toggle { slot: usize },
+    Slider { slot: usize },
+    ColorPreset { opt: usize },
+    ColorDone,
     Format(usize),
     Reset,
     Done,
     Close,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ColorDrag {
+    Sv,
+    Hue,
 }
 
 struct Item {
@@ -110,6 +119,18 @@ pub struct SettingsUi {
     content_rect: D2D_RECT_F,
     content_h: f32,
     view_h: f32,
+    slider_drag: Option<usize>,
+    slider_tracks: Vec<(usize, D2D_RECT_F)>,
+    color_open: bool,
+    color_drag: Option<ColorDrag>,
+    picker_h: f32,
+    picker_s: f32,
+    picker_v: f32,
+    picker_bmp: Option<Bitmap>,
+    picker_hue: f32,
+    sv_rect: D2D_RECT_F,
+    hue_rect: D2D_RECT_F,
+    dirty: bool,
     items: Vec<Item>,
     info_rects: Vec<(usize, D2D_RECT_F)>,
     info_buttons: Vec<(D2D_RECT_F, &'static str)>,
@@ -131,6 +152,18 @@ impl SettingsUi {
             content_rect: rect(0.0, 0.0, 0.0, 0.0),
             content_h: 0.0,
             view_h: 0.0,
+            slider_drag: None,
+            slider_tracks: Vec::new(),
+            color_open: false,
+            color_drag: None,
+            picker_h: 0.6,
+            picker_s: 0.6,
+            picker_v: 0.9,
+            picker_bmp: None,
+            picker_hue: -1.0,
+            sv_rect: rect(0.0, 0.0, 0.0, 0.0),
+            hue_rect: rect(0.0, 0.0, 0.0, 0.0),
+            dirty: false,
             items: Vec::new(),
             info_rects: Vec::new(),
             info_buttons: Vec::new(),
@@ -146,6 +179,9 @@ impl SettingsUi {
         self.target = 1.0;
         self.scroll = 0.0;
         self.mouse = None;
+        self.slider_drag = None;
+        self.color_drag = None;
+        self.dirty = false;
         self.info_hover = None;
         self.info_pinned = false;
     }
@@ -189,17 +225,24 @@ impl SettingsUi {
         let header_h = 54.0 * d;
         let footer_h = 58.0 * d;
         let formats_rows = FORMAT_GROUPS.len().div_ceil(3) as f32;
-        let tint_row = if s.background == BackgroundMode::TintedAcrylic {
-            1.0
+        let bg_rows = match s.background {
+            BackgroundMode::Acrylic => 2.0,
+            BackgroundMode::ImageBlur => 1.0,
+            BackgroundMode::Black => 0.0,
+        };
+        let color_row = if s.background != BackgroundMode::Black { 1.0 } else { 0.0 };
+        let picker_h = if self.color_open && s.background != BackgroundMode::Black {
+            176.0 * d
         } else {
             0.0
         };
         let content_h = 10.0 * d
             + sec_h
-            + (3.0 + tint_row) * row_h
+            + (3.0 + bg_rows + color_row) * row_h
+            + picker_h
             + gap
             + sec_h
-            + 6.0 * row_h
+            + 7.0 * row_h
             + gap
             + sec_h
             + formats_rows * 30.0 * d
@@ -219,6 +262,7 @@ impl SettingsUi {
         self.scroll = self.scroll.clamp(0.0, max_scroll);
 
         self.items.clear();
+        self.slider_tracks.clear();
         self.info_rects.clear();
         self.info_buttons.clear();
 
@@ -304,45 +348,46 @@ impl SettingsUi {
             r, t("背景", "Background"),
             &[
                 t("亚克力", "Acrylic"),
-                "Mica",
-                "Mica Alt",
-                t("带色", "Tint"),
                 t("图片模糊", "Blur"),
                 t("纯黑", "Black"),
             ],
             match s.background {
                 BackgroundMode::Acrylic => 0,
-                BackgroundMode::Mica => 1,
-                BackgroundMode::MicaAlt => 2,
-                BackgroundMode::TintedAcrylic => 3,
-                BackgroundMode::ImageBlur => 4,
-                BackgroundMode::Black => 5,
+                BackgroundMode::ImageBlur => 1,
+                BackgroundMode::Black => 2,
             },
             9, left, right, cy, row_h, d, a,
         );
         cy += row_h;
-        if s.background == BackgroundMode::TintedAcrylic {
-            self.row_segment(
-                r, t("颜色", "Colour"),
-                &[
-                    t("自动", "Auto"),
-                    t("蓝", "Blue"),
-                    t("紫", "Purple"),
-                    t("绿", "Green"),
-                    t("橙", "Orange"),
-                    t("粉", "Pink"),
-                ],
-                match s.tint {
-                    TintColor::Auto => 0,
-                    TintColor::Blue => 1,
-                    TintColor::Purple => 2,
-                    TintColor::Green => 3,
-                    TintColor::Orange => 4,
-                    TintColor::Pink => 5,
-                },
-                10, left, right, cy, row_h, d, a,
-            );
+        match s.background {
+            BackgroundMode::Acrylic => {
+                self.row_slider(
+                    r, t("明度", "Brightness"), s.acrylic_brightness, 20,
+                    left, right, cy, row_h, d, a,
+                );
+                cy += row_h;
+                self.row_slider(
+                    r, t("透明度", "Transparency"), s.acrylic_opacity, 21,
+                    left, right, cy, row_h, d, a,
+                );
+                cy += row_h;
+            }
+            BackgroundMode::ImageBlur => {
+                self.row_slider(
+                    r, t("明度", "Brightness"), s.image_blur_brightness, 22,
+                    left, right, cy, row_h, d, a,
+                );
+                cy += row_h;
+            }
+            BackgroundMode::Black => {}
+        }
+        if s.background != BackgroundMode::Black {
+            self.row_color(r, s, left, right, cy, row_h, d, a);
             cy += row_h;
+            if self.color_open {
+                self.draw_color_picker(r, s, left, right, cy, d, a);
+                cy += 176.0 * d;
+            }
         }
         cy += gap;
 
@@ -384,6 +429,19 @@ impl SettingsUi {
             t("详情默认展示", "Show details by default"),
             s.details_default,
             8,
+            left,
+            right,
+            cy,
+            row_h,
+            d,
+            a,
+        );
+        cy += row_h;
+        self.row_toggle(
+            r,
+            t("启动时全屏", "Start fullscreen"),
+            s.start_fullscreen,
+            11,
             left,
             right,
             cy,
@@ -744,17 +802,274 @@ impl SettingsUi {
         self.items.push(Item { rect: tr, kind: Kind::Toggle { slot } });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn row_slider(
+        &mut self,
+        r: &mut Renderer,
+        label: &str,
+        value: f32,
+        slot: usize,
+        left: f32,
+        right: f32,
+        y: f32,
+        row_h: f32,
+        d: f32,
+        a: f32,
+    ) {
+        let cy = y + row_h * 0.5;
+        r.text(
+            label,
+            rect(left, cy - 10.0 * d, 170.0 * d, 20.0 * d),
+            13.0 * d,
+            fade(TEXT, a),
+            Align::Left,
+        )
+        .ok();
+        let v = value.clamp(0.0, 1.0);
+        let track = rect(right - 190.0 * d, cy - 3.0 * d, 150.0 * d, 6.0 * d);
+        r.fill_round(track, 3.0 * d, fade(Color::rgba(255, 255, 255, 0.14), a));
+        let fill = rect(track.left, track.top, (track.right - track.left) * v, track.bottom - track.top);
+        r.fill_round(fill, 3.0 * d, fade(Color::rgba(255, 255, 255, 0.72), a));
+        let kx = track.left + (track.right - track.left) * v;
+        r.fill_round(
+            rect(kx - 6.0 * d, cy - 6.0 * d, 12.0 * d, 12.0 * d),
+            6.0 * d,
+            fade(Color::rgba(255, 255, 255, 0.96), a),
+        );
+        r.text(
+            &format!("{:.0}%", v * 100.0),
+            rect(right - 30.0 * d, cy - 10.0 * d, 30.0 * d, 20.0 * d),
+            11.0 * d,
+            fade(DIMTEXT, a),
+            Align::Center,
+        )
+        .ok();
+        self.slider_tracks.push((slot, track));
+        self.items.push(Item {
+            rect: track,
+            kind: Kind::Slider { slot },
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn row_color(
+        &mut self,
+        r: &mut Renderer,
+        s: &Settings,
+        left: f32,
+        right: f32,
+        y: f32,
+        row_h: f32,
+        d: f32,
+        a: f32,
+    ) {
+        let cy = y + row_h * 0.5;
+        r.text(
+            t("颜色", "Colour"),
+            rect(left, cy - 10.0 * d, 170.0 * d, 20.0 * d),
+            13.0 * d,
+            fade(TEXT, a),
+            Align::Left,
+        )
+        .ok();
+        let preset_count = 6.0;
+        let gap = 8.0 * d;
+        let sw = 22.0 * d;
+        let custom_w = 60.0 * d;
+        let mut x = right - (preset_count * (sw + gap) + custom_w + gap);
+        for opt in 0..6usize {
+            let tint = tint_for_opt(opt);
+            let selected = s.background_tint == tint;
+            let cr = rect(x, cy - sw * 0.5, sw, sw);
+            if selected {
+                r.fill_round(
+                    rect(cr.left - 2.0 * d, cr.top - 2.0 * d, (cr.right - cr.left) + 4.0 * d, (cr.bottom - cr.top) + 4.0 * d),
+                    (sw + 4.0 * d) * 0.5,
+                    fade(Color::rgba(255, 255, 255, 0.92), a),
+                );
+            }
+            if let Some((rr, gg, bb)) = tint.rgb() {
+                r.fill_round(cr, sw * 0.5, Color::rgba(rr, gg, bb, 1.0));
+            } else {
+                r.fill_round(cr, sw * 0.5, fade(Color::rgba(255, 255, 255, 0.08), a));
+                r.line(
+                    cr.left + 5.0 * d,
+                    cr.top + sw - 5.0 * d,
+                    cr.right - 5.0 * d,
+                    cr.top + 5.0 * d,
+                    fade(Color::rgba(255, 255, 255, 0.55), a),
+                    1.5 * d,
+                );
+            }
+            self.items.push(Item {
+                rect: cr,
+                kind: Kind::ColorPreset { opt },
+            });
+            x += sw + gap;
+        }
+        let custom = rect(x, cy - 13.0 * d, custom_w, 26.0 * d);
+        let custom_selected = matches!(s.background_tint, BackgroundTint::Custom(..));
+        if custom_selected || self.color_open {
+            r.fill_round(custom, 6.0 * d, fade(SELECT, a));
+        }
+        r.text(
+            t("自定义", "Custom"),
+            rect(custom.left, custom.top, custom.right - custom.left, custom.bottom - custom.top),
+            10.5 * d,
+            fade(if custom_selected { TEXT } else { DIMTEXT }, a),
+            Align::Center,
+        )
+        .ok();
+        self.items.push(Item {
+            rect: custom,
+            kind: Kind::ColorPreset { opt: 6 },
+        });
+    }
+
+    fn draw_color_picker(
+        &mut self,
+        r: &mut Renderer,
+        _s: &Settings,
+        left: f32,
+        right: f32,
+        y: f32,
+        d: f32,
+        a: f32,
+    ) {
+        let size = 140.0 * d;
+        let sv = rect(left, y + 4.0 * d, size, size);
+        let hue = rect(sv.right + 14.0 * d, sv.top, 16.0 * d, size);
+        self.sv_rect = sv;
+        self.hue_rect = hue;
+        if self.picker_bmp.is_none() || (self.picker_hue - self.picker_h).abs() > 0.001 {
+            let n = 128u32;
+            let mut buf = vec![0u8; (n * n * 4) as usize];
+            for yy in 0..n {
+                let v = 1.0 - yy as f32 / (n - 1) as f32;
+                for xx in 0..n {
+                    let sat = xx as f32 / (n - 1) as f32;
+                    let (rr, gg, bb) = hsv_to_rgb(self.picker_h, sat, v);
+                    let o = ((yy * n + xx) * 4) as usize;
+                    buf[o] = bb;
+                    buf[o + 1] = gg;
+                    buf[o + 2] = rr;
+                    buf[o + 3] = 255;
+                }
+            }
+            if let Ok(bmp) = r.upload(n, n, &buf) {
+                self.picker_bmp = Some(bmp);
+                self.picker_hue = self.picker_h;
+            }
+        }
+        r.fill_round(sv, 6.0 * d, fade(Color::rgba(255, 255, 255, 0.05), a));
+        if let Some(bmp) = &self.picker_bmp {
+            r.image(bmp, sv, 1.0, true);
+        }
+        r.stroke_round(sv, 6.0 * d, fade(FAINT, a), 1.0);
+        for i in 0..48 {
+            let h = i as f32 / 47.0;
+            let (rr, gg, bb) = hsv_to_rgb(h, 1.0, 1.0);
+            r.fill(
+                rect(
+                    hue.left,
+                    hue.top + (hue.bottom - hue.top) * i as f32 / 48.0,
+                    hue.right - hue.left,
+                    (hue.bottom - hue.top) / 47.0 + 1.0,
+                ),
+                Color::rgba(rr, gg, bb, 1.0),
+            );
+        }
+        r.stroke_round(hue, 6.0 * d, fade(FAINT, a), 1.0);
+        let sx = sv.left + (sv.right - sv.left) * self.picker_s;
+        let sy = sv.top + (sv.bottom - sv.top) * (1.0 - self.picker_v);
+        r.stroke_round(
+            rect(sx - 7.0 * d, sy - 7.0 * d, 14.0 * d, 14.0 * d),
+            7.0 * d,
+            fade(Color::rgba(255, 255, 255, 0.96), a),
+            2.0 * d,
+        );
+        let hy = hue.top + (hue.bottom - hue.top) * self.picker_h;
+        r.line(
+            hue.left - 3.0 * d,
+            hy,
+            hue.right + 3.0 * d,
+            hy,
+            fade(Color::rgba(255, 255, 255, 0.96), a),
+            2.0 * d,
+        );
+        let (rr, gg, bb) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+        r.text(
+            &format!("#{rr:02X}{gg:02X}{bb:02X}"),
+            rect(hue.right + 18.0 * d, sv.top + 4.0 * d, 105.0 * d, 20.0 * d),
+            11.0 * d,
+            fade(TEXT, a),
+            Align::Left,
+        )
+        .ok();
+        r.text(
+            t("拖动方块和色相条选色", "Drag the square and hue bar"),
+            rect(hue.right + 18.0 * d, sv.top + 30.0 * d, 110.0 * d, 36.0 * d),
+            9.0 * d,
+            fade(DIMTEXT, a),
+            Align::Left,
+        )
+        .ok();
+        let done = rect(right - 58.0 * d, sv.top + size - 26.0 * d, 58.0 * d, 24.0 * d);
+        r.fill_round(done, 6.0 * d, fade(HOVER, a));
+        r.text(
+            t("完成", "Done"),
+            rect(done.left, done.top, done.right - done.left, done.bottom - done.top),
+            10.0 * d,
+            fade(TEXT, a),
+            Align::Center,
+        )
+        .ok();
+        self.items.push(Item {
+            rect: done,
+            kind: Kind::ColorDone,
+        });
+    }
+
     fn hover_rect(&self, rect: D2D_RECT_F) -> bool {
         self.mouse
             .map(|(x, y)| contains(rect, x, y))
             .unwrap_or(false)
     }
 
-    pub fn on_move(&mut self, x: f32, y: f32) -> bool {
+    pub fn on_move(&mut self, x: f32, y: f32, s: &mut Settings) -> bool {
         if !self.open {
             return false;
         }
         self.mouse = Some((x, y));
+        if let Some(slot) = self.slider_drag {
+            if let Some((_, track)) = self.slider_tracks.iter().find(|(s, _)| *s == slot) {
+                let value = ((x - track.left) / (track.right - track.left).max(1.0)).clamp(0.0, 1.0);
+                set_slider_value(s, slot, value);
+                self.dirty = true;
+            }
+            return true;
+        }
+        if let Some(drag) = self.color_drag {
+            match drag {
+                ColorDrag::Sv => {
+                    if (self.sv_rect.right - self.sv_rect.left) > 1.0 && (self.sv_rect.bottom - self.sv_rect.top) > 1.0 {
+                        self.picker_s = ((x - self.sv_rect.left) / (self.sv_rect.right - self.sv_rect.left)).clamp(0.0, 1.0);
+                        self.picker_v =
+                            (1.0 - (y - self.sv_rect.top) / (self.sv_rect.bottom - self.sv_rect.top)).clamp(0.0, 1.0);
+                    }
+                }
+                ColorDrag::Hue => {
+                    if (self.hue_rect.bottom - self.hue_rect.top) > 1.0 {
+                        self.picker_h =
+                            ((y - self.hue_rect.top) / (self.hue_rect.bottom - self.hue_rect.top)).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            let (r, g, b) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+            s.background_tint = BackgroundTint::Custom(r, g, b);
+            self.dirty = true;
+            return true;
+        }
         if self.info_pinned {
             return true;
         }
@@ -788,6 +1103,15 @@ impl SettingsUi {
         true
     }
 
+    pub fn on_up(&mut self) {
+        self.slider_drag = None;
+        self.color_drag = None;
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
     pub fn on_down(&mut self, x: f32, y: f32, s: &mut Settings) -> Action {
         if !self.open {
             return Action::None;
@@ -796,6 +1120,27 @@ impl SettingsUi {
             crate::log::line(&format!("settings down {x:.0},{y:.0} outside"));
             self.hide();
             return Action::Close;
+        }
+        if self.color_open {
+            if contains(self.sv_rect, x, y) {
+                self.color_drag = Some(ColorDrag::Sv);
+                self.picker_s = ((x - self.sv_rect.left) / (self.sv_rect.right - self.sv_rect.left).max(1.0)).clamp(0.0, 1.0);
+                self.picker_v =
+                    (1.0 - (y - self.sv_rect.top) / (self.sv_rect.bottom - self.sv_rect.top).max(1.0)).clamp(0.0, 1.0);
+                let (r, g, b) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+                s.background_tint = BackgroundTint::Custom(r, g, b);
+                self.dirty = true;
+                return Action::Changed;
+            }
+            if contains(self.hue_rect, x, y) {
+                self.color_drag = Some(ColorDrag::Hue);
+                self.picker_h =
+                    ((y - self.hue_rect.top) / (self.hue_rect.bottom - self.hue_rect.top).max(1.0)).clamp(0.0, 1.0);
+                let (r, g, b) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+                s.background_tint = BackgroundTint::Custom(r, g, b);
+                self.dirty = true;
+                return Action::Changed;
+            }
         }
         if let Some((_, id)) = self
             .info_buttons
@@ -829,6 +1174,42 @@ impl SettingsUi {
         match self.items[i].kind {
             Kind::Segment { slot, opt } => {
                 set_segment(s, slot, opt);
+                if slot == 9 && opt == 2 {
+                    self.color_open = false;
+                }
+                self.dirty = true;
+                Action::Changed
+            }
+            Kind::Slider { slot } => {
+                if let Some((_, track)) = self.slider_tracks.iter().find(|(s, _)| *s == slot) {
+                    let value = ((x - track.left) / (track.right - track.left).max(1.0)).clamp(0.0, 1.0);
+                    set_slider_value(s, slot, value);
+                    self.slider_drag = Some(slot);
+                    self.dirty = true;
+                }
+                Action::Changed
+            }
+            Kind::ColorPreset { opt } => {
+                if opt == 6 {
+                    let (r, g, b) = match s.background_tint {
+                        BackgroundTint::Custom(r, g, b) => (r, g, b),
+                        _ => (120, 160, 255),
+                    };
+                    let (h, sat, v) = rgb_to_hsv(r, g, b);
+                    self.picker_h = h;
+                    self.picker_s = sat;
+                    self.picker_v = v;
+                    self.color_open = true;
+                    s.background_tint = BackgroundTint::Custom(r, g, b);
+                } else {
+                    s.background_tint = tint_for_opt(opt);
+                    self.color_open = false;
+                }
+                self.dirty = true;
+                Action::Changed
+            }
+            Kind::ColorDone => {
+                self.color_open = false;
                 Action::Changed
             }
             Kind::Toggle { slot } => {
@@ -838,6 +1219,8 @@ impl SettingsUi {
                     s.nav_bar = !s.nav_bar;
                 } else if slot == 8 {
                     s.details_default = !s.details_default;
+                } else if slot == 11 {
+                    s.start_fullscreen = !s.start_fullscreen;
                 }
                 Action::Changed
             }
@@ -886,6 +1269,68 @@ impl SettingsUi {
     }
 }
 
+fn tint_for_opt(opt: usize) -> BackgroundTint {
+    match opt {
+        1 => BackgroundTint::Blue,
+        2 => BackgroundTint::Purple,
+        3 => BackgroundTint::Green,
+        4 => BackgroundTint::Orange,
+        5 => BackgroundTint::Pink,
+        _ => BackgroundTint::None,
+    }
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let i = h.floor() as i32;
+    let f = h - i as f32;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
+    let (r, g, b) = match i {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    (
+        (r * 255.0).round() as u8,
+        (g * 255.0).round() as u8,
+        (b * 255.0).round() as u8,
+    )
+}
+
+fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let r = r as f32 / 255.0;
+    let g = g as f32 / 255.0;
+    let b = b as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d < 0.0001 {
+        0.0
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.0) / 6.0
+    } else if max == g {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    (h, if max <= 0.0001 { 0.0 } else { d / max }, max)
+}
+
+fn set_slider_value(s: &mut Settings, slot: usize, value: f32) {
+    let v = value.clamp(0.0, 1.0);
+    match slot {
+        20 => s.acrylic_brightness = v,
+        21 => s.acrylic_opacity = v,
+        22 => s.image_blur_brightness = v,
+        _ => {}
+    }
+}
+
 fn contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
@@ -917,21 +1362,8 @@ fn set_segment(s: &mut Settings, slot: usize, opt: usize) {
         9 => {
             s.background = [
                 BackgroundMode::Acrylic,
-                BackgroundMode::Mica,
-                BackgroundMode::MicaAlt,
-                BackgroundMode::TintedAcrylic,
                 BackgroundMode::ImageBlur,
                 BackgroundMode::Black,
-            ][opt];
-        }
-        10 => {
-            s.tint = [
-                TintColor::Auto,
-                TintColor::Blue,
-                TintColor::Purple,
-                TintColor::Green,
-                TintColor::Orange,
-                TintColor::Pink,
             ][opt];
         }
         _ => {}

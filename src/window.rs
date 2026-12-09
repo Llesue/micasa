@@ -416,10 +416,7 @@ pub fn set_backdrop(hwnd: HWND, mode: crate::settings::BackgroundMode) -> bool {
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
         let kind: u32 = match mode {
-            BackgroundMode::Mica => 2,        // DWMSBT_MAINWINDOW
-            BackgroundMode::MicaAlt => 4,     // DWMSBT_TABBEDWINDOW
-            BackgroundMode::Acrylic
-            | BackgroundMode::TintedAcrylic => 3, // DWMSBT_TRANSIENTWINDOW
+            BackgroundMode::Acrylic => 3, // DWMSBT_TRANSIENTWINDOW
             BackgroundMode::ImageBlur | BackgroundMode::Black => 1, // DWMSBT_NONE
         };
         if DwmSetWindowAttribute(

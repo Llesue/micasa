@@ -1214,6 +1214,66 @@ fn decode_one(
                 .unwrap_or_default()
         ));
 
+        // CMYK crop 必须先把裁剪区按 CMYK 读出来交给 lcms2；不能让 WIC
+        // 的 scaler 直接输出 PBGRA，否则 100% 会和 fit 路径产生细微色差。
+        if is_cmyk {
+            if let Some(c) = src_crop {
+                if let Ok(clipper) = factory.CreateBitmapClipper() {
+                    let rect = WICRect {
+                        X: c.x as i32,
+                        Y: c.y as i32,
+                        Width: c.w as i32,
+                        Height: c.h as i32,
+                    };
+                    if clipper.Initialize(&frame, &rect).is_ok() {
+                        if let Ok(source) = clipper.cast::<IWICBitmapSource>() {
+                            if source
+                                .GetPixelFormat()
+                                .map(|pf| pf == GUID_WICPixelFormat32bppCMYK)
+                                .unwrap_or(false)
+                            {
+                                let stride = c.w * 4;
+                                let mut raw = vec![0u8; (stride * c.h) as usize];
+                                if source
+                                    .CopyPixels(std::ptr::null(), stride, &mut raw)
+                                    .is_ok()
+                                {
+                                    if let Ok(out) = cmyk_to_bgra(icc.as_deref(), &raw, c.w, c.h)
+                                    {
+                                        match scale_bgra(factory, &out, c.w, c.h, tw, th) {
+                                            Ok((out, ow, oh)) => {
+                                                crate::log::line(&format!(
+                                                    "cmyk crop lcms {}x{} -> {}x{} at {},{}",
+                                                    c.w, c.h, ow, oh, c.x, c.y
+                                                ));
+                                                return Ok(frame_from_pixels(
+                                                    gen,
+                                                    refine,
+                                                    out,
+                                                    ow,
+                                                    oh,
+                                                    orientation,
+                                                    sw,
+                                                    sh,
+                                                    page,
+                                                    page_count,
+                                                    rotate,
+                                                    path,
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                crate::log::line(&format!("cmyk crop scale failed: {e}"))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 有裁剪先裁源矩形，再按目标尺寸缩放；尺寸没变就不多拷一次。
         let source: IWICBitmapSource = if let Some(c) = src_crop {
             let clipper = factory.CreateBitmapClipper().map_err(|e| e.to_string())?;
@@ -1390,6 +1450,44 @@ pub fn decode_for_print(
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("{}: {e}", t("WIC 初始化失败", "WIC init failed")))?;
         decode_one(&factory, path, 0, max_side, true, page, None)
+    }
+}
+
+fn scale_bgra(
+    factory: &IWICImagingFactory,
+    buf: &[u8],
+    w: u32,
+    h: u32,
+    tw: u32,
+    th: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if w == tw && h == th {
+        return Ok((buf.to_vec(), w, h));
+    }
+    unsafe {
+        let bitmap = factory
+            .CreateBitmapFromMemory(
+                w,
+                h,
+                &GUID_WICPixelFormat32bppPBGRA,
+                w * 4,
+                buf,
+            )
+            .map_err(|e| e.to_string())?;
+        let scaler = factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
+        scaler
+            .Initialize(
+                &bitmap,
+                tw,
+                th,
+                WICBitmapInterpolationModeHighQualityCubic,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut out = vec![0u8; (tw * th * 4) as usize];
+        scaler
+            .CopyPixels(std::ptr::null(), tw * 4, &mut out)
+            .map_err(|e| e.to_string())?;
+        Ok((out, tw, th))
     }
 }
 

@@ -51,24 +51,26 @@ pub enum OpenZoom {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TintColor {
-    Auto,
+pub enum BackgroundTint {
+    None,
     Blue,
     Purple,
     Green,
     Orange,
     Pink,
+    Custom(u8, u8, u8),
 }
 
-impl TintColor {
+impl BackgroundTint {
     pub fn rgb(self) -> Option<(u8, u8, u8)> {
         match self {
-            TintColor::Auto => None,
-            TintColor::Blue => Some((58, 120, 255)),
-            TintColor::Purple => Some((146, 92, 255)),
-            TintColor::Green => Some((52, 190, 138)),
-            TintColor::Orange => Some((255, 148, 72)),
-            TintColor::Pink => Some((255, 94, 154)),
+            BackgroundTint::None => None,
+            BackgroundTint::Blue => Some((58, 120, 255)),
+            BackgroundTint::Purple => Some((146, 92, 255)),
+            BackgroundTint::Green => Some((52, 190, 138)),
+            BackgroundTint::Orange => Some((255, 148, 72)),
+            BackgroundTint::Pink => Some((255, 94, 154)),
+            BackgroundTint::Custom(r, g, b) => Some((r, g, b)),
         }
     }
 }
@@ -76,9 +78,6 @@ impl TintColor {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BackgroundMode {
     Acrylic,
-    Mica,
-    MicaAlt,
-    TintedAcrylic,
     ImageBlur,
     Black,
 }
@@ -90,20 +89,21 @@ pub struct FormatGroup {
 
 /// 顺序必须和 Settings::formats 的下标一致。
 pub const FORMAT_GROUPS: &[FormatGroup] = &[
+    // 默认开启的格式放前面；默认关闭的格式统一放到最后。
     FormatGroup { key: "jpeg", exts: &["jpg", "jpeg", "jpe", "jfif"] },
     FormatGroup { key: "png", exts: &["png", "apng"] },
     FormatGroup { key: "gif", exts: &["gif"] },
     FormatGroup { key: "bmp", exts: &["bmp"] },
     FormatGroup { key: "tiff", exts: &["tif", "tiff"] },
     FormatGroup { key: "webp", exts: &["webp"] },
-    // WebP 动画和静态 WebP 共用 .webp 扩展名，靠文件头区分；不参与 allows_ext
-    FormatGroup { key: "webp_anim", exts: &[] },
-    FormatGroup { key: "heic", exts: &["heic", "heif"] },
-    FormatGroup { key: "avif", exts: &["avif"] },
     FormatGroup { key: "ico", exts: &["ico"] },
     FormatGroup { key: "jxr", exts: &["jxr", "wdp", "hdp"] },
     FormatGroup { key: "dds", exts: &["dds"] },
     FormatGroup { key: "svg", exts: &["svg", "svgz"] },
+    // WebP 动画和静态 WebP 共用 .webp 扩展名，靠文件头区分；不参与 allows_ext
+    FormatGroup { key: "webp_anim", exts: &[] },
+    FormatGroup { key: "heic", exts: &["heic", "heif"] },
+    FormatGroup { key: "avif", exts: &["avif"] },
     FormatGroup {
         key: "raw",
         exts: &[
@@ -124,9 +124,13 @@ pub struct Settings {
     pub wrap: bool,
     pub nav_bar: bool,
     pub details_default: bool,
+    pub start_fullscreen: bool,
     pub open_zoom: OpenZoom,
     pub background: BackgroundMode,
-    pub tint: TintColor,
+    pub background_tint: BackgroundTint,
+    pub acrylic_brightness: f32,
+    pub acrylic_opacity: f32,
+    pub image_blur_brightness: f32,
 }
 
 impl Default for Settings {
@@ -141,9 +145,13 @@ impl Default for Settings {
             wrap: false,
             nav_bar: false,
             details_default: false,
+            start_fullscreen: true,
             open_zoom: OpenZoom::Smart,
             background: BackgroundMode::Acrylic,
-            tint: TintColor::Auto,
+            background_tint: BackgroundTint::None,
+            acrylic_brightness: 1.0,
+            acrylic_opacity: 1.0,
+            image_blur_brightness: 1.0,
         }
     }
 }
@@ -243,6 +251,9 @@ impl Settings {
                 "details_default" => {
                     s.details_default = matches!(value, "1" | "true" | "yes" | "on");
                 }
+                "start_fullscreen" => {
+                    s.start_fullscreen = !matches!(value, "0" | "false" | "no" | "off");
+                }
                 "open_zoom" => {
                     s.open_zoom = match value {
                         "fit" => OpenZoom::Fit,
@@ -255,23 +266,58 @@ impl Settings {
                 }
                 "background" => {
                     s.background = match value {
-                        "mica" => BackgroundMode::Mica,
-                        "mica_alt" => BackgroundMode::MicaAlt,
-                        "tinted_acrylic" => BackgroundMode::TintedAcrylic,
                         "image_blur" => BackgroundMode::ImageBlur,
                         "black" => BackgroundMode::Black,
+                        // v10：Mica / Mica Alt / 带色亚克力统一回退到亚克力
+                        "mica" | "mica_alt" | "tinted_acrylic" => BackgroundMode::Acrylic,
                         _ => BackgroundMode::Acrylic,
                     };
                 }
                 "tint" => {
-                    s.tint = match value {
-                        "blue" => TintColor::Blue,
-                        "purple" => TintColor::Purple,
-                        "green" => TintColor::Green,
-                        "orange" => TintColor::Orange,
-                        "pink" => TintColor::Pink,
-                        _ => TintColor::Auto,
+                    s.background_tint = match value {
+                        "blue" => BackgroundTint::Blue,
+                        "purple" => BackgroundTint::Purple,
+                        "green" => BackgroundTint::Green,
+                        "orange" => BackgroundTint::Orange,
+                        "pink" => BackgroundTint::Pink,
+                        _ => BackgroundTint::None,
                     };
+                }
+                "background_tint" => {
+                    s.background_tint = if let Some(hex) = value.strip_prefix('#') {
+                        if hex.len() == 6 {
+                            if let (Ok(r), Ok(g), Ok(b)) = (
+                                u8::from_str_radix(&hex[0..2], 16),
+                                u8::from_str_radix(&hex[2..4], 16),
+                                u8::from_str_radix(&hex[4..6], 16),
+                            ) {
+                                BackgroundTint::Custom(r, g, b)
+                            } else {
+                                BackgroundTint::None
+                            }
+                        } else {
+                            BackgroundTint::None
+                        }
+                    } else {
+                        match value {
+                            "blue" => BackgroundTint::Blue,
+                            "purple" => BackgroundTint::Purple,
+                            "green" => BackgroundTint::Green,
+                            "orange" => BackgroundTint::Orange,
+                            "pink" => BackgroundTint::Pink,
+                            _ => BackgroundTint::None,
+                        }
+                    };
+                }
+                "acrylic_brightness" => {
+                    s.acrylic_brightness = value.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
+                }
+                "acrylic_opacity" => {
+                    s.acrylic_opacity = value.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
+                }
+                "image_blur_brightness" => {
+                    s.image_blur_brightness =
+                        value.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
                 }
                 _ => {}
             }
@@ -340,6 +386,14 @@ impl Settings {
             }
             migrated = true;
         }
+        if version < 10 {
+            // v10：删除 Mica / Mica Alt / 带色亚克力；统一背景调节参数。
+            if matches!(s.background, BackgroundMode::Acrylic) {
+                // 旧 tinted_acrylic 的 tint 已由上面的 tint 键读入。
+                crate::log::line("settings migrate: background v10");
+            }
+            migrated = true;
+        }
         crate::i18n::set(s.lang);
         if migrated {
             s.save();
@@ -353,7 +407,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=9\n");
+        let mut out = String::from("# micasa settings\nversion=10\n");
         out.push_str(&format!("lang={}\n", match self.lang {
             crate::i18n::Lang::Zh => "zh",
             crate::i18n::Lang::En => "en",
@@ -393,6 +447,10 @@ impl Settings {
             "details_default={}\n",
             if self.details_default { 1 } else { 0 }
         ));
+        out.push_str(&format!(
+            "start_fullscreen={}\n",
+            if self.start_fullscreen { 1 } else { 0 }
+        ));
         out.push_str(&format!("open_zoom={}\n", match self.open_zoom {
             OpenZoom::Smart => "smart",
             OpenZoom::Fit => "fit",
@@ -400,20 +458,22 @@ impl Settings {
         }));
         out.push_str(&format!("background={}\n", match self.background {
             BackgroundMode::Acrylic => "acrylic",
-            BackgroundMode::Mica => "mica",
-            BackgroundMode::MicaAlt => "mica_alt",
-            BackgroundMode::TintedAcrylic => "tinted_acrylic",
             BackgroundMode::ImageBlur => "image_blur",
             BackgroundMode::Black => "black",
         }));
-        out.push_str(&format!("tint={}\n", match self.tint {
-            TintColor::Auto => "auto",
-            TintColor::Blue => "blue",
-            TintColor::Purple => "purple",
-            TintColor::Green => "green",
-            TintColor::Orange => "orange",
-            TintColor::Pink => "pink",
-        }));
+        let tint = match self.background_tint {
+            BackgroundTint::None => "none".to_string(),
+            BackgroundTint::Blue => "blue".to_string(),
+            BackgroundTint::Purple => "purple".to_string(),
+            BackgroundTint::Green => "green".to_string(),
+            BackgroundTint::Orange => "orange".to_string(),
+            BackgroundTint::Pink => "pink".to_string(),
+            BackgroundTint::Custom(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+        };
+        out.push_str(&format!("background_tint={tint}\n"));
+        out.push_str(&format!("acrylic_brightness={:.4}\n", self.acrylic_brightness));
+        out.push_str(&format!("acrylic_opacity={:.4}\n", self.acrylic_opacity));
+        out.push_str(&format!("image_blur_brightness={:.4}\n", self.image_blur_brightness));
         if let Err(e) = std::fs::write(&path, out) {
             crate::log::line(&format!("settings save failed: {e}"));
         }

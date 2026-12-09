@@ -344,6 +344,15 @@ struct App {
     crop_failed: bool,
     crop_key: Option<(u32, u32, u32, u32, u32)>,
     image_dims: (f64, f64),
+    // UI 显示快照：切图时保持上一张的详情/文件名/按钮，等新帧和详情就绪再整体替换。
+    ui_path: PathBuf,
+    ui_index: usize,
+    ui_dims: (f64, f64),
+    ui_rotate: crate::rotate::Support,
+    ui_has_frame: bool,
+    prev_hold: bool,
+    appear_dur: f32,
+    nav_present_pending: bool,
 
     renderer: Renderer,
     backdrop: Option<Bitmap>,
@@ -388,7 +397,6 @@ struct App {
     system_bg: bool,
     bg_blur: Option<Bitmap>,
     bg_blur_dims: (u32, u32),
-    bg_tint: Option<(u8, u8, u8)>,
     prev: Option<Loaded>,
     transition: f32,
     transition_dur: f32,
@@ -491,28 +499,42 @@ pub fn run(path: PathBuf) -> Result<()> {
     }
     crate::window::register_class()?;
 
-    let start = RECT {
-        left: 0,
-        top: 0,
-        right: 960,
-        bottom: 640,
-    };
-    let hwnd = crate::window::create(true, start)?;
+    let settings = Settings::load();
     let mon = crate::window::monitor_at_cursor();
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            mon.left,
-            mon.top,
-            mon.right - mon.left,
-            mon.bottom - mon.top,
-            SWP_NOACTIVATE,
-        );
+    let env_window = std::env::var_os("MICASA_WINMODE").is_some();
+    let setting_window = !settings.start_fullscreen && !env_window;
+    let start_window = env_window || setting_window;
+    let start = if start_window {
+        let mon_w = (mon.right - mon.left).max(64);
+        let mon_h = (mon.bottom - mon.top).max(64);
+        let ww = (mon_w * 3 / 4).clamp(800, 1400);
+        let wh = (mon_h * 3 / 4).clamp(600, 900);
+        RECT {
+            left: mon.left + (mon_w - ww) / 2,
+            top: mon.top + (mon_h - wh) / 2,
+            right: mon.left + (mon_w - ww) / 2 + ww,
+            bottom: mon.top + (mon_h - wh) / 2 + wh,
+        }
+    } else {
+        mon
+    };
+    let hwnd = crate::window::create(!start_window, start)?;
+    if !start_window {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                mon.left,
+                mon.top,
+                mon.right - mon.left,
+                mon.bottom - mon.top,
+                SWP_NOACTIVATE,
+            );
+        }
     }
     let (w, h) = (
-        (mon.right - mon.left).max(64) as u32,
-        (mon.bottom - mon.top).max(64) as u32,
+        (start.right - start.left).max(64) as u32,
+        (start.bottom - start.top).max(64) as u32,
     );
     let mut renderer = Renderer::new(hwnd, w, h)?;
     log::line(&format!("renderer ok {}x{}", w, h));
@@ -532,15 +554,16 @@ pub fn run(path: PathBuf) -> Result<()> {
     let pano_decoder = Decoder::spawn(hwnd);
     let thumb_worker = ThumbWorker::spawn(hwnd);
     let scanner = Scanner::spawn(hwnd);
-    let settings = Settings::load();
     let details_default = settings.details_default;
     let animations = crate::window::animations_enabled();
     let image_anim = settings.image_anim.enabled(animations);
     let (folder, index, needs_scan) = initial_folder(&path, &settings);
+    let ui_path = path.clone();
+    let start_in_window_env = env_window && settings.start_fullscreen;
 
     let app = App {
         hwnd,
-        mode: Mode::Fullscreen,
+        mode: if start_window { Mode::Window } else { Mode::Fullscreen },
         dpi: crate::window::dpi(hwnd),
         path,
         folder,
@@ -552,6 +575,14 @@ pub fn run(path: PathBuf) -> Result<()> {
         crop_failed: false,
         crop_key: None,
         image_dims: (0.0, 0.0),
+        ui_path,
+        ui_index: index,
+        ui_dims: (0.0, 0.0),
+        ui_rotate: crate::rotate::Support::Unknown,
+        ui_has_frame: false,
+        prev_hold: false,
+        appear_dur: 0.22,
+        nav_present_pending: false,
         renderer,
         backdrop,
         decoder,
@@ -594,7 +625,6 @@ pub fn run(path: PathBuf) -> Result<()> {
         system_bg: false,
         bg_blur: None,
         bg_blur_dims: (0, 0),
-        bg_tint: None,
         prev: None,
         transition: 1.0,
         transition_dur: 0.18,
@@ -658,7 +688,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         title_drag: None,
         shot_path: std::env::var("MICASA_SHOT").ok(),
         shot_done: false,
-        start_in_window: std::env::var_os("MICASA_WINMODE").is_some(),
+        // setting 关闭时已经在窗口模式创建；env 测试仍沿用首帧后切换的旧路径。
+        start_in_window: start_in_window_env,
         toggled_once: false,
         cover_pending: None,
         windowed_placement: None,
@@ -673,8 +704,12 @@ pub fn run(path: PathBuf) -> Result<()> {
         });
     }
 
-    enter_fullscreen(hwnd, mon);
-    log::line("fullscreen set");
+    if !start_window {
+        enter_fullscreen(hwnd, mon);
+        log::line("fullscreen set");
+    } else {
+        log::line("windowed start");
+    }
     let background = APP.with(|slot| {
         slot.borrow()
             .as_ref()
@@ -826,7 +861,7 @@ impl App {
     /// 用当前已解码像素生成低分辨率背景和主色，不额外解码。
     fn update_background_art(&mut self, pixels: &[u8], w: u32, h: u32) {
         let mode = self.settings.background;
-        if !matches!(mode, BackgroundMode::ImageBlur | BackgroundMode::TintedAcrylic)
+        if mode != BackgroundMode::ImageBlur
             || w == 0
             || h == 0
             || pixels.len() < (w as usize * h as usize * 4)
@@ -840,8 +875,6 @@ impl App {
         let bw = ((w as f64 * scale).round() as u32).max(1);
         let bh = ((h as f64 * scale).round() as u32).max(1);
         let mut buf = vec![0u8; (bw * bh * 4) as usize];
-        let mut sum = [0u64; 3];
-        let mut n = 0u64;
         for y in 0..bh {
             let y0 = y as u64 * h as u64 / bh as u64;
             let y1 = ((y as u64 + 1) * h as u64 / bh as u64).max(y0 + 1);
@@ -873,18 +906,8 @@ impl App {
                 buf[o + 1] = g;
                 buf[o + 2] = r;
                 buf[o + 3] = 255;
-                sum[0] += r as u64;
-                sum[1] += g as u64;
-                sum[2] += b as u64;
-                n += 1;
             }
         }
-        let n = n.max(1);
-        self.bg_tint = Some((
-            (sum[0] / n) as u8,
-            (sum[1] / n) as u8,
-            (sum[2] / n) as u8,
-        ));
         if mode == BackgroundMode::ImageBlur {
             for _ in 0..3 {
                 crate::backdrop::box_blur(&mut buf, bw as usize, bh as usize, 6);
@@ -903,10 +926,7 @@ impl App {
     }
 
     fn refresh_background_art(&mut self) {
-        if !matches!(
-            self.settings.background,
-            BackgroundMode::ImageBlur | BackgroundMode::TintedAcrylic
-        ) {
+        if self.settings.background != BackgroundMode::ImageBlur {
             return;
         }
         let Some(frame) = self.frame.take() else { return };
@@ -1415,21 +1435,24 @@ impl App {
     fn open_current(&mut self) {
         self.gen += 1;
         // 翻页时保留上一帧，避免解码跟不上时整张图消失。
+        let scale = self.nav_anim_scale.clamp(0.0, 1.0);
         if let Some(frame) = self.frame.take() {
             self.prev = Some(frame);
             self.prev_refine = true;
+            self.prev_hold = true;
             self.transition = 1.0;
-            self.appear = 1.0;
+            self.appear_dur = (0.22 * scale).max(0.01);
+            self.appear = if scale <= 0.001 { 1.0 } else { 0.0 };
+            self.anim_logged = 0;
         } else if self.prev.is_none() {
-            // 连翻速度超过解码速度时 frame 可能还是空的；
-            // 只要上一帧还在，就不要把 appear 归零，否则整张图会淡没。
+            self.appear_dur = 0.22;
             self.appear = 0.0;
+            self.anim_logged = 0;
         }
         self.crop = None;
         self.crop_pending = false;
         self.crop_failed = false;
         self.crop_key = None;
-        self.rotate_support = crate::rotate::Support::Unknown;
         self.rot_anim = None;
         self.inverted = false;
         self.loupe_active = false;
@@ -1446,13 +1469,6 @@ impl App {
             since: Instant::now(),
         };
         self.requested_side = 0;
-        self.details = None;
-        self.details_key = None;
-        self.details_scroll = 0.0;
-        self.details_show_gps = false;
-        self.details_gps_hit = None;
-        self.details_copy_hit = None;
-        self.hist_bmp = None;
         self.gif = None;
         self.codec_prompt = None;
         self.codec_buttons.clear();
@@ -1531,7 +1547,6 @@ impl App {
             log::line("skip preview during nav hold");
             return;
         }
-        self.note_nav_frame();
         // 预览帧只是占位，主图/精修帧才算加载完成
         let settles_load = !frame.preview;
         let first = self.frame.is_none();
@@ -1576,10 +1591,7 @@ impl App {
         if frame.rotate != crate::rotate::Support::Unknown {
             self.rotate_support = frame.rotate;
         }
-        if matches!(
-            self.settings.background,
-            BackgroundMode::ImageBlur | BackgroundMode::TintedAcrylic
-        ) {
+        if self.settings.background == BackgroundMode::ImageBlur {
             self.update_background_art(&frame.pixels, frame.width, frame.height);
         }
         let analysis = sample_pixels(&frame.pixels);
@@ -1589,6 +1601,25 @@ impl App {
             .upload(frame.width, frame.height, &frame.pixels)
         {
             Ok(bitmap) => {
+                let details_target = first || was_preview;
+                let new_hist = if details_target && self.details_open {
+                    if hist.is_empty() {
+                        None
+                    } else {
+                        let buf = hist_pixels(&hist);
+                        self.renderer.upload(256, 96, &buf).ok()
+                    }
+                } else {
+                    None
+                };
+                let new_details = if details_target && self.details_open {
+                    Some(crate::details::load(
+                        &self.path,
+                        (disp.0 as u32, disp.1 as u32),
+                    ))
+                } else {
+                    None
+                };
                 self.frame = Some(Loaded {
                     bitmap,
                     width: frame.width,
@@ -1607,8 +1638,7 @@ impl App {
                     self.pano_active = false;
                     self.pano_ready = false;
                 }
-                if !frame.preview
-                    && self.pano_available
+                if self.pano_available
                     && !self.pano_auto_attempted
                     && !self.pano_active
                 {
@@ -1620,6 +1650,31 @@ impl App {
                     frame.gen, frame.width, frame.height
                 ));
                 self.requested_side = frame.width.max(frame.height);
+                if first && self.prev_hold {
+                    // 新图已经上传，旧图占位结束；新图从 appear=0 开始放大/淡入。
+                    self.prev = None;
+                    self.prev_hold = false;
+                    self.transition = 1.0;
+                }
+                if details_target {
+                    self.ui_path = self.path.clone();
+                    self.ui_index = self.index;
+                    self.ui_dims = disp;
+                    self.ui_rotate = self.rotate_support;
+                    self.ui_has_frame = true;
+                    if self.details_open {
+                        self.details = new_details;
+                        self.details_key = Some((self.path.clone(), self.gen));
+                        self.details_scroll = 0.0;
+                        self.details_show_gps = false;
+                        self.hist_bmp = new_hist;
+                    } else {
+                        self.details = None;
+                        self.details_key = None;
+                        self.hist_bmp = None;
+                    }
+                    self.film.center_pending = true;
+                }
                 let (vw, vh) = self.content();
                 if first {
                     let (iw, ih) = self.image_dims;
@@ -1680,7 +1735,6 @@ impl App {
                 if settles_load {
                     self.settle_load(Instant::now());
                 }
-                self.hist_bmp = None;
                 self.gif = None;
                 if let Some(a) = anim {
                     if a.frames.len() == a.delays.len() && !a.frames.is_empty() {
@@ -1713,12 +1767,10 @@ impl App {
                         }
                     }
                 }
-                if self.details_open {
-                    self.ensure_details();
-                }
                 self.error = None;
                 self.codec_prompt = None;
                 self.codec_buttons.clear();
+                self.nav_present_pending = self.nav_hold.is_some();
                 crate::log::line("uploaded");
                 if self.start_in_window && !self.toggled_once {
                     self.toggled_once = true;
@@ -1740,11 +1792,11 @@ impl App {
     /// 胶囊里实际显示的按钮 id。旋转不可用时不留空位。
     fn capsule_buttons(&self) -> Vec<u8> {
         let mut ids = vec![0u8];
-        if self.rotate_support == crate::rotate::Support::Supported && !self.pano_active {
+        if self.ui_rotate == crate::rotate::Support::Supported && !self.pano_active {
             ids.push(1);
             ids.push(2);
         }
-        if self.frame.is_some() {
+        if self.ui_has_frame {
             ids.push(6);
         }
         ids.extend_from_slice(&[3, 4, 5]);
@@ -2009,7 +2061,7 @@ impl App {
         self.pending_dir = delta as f32;
         self.index = next;
         self.path = self.folder[next].clone();
-        self.film.center_pending = true;
+        // 等新帧真正上屏后再移动底片条，避免画面没变、选中项先跑。
         // 当前项优先：丢掉旧位置排队中的缩略图请求，已加载的仍保留。
         self.strip_gen += 1;
         self.thumb_worker.set_gen(self.strip_gen);
@@ -2167,7 +2219,7 @@ impl App {
     fn copy_details(&mut self) {
         let mut text = String::new();
         let name = self
-            .path
+            .ui_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
@@ -2175,9 +2227,9 @@ impl App {
         text.push('\n');
         text.push_str(&format!(
             "{} x {} ({:.1} MP)\n",
-            self.image_dims.0 as u32,
-            self.image_dims.1 as u32,
-            self.image_dims.0 * self.image_dims.1 / 1e6
+            self.ui_dims.0 as u32,
+            self.ui_dims.1 as u32,
+            self.ui_dims.0 * self.ui_dims.1 / 1e6
         ));
         if let Some(details) = &self.details {
             for sec in &details.sections {
@@ -2325,7 +2377,6 @@ impl App {
         self.nav_anim_scale = 1.0;
         self.index = idx;
         self.path = self.folder[idx].clone();
-        self.film.center_pending = true;
         self.strip_gen += 1;
         self.thumb_worker.set_gen(self.strip_gen);
         self.open_current();
@@ -2495,63 +2546,48 @@ impl App {
                         self.renderer.image(bd, dst, 1.0, true);
                     }
                 }
-                self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.20));
+                let brightness = self.settings.image_blur_brightness.clamp(0.0, 1.0);
+                let extra = (1.0 - brightness) * 0.50;
+                self.renderer.fill(
+                    rect(0.0, 0.0, fw, fh),
+                    Color::rgba(0, 0, 0, 0.20 + extra),
+                );
+                if let Some((r, g, b)) = self.settings.background_tint.rgb() {
+                    self.renderer
+                        .fill(rect(0.0, 0.0, fw, fh), Color::rgba(r, g, b, 0.30));
+                }
                 return;
             }
-            _ => {}
+            BackgroundMode::Acrylic => {}
         }
 
-        // Mica / Mica Alt 用桌面快照做半透明底，保证能看见背景；
-        // 其余系统材质优先交给 DWM，失败时才退回快照。
-        if matches!(mode, BackgroundMode::Mica | BackgroundMode::MicaAlt) {
+        // Acrylic：优先 DWM 实时材质；系统材质不可用时退回桌面快照。
+        if !self.system_bg {
             self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
             if let Some(bd) = &self.backdrop {
-                let alpha = if mode == BackgroundMode::Mica { 0.48 } else { 0.58 };
                 self.renderer
-                    .image(bd, rect(0.0, 0.0, fw, fh), alpha, true);
-            }
-        } else if !self.system_bg {
-            self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
-            if let Some(bd) = &self.backdrop {
-                let alpha = match mode {
-                    BackgroundMode::Acrylic => 0.92,
-                    BackgroundMode::TintedAcrylic => 0.60,
-                    _ => 0.92,
-                };
-                self.renderer
-                    .image(bd, rect(0.0, 0.0, fw, fh), alpha, true);
+                    .image(bd, rect(0.0, 0.0, fw, fh), 0.92, true);
             }
         }
 
-        match mode {
-            BackgroundMode::Acrylic => {
-                self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.16));
-            }
-            BackgroundMode::Mica => {
-                self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(235, 219, 199, 0.12));
-                self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.06));
-            }
-            BackgroundMode::MicaAlt => {
-                self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(168, 189, 230, 0.14));
-                self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.06));
-            }
-            BackgroundMode::TintedAcrylic => {
-                if let Some((r, g, b)) = self.settings.tint.rgb().or(self.bg_tint) {
-                    self.renderer.fill(
-                        rect(0.0, 0.0, fw, fh),
-                        Color::rgba(r, g, b, 0.42),
-                    );
-                }
-                self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.12));
-            }
-            _ => {}
+        let brightness = self.settings.acrylic_brightness.clamp(0.0, 1.0);
+        let extra = (1.0 - brightness) * 0.45;
+        self.renderer.fill(
+            rect(0.0, 0.0, fw, fh),
+            Color::rgba(0, 0, 0, 0.16 + extra),
+        );
+
+        // 透明度用背景色叠加近似；DWM system backdrop 没有公开 opacity 参数。
+        let opacity = self.settings.acrylic_opacity.clamp(0.0, 1.0);
+        if opacity < 0.999 {
+            self.renderer.fill(
+                rect(0.0, 0.0, fw, fh),
+                Color(BG.0, BG.1, BG.2, (1.0 - opacity) * 0.65),
+            );
+        }
+        if let Some((r, g, b)) = self.settings.background_tint.rgb() {
+            self.renderer
+                .fill(rect(0.0, 0.0, fw, fh), Color::rgba(r, g, b, 0.35));
         }
     }
 
@@ -2731,7 +2767,7 @@ impl App {
             }
 
             let mut name = self
-                .path
+                .ui_path
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
@@ -2860,7 +2896,7 @@ impl App {
 
         let badge = if self.pano_active {
             Some("360°".to_string())
-        } else if crate::raw::is_raw(&self.path) {
+        } else if crate::raw::is_raw(&self.ui_path) {
             Some(crate::i18n::t("RAW 预览", "RAW preview").to_string())
         } else {
             None
@@ -3063,6 +3099,10 @@ impl App {
             }
         }
         let _ = self.renderer.end();
+        if self.nav_present_pending {
+            self.nav_present_pending = false;
+            self.note_nav_frame();
+        }
     }
 
     fn draw_menu(&mut self, _cw: f32, ch: f32) {
@@ -3582,7 +3622,7 @@ impl App {
             .line(px, 0.0, px, ch, Color::rgba(255, 255, 255, 0.10), 1.0);
 
         let name = self
-            .path
+            .ui_path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
@@ -3609,9 +3649,9 @@ impl App {
             .text(
                 &format!(
                     "{} × {}  ·  {:.1} MP",
-                    self.image_dims.0 as u32,
-                    self.image_dims.1 as u32,
-                    self.image_dims.0 * self.image_dims.1 / 1e6
+                    self.ui_dims.0 as u32,
+                    self.ui_dims.1 as u32,
+                    self.ui_dims.0 * self.ui_dims.1 / 1e6
                 ),
                 rect(px + pad, 112.0 * d, pw - pad * 2.0, 18.0 * d),
                 10.0 * d,
@@ -4055,7 +4095,7 @@ impl App {
         for i in first..last {
             let x = area_l + i as f32 * slot_w - self.film.scroll;
             let slot = rect(x + gap * 0.5, bar.top + 3.0 * d, slot_w - gap, slot_h);
-            let selected = i == self.index;
+            let selected = i == self.ui_index;
             self.renderer.fill_round(
                 slot,
                 4.0 * d,
@@ -4094,7 +4134,7 @@ impl App {
         }
         self.renderer.pop_clip();
 
-        let idx = format!("{} / {}", self.index + 1, self.folder.len());
+        let idx = format!("{} / {}", self.ui_index + 1, self.folder.len());
         self.renderer
             .text(
                 &idx,
@@ -4454,7 +4494,7 @@ impl App {
 
         // 只有画面已经在屏幕上时才推进出现动画，否则解码期间就播完了
         if self.appear < 1.0 && self.closing.is_none() && self.frame.is_some() {
-            self.appear = (self.appear + dt / 0.22).min(1.0);
+            self.appear = (self.appear + dt / self.appear_dur.max(0.01)).min(1.0);
             if std::env::var_os("MICASA_ANIMLOG").is_some() {
                 let step = (self.appear * 4.0) as u8;
                 if step > self.anim_logged {
@@ -4666,7 +4706,12 @@ impl App {
                     SetCursor(Some(h));
                 }
             }
-            if self.settings_ui.on_move(x, y) {
+            let redraw = self.settings_ui.on_move(x, y, &mut self.settings);
+            let dirty = self.settings_ui.take_dirty();
+            if dirty {
+                self.apply_settings_action(SettingsAction::Changed);
+            }
+            if redraw || dirty {
                 unsafe {
                     let _ = InvalidateRect(Some(self.hwnd), None, false);
                 }
@@ -5105,10 +5150,14 @@ impl App {
             }
         }
         if self.modal_click_swallow {
+            if self.settings_ui.open {
+                self.settings_ui.on_up();
+            }
             self.modal_click_swallow = false;
             return;
         }
         if self.settings_ui.open {
+            self.settings_ui.on_up();
             return;
         }
         if self.details_open && self.title_drag.is_none() {
