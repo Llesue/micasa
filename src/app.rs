@@ -3666,41 +3666,12 @@ impl App {
         self.renderer
             .line(px, 0.0, px, ch, Color::rgba(255, 255, 255, 0.10), 1.0);
 
-        let name = self
-            .ui_path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let name = truncate(&name, 34);
         self.renderer
             .text(
                 "详情",
                 rect(px + pad, 70.0 * d, pw - pad * 2.0, 20.0 * d),
                 13.0 * d,
                 Color::rgba(255, 255, 255, 0.88),
-                Align::Left,
-            )
-            .ok();
-        self.renderer
-            .text(
-                &name,
-                rect(px + pad, 94.0 * d, pw - pad * 2.0, 20.0 * d),
-                12.0 * d,
-                Color::rgba(255, 255, 255, 0.70),
-                Align::Left,
-            )
-            .ok();
-        self.renderer
-            .text(
-                &format!(
-                    "{} × {}  ·  {:.1} MP",
-                    self.ui_dims.0 as u32,
-                    self.ui_dims.1 as u32,
-                    self.ui_dims.0 * self.ui_dims.1 / 1e6
-                ),
-                rect(px + pad, 112.0 * d, pw - pad * 2.0, 18.0 * d),
-                10.0 * d,
-                Color::rgba(255, 255, 255, 0.42),
                 Align::Left,
             )
             .ok();
@@ -3734,7 +3705,7 @@ impl App {
 
         self.ensure_hist();
         let chart_w = pw - pad * 2.0;
-        let chart = rect(px + pad, 132.0 * d, chart_w, chart_w * 2.0 / 3.0);
+        let chart = rect(px + pad, 104.0 * d, chart_w, chart_w * 2.0 / 3.0);
         self.renderer
             .fill_round(chart, 6.0 * d, Color::rgba(10, 10, 12, 0.75));
         self.renderer
@@ -3771,18 +3742,30 @@ impl App {
         // 滚动区
         let top = chart.bottom + 8.0 * d;
         let view_h = (ch - top - 8.0 * d).max(1.0);
+        let label_w = 76.0 * d;
+        let value_x = px + pad + label_w;
+        let value_w = (pw - pad * 2.0 - label_w).max(40.0);
         let mut total = 0.0;
         if let Some(details) = &self.details {
             for sec in &details.sections {
-                total += 26.0 * d + sec.rows.len() as f32 * 34.0 * d + 8.0 * d;
+                total += 26.0 * d;
+                for (_, value) in &sec.rows {
+                    let lines = wrap_detail_value(&self.renderer, value, value_w, 11.0 * d);
+                    total += (lines.len() as f32 * 18.0 * d).max(34.0 * d);
+                }
+                total += 8.0 * d;
             }
             if !details.gps.is_empty() {
-                total += 26.0 * d
-                    + if self.details_show_gps {
-                        details.gps.len() as f32 * 32.0 * d + 24.0 * d
-                    } else {
-                        32.0 * d
-                    };
+                total += 26.0 * d;
+                if self.details_show_gps {
+                    for (_, value) in &details.gps {
+                        let lines = wrap_detail_value(&self.renderer, value, value_w, 11.0 * d);
+                        total += (lines.len() as f32 * 18.0 * d).max(34.0 * d);
+                    }
+                    total += 24.0 * d;
+                } else {
+                    total += 32.0 * d;
+                }
             }
         }
         self.details_max_scroll = (total - view_h).max(0.0);
@@ -3814,25 +3797,29 @@ impl App {
                 );
                 y += 26.0 * d;
                 for (label, value) in &sec.rows {
+                    let lines = wrap_detail_value(&self.renderer, value, value_w, 11.0 * d);
+                    let row_h = (lines.len() as f32 * 18.0 * d).max(34.0 * d);
                     self.renderer
                         .text(
                             label,
-                            rect(px + pad, y, pw - pad * 2.0, 14.0 * d),
+                            rect(px + pad, y + 1.0 * d, label_w - 8.0 * d, 16.0 * d),
                             9.5 * d,
                             Color::rgba(255, 255, 255, 0.40),
                             Align::Left,
                         )
                         .ok();
-                    self.renderer
-                        .text(
-                            value,
-                            rect(px + pad, y + 13.0 * d, pw - pad * 2.0, 18.0 * d),
-                            11.0 * d,
-                            Color::rgba(255, 255, 255, 0.82),
-                            Align::Left,
-                        )
-                        .ok();
-                    y += 34.0 * d;
+                    for (i, line) in lines.iter().enumerate() {
+                        self.renderer
+                            .text(
+                                line,
+                                rect(value_x, y + i as f32 * 18.0 * d, value_w, 18.0 * d),
+                                11.0 * d,
+                                Color::rgba(255, 255, 255, 0.82),
+                                Align::Left,
+                            )
+                            .ok();
+                    }
+                    y += row_h;
                 }
                 y += 8.0 * d;
             }
@@ -3849,25 +3836,29 @@ impl App {
                 y += 26.0 * d;
                 if self.details_show_gps {
                     for (label, value) in &details.gps {
+                        let lines = wrap_detail_value(&self.renderer, value, value_w, 11.0 * d);
+                        let row_h = (lines.len() as f32 * 18.0 * d).max(34.0 * d);
                         self.renderer
                             .text(
                                 label,
-                                rect(px + pad, y, pw - pad * 2.0, 14.0 * d),
+                                rect(px + pad, y + 1.0 * d, label_w - 8.0 * d, 16.0 * d),
                                 9.5 * d,
                                 Color::rgba(255, 255, 255, 0.40),
                                 Align::Left,
                             )
                             .ok();
-                        self.renderer
-                            .text(
-                                value,
-                                rect(px + pad, y + 13.0 * d, pw - pad * 2.0, 18.0 * d),
-                                11.0 * d,
-                                Color::rgba(255, 255, 255, 0.82),
-                                Align::Left,
-                            )
-                            .ok();
-                        y += 32.0 * d;
+                        for (i, line) in lines.iter().enumerate() {
+                            self.renderer
+                                .text(
+                                    line,
+                                    rect(value_x, y + i as f32 * 18.0 * d, value_w, 18.0 * d),
+                                    11.0 * d,
+                                    Color::rgba(255, 255, 255, 0.82),
+                                    Align::Left,
+                                )
+                                .ok();
+                        }
+                        y += row_h;
                     }
                     let hit = rect(px + pad, y, pw - pad * 2.0, 24.0 * d);
                     self.renderer
@@ -5469,16 +5460,26 @@ fn shell_open(uri: &str) -> bool {
     (r.0 as isize) > 32
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i >= max {
-            out.push('…');
-            break;
+fn wrap_detail_value(r: &Renderer, text: &str, max_width: f32, size: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for ch in text.chars() {
+        let mut candidate = line.clone();
+        candidate.push(ch);
+        if !line.is_empty() && r.measure(&candidate, size) > max_width {
+            lines.push(line);
+            line = ch.to_string();
+        } else {
+            line = candidate;
         }
-        out.push(c);
     }
-    out
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 fn hist_pixels(hist: &[u32]) -> Vec<u8> {

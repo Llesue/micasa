@@ -207,11 +207,53 @@ pub fn load(path: &Path, dims: (u32, u32)) -> Details {
         .as_ref()
         .and_then(|s| prop_str(s, "System.DateModified"))
         .unwrap_or(modified);
+    let created = store
+        .as_ref()
+        .and_then(|s| prop_str(s, "System.DateCreated"))
+        .or_else(|| {
+            meta.as_ref()
+                .and_then(|m| m.created().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| {
+                    let secs = d.as_secs() as i64;
+                    let days = secs.div_euclid(86400);
+                    let rem = secs.rem_euclid(86400);
+                    let (y, m, d) = civil_from_days(days);
+                    format!(
+                        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+                        rem / 3600,
+                        (rem % 3600) / 60
+                    )
+                })
+        })
+        .unwrap_or_else(|| "—".into());
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let path_text = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|p| format!("{}/{}", p.to_string_lossy(), name))
+        .unwrap_or_else(|| path.to_string_lossy().to_string());
 
     let mut sections = Vec::new();
     let mut file_rows = vec![
+        (t("名称", "Name").to_string(), name),
+        (t("路径", "Path").to_string(), path_text),
         (t("大小", "Size").to_string(), size_text(bytes)),
         (t("修改时间", "Modified").to_string(), modified),
+        (t("创建时间", "Created").to_string(), created),
+        (
+            t("图片尺寸", "Dimensions").to_string(),
+            format!(
+                "{} × {} ({:.1} MP)",
+                dims.0,
+                dims.1,
+                dims.0 as f64 * dims.1 as f64 / 1e6
+            ),
+        ),
         (
             t("格式", "Format").to_string(),
             if ext.is_empty() {
@@ -219,15 +261,6 @@ pub fn load(path: &Path, dims: (u32, u32)) -> Details {
             } else {
                 ext.clone()
             },
-        ),
-        (
-            t("尺寸", "Dimensions").to_string(),
-            format!(
-                "{} × {} ({:.1} MP)",
-                dims.0,
-                dims.1,
-                dims.0 as f64 * dims.1 as f64 / 1e6
-            ),
         ),
     ];
     if crate::raw::is_raw(path) {
@@ -253,7 +286,7 @@ pub fn load(path: &Path, dims: (u32, u32)) -> Details {
         }
         if let Some(cs) = prop_str(store, "System.Image.ColorSpace") {
             if !cs.chars().all(|c| c.is_ascii_digit()) {
-                file_rows.push((t("色彩空间", "Color space").to_string(), cs));
+                file_rows.push((t("颜色空间", "Color space").to_string(), cs));
             }
         }
     }
