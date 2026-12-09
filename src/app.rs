@@ -3751,16 +3751,16 @@ impl App {
                 total += 26.0 * d;
                 for (_, value) in &sec.rows {
                     let lines = wrap_detail_value(&self.renderer, value, value_w, 11.0 * d);
-                    total += (lines.len() as f32 * 18.0 * d).max(34.0 * d);
+                    total += (lines.len() as f32 * 17.0 * d + 6.0 * d).max(26.0 * d);
                 }
-                total += 8.0 * d;
+                total += 6.0 * d;
             }
             if !details.gps.is_empty() {
                 total += 26.0 * d;
                 if self.details_show_gps {
                     for (_, value) in &details.gps {
                         let lines = wrap_detail_value(&self.renderer, value, value_w, 11.0 * d);
-                        total += (lines.len() as f32 * 18.0 * d).max(34.0 * d);
+                        total += (lines.len() as f32 * 17.0 * d + 6.0 * d).max(26.0 * d);
                     }
                     total += 24.0 * d;
                 } else {
@@ -3780,25 +3780,25 @@ impl App {
                 self.renderer
                     .text(
                         sec.title,
-                        rect(px + pad, y + 4.0 * d, pw - pad * 2.0, 16.0 * d),
-                        10.5 * d,
-                        Color::rgba(255, 255, 255, 0.40),
+                        rect(px + pad, y + 2.0 * d, pw - pad * 2.0, 20.0 * d),
+                        12.0 * d,
+                        Color::rgba(255, 255, 255, 0.72),
                         Align::Left,
                     )
                     .ok();
                 let lx = px + pad + 42.0 * d;
                 self.renderer.line(
                     lx,
-                    y + 12.0 * d,
+                    y + 15.0 * d,
                     px + pw - pad,
-                    y + 12.0 * d,
+                    y + 15.0 * d,
                     Color::rgba(255, 255, 255, 0.07),
                     1.0,
                 );
                 y += 26.0 * d;
                 for (label, value) in &sec.rows {
                     let lines = wrap_detail_value(&self.renderer, value, value_w, 11.0 * d);
-                    let row_h = (lines.len() as f32 * 18.0 * d).max(34.0 * d);
+                    let row_h = (lines.len() as f32 * 17.0 * d + 6.0 * d).max(26.0 * d);
                     self.renderer
                         .text(
                             label,
@@ -3812,7 +3812,7 @@ impl App {
                         self.renderer
                             .text(
                                 line,
-                                rect(value_x, y + i as f32 * 18.0 * d, value_w, 18.0 * d),
+                                rect(value_x, y + i as f32 * 17.0 * d, value_w, 18.0 * d),
                                 11.0 * d,
                                 Color::rgba(255, 255, 255, 0.82),
                                 Align::Left,
@@ -3821,15 +3821,15 @@ impl App {
                     }
                     y += row_h;
                 }
-                y += 8.0 * d;
+                y += 6.0 * d;
             }
             if !details.gps.is_empty() {
                 self.renderer
                     .text(
                         crate::i18n::t("位置", "Location"),
-                        rect(px + pad, y + 4.0 * d, pw - pad * 2.0, 16.0 * d),
-                        10.5 * d,
-                        Color::rgba(255, 255, 255, 0.40),
+                        rect(px + pad, y + 2.0 * d, pw - pad * 2.0, 20.0 * d),
+                        12.0 * d,
+                        Color::rgba(255, 255, 255, 0.72),
                         Align::Left,
                     )
                     .ok();
@@ -3837,7 +3837,7 @@ impl App {
                 if self.details_show_gps {
                     for (label, value) in &details.gps {
                         let lines = wrap_detail_value(&self.renderer, value, value_w, 11.0 * d);
-                        let row_h = (lines.len() as f32 * 18.0 * d).max(34.0 * d);
+                        let row_h = (lines.len() as f32 * 17.0 * d + 6.0 * d).max(26.0 * d);
                         self.renderer
                             .text(
                                 label,
@@ -3851,7 +3851,7 @@ impl App {
                             self.renderer
                                 .text(
                                     line,
-                                    rect(value_x, y + i as f32 * 18.0 * d, value_w, 18.0 * d),
+                                    rect(value_x, y + i as f32 * 17.0 * d, value_w, 18.0 * d),
                                     11.0 * d,
                                     Color::rgba(255, 255, 255, 0.82),
                                     Align::Left,
