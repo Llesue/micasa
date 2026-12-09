@@ -77,30 +77,13 @@
                            Value="[INSTALLFOLDER]" />
           </Component>
 
-          <Component Id="DocReadme" Guid="*" Win64="yes">
-            <File Id="ReadmeMd" Source="$(var.Readme)" KeyPath="yes" />
-          </Component>
-          <Component Id="DocReadmeEn" Guid="*" Win64="yes">
-            <File Id="ReadmeEnMd" Source="$(var.ReadmeEn)" KeyPath="yes" />
-          </Component>
           <Component Id="DocLicense" Guid="*" Win64="yes">
             <File Id="LicenseTxt" Source="$(var.LicenseTxt)" KeyPath="yes" />
           </Component>
           <Component Id="DocNotices" Guid="*" Win64="yes">
             <File Id="ThirdPartyNotices" Source="$(var.Notices)" KeyPath="yes" />
           </Component>
-          <Component Id="DocReleaseNotes" Guid="*" Win64="yes">
-            <File Id="ReleaseNotesMd" Source="$(var.ReleaseNotes)" KeyPath="yes" />
-          </Component>
 
-          <Directory Id="AssetsFolder" Name="assets">
-            <Component Id="DocScreenshot" Guid="*" Win64="yes">
-              <File Id="ScreenshotJpg" Source="$(var.Screenshot)" KeyPath="yes" />
-            </Component>
-            <Component Id="DocLogo" Guid="*" Win64="yes">
-              <File Id="MicasaLogoSvg" Source="$(var.Logo)" KeyPath="yes" />
-            </Component>
-          </Directory>
         </Directory>
       </Directory>
 
@@ -144,18 +127,13 @@
 
     <Feature Id="Main"
              Title="Micasa application"
-             Description="Micasa image viewer, documentation and Start Menu shortcut."
+             Description="Micasa image viewer and Start Menu shortcut."
              Level="1">
       <ComponentRef Id="MainExe" />
       <ComponentRef Id="AppPaths" />
       <ComponentRef Id="StartMenuShortcuts" />
-      <ComponentRef Id="DocReadme" />
-      <ComponentRef Id="DocReadmeEn" />
       <ComponentRef Id="DocLicense" />
       <ComponentRef Id="DocNotices" />
-      <ComponentRef Id="DocReleaseNotes" />
-      <ComponentRef Id="DocScreenshot" />
-      <ComponentRef Id="DocLogo" />
     </Feature>
 
     <Feature Id="DesktopShortcut"

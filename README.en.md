@@ -48,7 +48,7 @@ The name is Spanish **mi casa** ("my home"). Photos should live in your folders,
 
 ### Option 1: MSI installer (recommended)
 
-Download `Micasa-0.1.1-x64.msi` and double-click it. It installs to `C:\Program Files\Micasa` and creates a Start Menu shortcut.
+Download `Micasa-0.1.2-x64.msi` and double-click it. It installs to `C:\Program Files\Micasa` and creates a Start Menu shortcut.
 
 The wizard lets you choose:
 
@@ -65,7 +65,7 @@ Uninstall from **Settings → Apps → Installed apps → Micasa**, or from the 
 
 ### Option 2: Portable ZIP
 
-Download `Micasa-0.1.1-portable-x64.zip` and extract it to a **writable** folder (not `Program Files`).
+Download `Micasa-0.1.2-portable-x64.zip` and extract it to a **writable** folder (not `Program Files`).
 
 The ZIP contains an **empty `micasa.ini`**. When Micasa sees that file next to the exe it enters portable mode: all settings are written to `micasa.ini` instead of `%APPDATA%`. Keep that ini next to the exe for a true portable install; delete it to go back to `%APPDATA%\micasa\settings.ini`.
 
@@ -176,7 +176,7 @@ When a codec is missing, the app shows an install prompt with a Store button. Re
 - **Video** (MP4 / MOV / WebM etc.): not supported. Video playback is a different product.
 - **PSD / AI / EPS / PDF:** not supported. These are editing/document formats, not image viewing formats.
 - **SVG text, gradients, filters, @media, pseudo-classes, var(), full CSS cascade:** not supported. The built-in renderer covers the common icon/illustration subset; a full SVG/CSS engine would be larger than the viewer itself.
-- **10-bit / HDR / wide-gamut output:** currently sRGB 8-bit; CMYK is converted to sRGB. The D2D/DXGI HDR and wide-gamut pipeline is complex and out of scope for 0.1.1.
+- **10-bit / HDR / wide-gamut output:** currently sRGB 8-bit; CMYK is converted to sRGB. The D2D/DXGI HDR and wide-gamut pipeline is complex and out of scope for 0.1.2.
 - **BigTIFF, tiled TIFF, some professional TIFFs:** support depends on WIC and is not guaranteed; adding libtiff would increase size.
 - **Very large PNG / TIFF / BMP:** WIC usually decodes the full frame, so multi-GB files may be very slow or run out of memory.
 - **Very large GIF / APNG / animated WebP:** all animation frames are read and cached, so multi-GB animations will likely exhaust memory.
