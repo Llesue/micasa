@@ -1829,6 +1829,36 @@ impl App {
         }
     }
 
+    /// 平滑回到图像正中。zoom 和位置走同一条 ease-out 曲线，
+    /// 终点是目标比例 + 图像中心，不再先钉鼠标锚点、最后再跳过去。
+    fn animate_to_center(&mut self, z1: f64) {
+        let (iw, ih) = self.image_dims;
+        if iw <= 0.0 || ih <= 0.0 {
+            return;
+        }
+        let target = View {
+            zoom: z1,
+            cx: iw * 0.5,
+            cy: ih * 0.5,
+        };
+        log::line(&format!(
+            "zoom anim center {:.4}->{:.4}  c ({:.0},{:.0})->({:.0},{:.0})",
+            self.view.zoom, target.zoom, self.view.cx, self.view.cy, target.cx, target.cy
+        ));
+        self.zoom_anim = Some(ZoomAnim {
+            z0: self.view.zoom,
+            z1: target.zoom,
+            cx0: self.view.cx,
+            cy0: self.view.cy,
+            cx1: target.cx,
+            cy1: target.cy,
+            start: None,
+            anchor: None,
+        });
+        self.zoom_target = target.zoom;
+        self.invalidate();
+    }
+
     fn navigate(&mut self, delta: isize) -> bool {
         // 第一下保留过渡；长按从第二张起直接硬切，不再让任何淡入/位移动画
         // 参与，避免慢机连续解码时旧帧或新帧被动画吃掉。
@@ -4341,13 +4371,9 @@ impl App {
             let mut cx = a.cx0 + (a.cx1 - a.cx0) * e;
             let mut cy = a.cy0 + (a.cy1 - a.cy0) * e;
             if let Some((ix, iy, dx, dy)) = a.anchor {
-                // 放大和缩小都先钉住鼠标下的图像点；中心不再线性插值。
+                // 只走锚点路径，终点自然等于 cx1/cy1；不再做两段式混合。
                 cx = ix - dx / z;
                 cy = iy - dy / z;
-                // 目标点可能被 snap/clamp 到中心或边界，最后 15% 平滑并过去。
-                let t = (((p - 0.85) / 0.15).clamp(0.0, 1.0)) as f64;
-                cx += (a.cx1 - cx) * t;
-                cy += (a.cy1 - cy) * t;
             }
             self.view.zoom = z;
             self.view.cx = cx;
@@ -4933,6 +4959,9 @@ impl App {
         let inside =
             (x as f64) >= ix && (x as f64) <= ix + iw && (y as f64) >= iy && (y as f64) <= iy + ih;
         if inside {
+            // 点击/拖动立即接管动画，避免 tick 继续改写画面。
+            self.zoom_anim = None;
+            self.zoom_target = self.view.zoom;
             self.pending_click = Some((x, y, Instant::now()));
             // 小图也能拖：把图从屏幕边缘拉回来，或者移到任意位置。
             self.drag = Some(Drag {
@@ -5098,8 +5127,13 @@ impl App {
         // 基点可能是智能缩放，不一定是 fit；双击在“基点”和 100% 之间切换。
         let base = self.base_zoom();
         let target_is_base = (self.zoom_target - base).abs() < 1e-4;
-        let target = if target_is_base { 1.0 } else { base };
-        self.animate_to_zoom(target, Some((x as f64, y as f64)));
+        if target_is_base {
+            // fit -> 100%：继续围绕鼠标位置放大。
+            self.animate_to_zoom(1.0, Some((x as f64, y as f64)));
+        } else {
+            // 100% -> fit/base：平滑回到图像正中，不再钉在鼠标锚点上。
+            self.animate_to_center(base);
+        }
         self.show_zoom_hint();
     }
 
@@ -5806,6 +5840,7 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
                 app.invalidate();
                 return;
             }
+            app.zoom_anim = None;
             let (vw, vh) = app.content();
             app.view
                 .reset_fit(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
@@ -5818,6 +5853,7 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
                 app.invalidate();
                 return;
             }
+            app.zoom_anim = None;
             app.view
                 .set_zoom_centered(1.0, app.image_dims.0, app.image_dims.1);
             app.zoom_target = 1.0;

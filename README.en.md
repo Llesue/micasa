@@ -74,7 +74,7 @@ Micasa is not trying to cover every professional format. It focuses on: **one ex
 - **360° panorama:** 2:1 equirectangular images enter panorama mode automatically in window or fullscreen; on entry it drifts slowly in a direction chosen from the filename hash and stops only on drag, click or wheel; drag to look around, wheel to change FOV, `P` or the menu exits, and a 360° badge appears in the top-right; double-click toggles between 75° and 35° FOV.
 - **Correct colours:** CMYK goes through Little CMS with the embedded ICC profile; CMYK TIFF is no longer mistaken for BGRA and rendered black; EXIF orientation is applied.
 - **Bounded memory for huge images:** base + viewport crop. A 100 MP JPEG uses about 90–100 MB at fit and 130–150 MB at 100% (depending on screen size).
-- **Zoom follows the cursor.** Double-click, wheel and keyboard all zoom around the anchor; both large and small images can be dragged freely, with no forced recentring; maximum 8×fit / 150%.
+- **Zoom follows the cursor.** Wheel and keyboard zoom around the anchor; double-click zooms in to 100% around the cursor, and returning to the fit/base view smoothly recentres without a two-stage jump; both large and small images can be dragged freely, with no forced recentring; maximum 8×fit / 150%.
 - **Rotation:** writes only EXIF orientation; already-decoded images rotate in memory, so huge files do not wait for a re-decode; rotate buttons hide when unsupported.
 - **Printing:** Ctrl+P or the print button in the capsule, single image/current page, system print dialog, A4/Letter/PDF, aspect-fit and centred.
 - **Circular magnifier:** hold `Shift` to show only the crosshair; click to pin it and show a 100% magnified view beside it. The circle marks the sampled area. Clicking again while Shift is held re-pins it; after releasing Shift, the next click or drag dismisses it. Fixed magnification; the wheel does not change it.
@@ -143,7 +143,7 @@ You can also drag an image onto the window or the exe.
 |---|---|
 | Wheel | Zoom at cursor (switchable to paging in Settings; Ctrl+wheel always zooms) |
 | Drag | Pan; works for both large and small images, no forced recentring |
-| Double-click image | Toggle the smart/fit base and 100% |
+| Double-click image | Toggle the smart/fit base and 100%; returning to fit/base recentres smoothly |
 | Click image | Show / hide the overlay |
 | Click outside image | Toggle window / fullscreen |
 | Double-click title strip | Fullscreen |
