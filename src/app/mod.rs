@@ -63,6 +63,15 @@ fn ease_in_cubic(t: f32) -> f32 {
     t * t * t
 }
 
+fn ease_in_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
 const TIMER_TICK: usize = 1;
 const TITLE_H: f32 = 36.0;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
@@ -322,6 +331,9 @@ struct ZoomAnim {
     start: Option<Instant>,
     // 鼠标下的图像点 + 屏幕偏移：放大时用它逐帧钉住锚点
     anchor: Option<(f64, f64, f64, f64)>,
+    // 回中用 ease-in-out，首尾速度都接近 0；锚点放大保持 ease-out。
+    smooth: bool,
+    dur: f32,
 }
 
 struct Drag {
@@ -1822,6 +1834,8 @@ impl App {
             cy1: target.cy,
             start: None,
             anchor: anchor_path,
+            smooth: false,
+            dur: 0.26,
         });
         self.zoom_target = target.zoom;
         unsafe {
@@ -1854,6 +1868,8 @@ impl App {
             cy1: target.cy,
             start: None,
             anchor: None,
+            smooth: true,
+            dur: 0.32,
         });
         self.zoom_target = target.zoom;
         self.invalidate();
@@ -4365,8 +4381,12 @@ impl App {
         if let Some(mut a) = self.zoom_anim {
             // 第一帧才开始计时，避免点击到首个 tick 的延迟变成首帧跳跃。
             let start = *a.start.get_or_insert(now);
-            let p = (now.duration_since(start).as_secs_f32() / 0.26).min(1.0);
-            let e = ease_out_cubic(p) as f64;
+            let p = (now.duration_since(start).as_secs_f32() / a.dur).min(1.0);
+            let e = if a.smooth {
+                ease_in_out_cubic(p)
+            } else {
+                ease_out_cubic(p)
+            } as f64;
             let z = a.z0 + (a.z1 - a.z0) * e;
             let mut cx = a.cx0 + (a.cx1 - a.cx0) * e;
             let mut cy = a.cy0 + (a.cy1 - a.cy0) * e;
