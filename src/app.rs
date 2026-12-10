@@ -375,6 +375,7 @@ struct App {
     nav_anim_scale: f32,
     loupe_active: bool,
     loupe_pinned: bool,
+    loupe_shift_held: bool,
     loupe_factor: f32,
     loupe_cursor: Option<(f32, f32)>,
     loupe_view: Option<LoupeView>,
@@ -607,6 +608,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         nav_anim_scale: 1.0,
         loupe_active: false,
         loupe_pinned: false,
+        loupe_shift_held: false,
         loupe_factor: 1.0,
         loupe_cursor: None,
         loupe_view: None,
@@ -965,6 +967,7 @@ impl App {
         self.pano_gen += 1;
         self.loupe_active = false;
         self.loupe_pinned = false;
+        self.loupe_shift_held = false;
         self.loupe_view = None;
         self.pano_next_use_base();
         self.pano_decoder
@@ -1042,6 +1045,20 @@ impl App {
         self.loupe_req = None;
         self.loupe_gen += 1;
         self.invalidate();
+    }
+
+    fn loupe_contains(&self, x: f32, y: f32) -> bool {
+        let (vw, vh) = self.content();
+        let (ix, iy, iw, ih) = self.view.image_rect(
+            self.image_dims.0,
+            self.image_dims.1,
+            vw as f64,
+            vh as f64,
+        );
+        (x as f64) >= ix
+            && (x as f64) <= ix + iw
+            && (y as f64) >= iy
+            && (y as f64) <= iy + ih
     }
 
     fn set_loupe_point(&mut self, x: f32, y: f32) {
@@ -1159,12 +1176,15 @@ impl App {
         }
         let Some((x, y)) = self.loupe_cursor else { return };
         let d = self.dpi;
+        // 圆圈必须圈住“实际被采样的图像区域”，不能是固定像素大小；
+        // 采样区域是 LOUPE_DIAMETER / factor 个图像像素，换算成当前缩放的屏幕尺寸。
+        let source_d = (LOUPE_DIAMETER / self.loupe_factor) * self.view.zoom as f32;
+        let source_r = (source_d * 0.5).max(4.0 * d);
         if !self.loupe_pinned {
-            // 只画准星光标，不画放大图；点击后才钉住并显示旁边的放大圈。
-            let r = 17.0 * d;
+            // 只画采样区域准星，不画放大图；点击后才钉住并显示旁边的放大圈。
             self.renderer.stroke_round(
-                rect(x - r, y - r, r * 2.0, r * 2.0),
-                r,
+                rect(x - source_r, y - source_r, source_r * 2.0, source_r * 2.0),
+                source_r,
                 Color::rgba(255, 255, 255, 0.78),
                 1.5 * d,
             );
@@ -1264,6 +1284,13 @@ impl App {
             r,
             Color::rgba(255, 255, 255, 0.58),
             1.5 * d,
+        );
+        // 钉住的采样区域；它和放大圆里的内容一一对应。
+        self.renderer.stroke_round(
+            rect(x - source_r, y - source_r, source_r * 2.0, source_r * 2.0),
+            source_r,
+            Color::rgba(255, 255, 255, 0.55),
+            1.2 * d,
         );
         // 十字准星放在放大圈外，标在真实光标位置。
         let cgap = 3.0 * d;
@@ -1516,6 +1543,7 @@ impl App {
         self.inverted = false;
         self.loupe_active = false;
         self.loupe_pinned = false;
+        self.loupe_shift_held = false;
         self.loupe_view = None;
         self.loupe_req = None;
         self.loupe_gen += 1;
@@ -2231,6 +2259,7 @@ impl App {
         self.inverted = false;
         self.loupe_active = false;
         self.loupe_pinned = false;
+        self.loupe_shift_held = false;
         self.loupe_view = None;
         self.loupe_req = None;
         self.loupe_gen += 1;
@@ -5073,8 +5102,14 @@ impl App {
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
         if self.loupe_active && self.loupe_pinned && !self.pano_active {
-            // 钉住后的下一次点击收起光标和放大图，不再触发图片交互。
-            self.dismiss_loupe();
+            // Shift 还按着：连续点击重新钉到新位置；松开 Shift 后的下一次点击才收起。
+            if self.loupe_shift_held {
+                if self.loupe_contains(x, y) {
+                    self.set_loupe_point(x, y);
+                }
+            } else {
+                self.dismiss_loupe();
+            }
             self.modal_click_swallow = true;
             return;
         }
@@ -5168,18 +5203,7 @@ impl App {
             return;
         }
         if self.loupe_active && !self.pano_active {
-            let (vw, vh) = self.content();
-            let (ix, iy, iw, ih) = self.view.image_rect(
-                self.image_dims.0,
-                self.image_dims.1,
-                vw as f64,
-                vh as f64,
-            );
-            let inside = (x as f64) >= ix
-                && (x as f64) <= ix + iw
-                && (y as f64) >= iy
-                && (y as f64) <= iy + ih;
-            if inside {
+            if self.loupe_contains(x, y) {
                 self.set_loupe_point(x, y);
             } else {
                 self.set_loupe_active(false);
@@ -5337,6 +5361,15 @@ impl App {
 
     fn on_double_click(&mut self, x: f32, y: f32) {
         if self.settings_ui.open || self.help_open {
+            return;
+        }
+        if self.loupe_active && !self.pano_active {
+            if self.loupe_pinned && !self.loupe_shift_held {
+                self.dismiss_loupe();
+            } else if self.loupe_contains(x, y) {
+                self.set_loupe_point(x, y);
+            }
+            self.modal_click_swallow = true;
             return;
         }
         if self.details_open && self.title_drag.is_none() {
@@ -5825,6 +5858,7 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 } else if vk == VK_RIGHT.0 {
                     app.release_nav(1);
                 } else if vk == 0x10 || vk == 0xA0 || vk == 0xA1 {
+                    app.loupe_shift_held = false;
                     app.set_loupe_active(false);
                 }
             });
@@ -5833,6 +5867,7 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         WM_KILLFOCUS => {
             with_app(|app| {
                 app.stop_nav_hold();
+                app.loupe_shift_held = false;
                 app.set_loupe_active(false);
             });
             None
@@ -5987,6 +6022,7 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
     // Shift 按住显示放大镜，松开隐藏；位置只由点击决定。
     if vk == 0x10 || vk == 0xA0 || vk == 0xA1 {
         if !repeat {
+            app.loupe_shift_held = true;
             app.set_loupe_active(true);
         }
         return;
