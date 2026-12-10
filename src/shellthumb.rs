@@ -35,16 +35,24 @@ pub fn cached(path: &Path, size: u32) -> Option<ShellThumb> {
         let item =
             SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None).ok()?;
         let factory: IShellItemImageFactory = item.cast().ok()?;
-        let size = size.clamp(32, 1024) as i32;
-        let hbmp = factory
-            .GetImage(
-                SIZE { cx: size, cy: size },
+        // Explorer 可能只缓存了 256/128 的缩略图；BIGGERSIZEOK 不会把
+        // 小图降级给大请求，所以必须自己逐级回退。
+        let mut sizes = vec![size.clamp(32, 1024), 512, 256, 128, 64];
+        sizes.dedup();
+        for size in sizes {
+            let Ok(hbmp) = factory.GetImage(
+                SIZE { cx: size as i32, cy: size as i32 },
                 SIIGBF_INCACHEONLY | SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK,
-            )
-            .ok()?;
-        let out = hbitmap_to_bgra(hbmp);
-        let _ = DeleteObject(HGDIOBJ(hbmp.0));
-        out
+            ) else {
+                continue;
+            };
+            let out = hbitmap_to_bgra(hbmp);
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            if out.is_some() {
+                return out;
+            }
+        }
+        None
     }
 }
 

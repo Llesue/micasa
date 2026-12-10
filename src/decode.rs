@@ -747,13 +747,13 @@ fn crop_bars(buf: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
     let dark_row = |y: u32| -> bool {
         (0..w).all(|x| {
             let i = ((y * w + x) * 4) as usize;
-            buf[i] < 40 && buf[i + 1] < 40 && buf[i + 2] < 40
+            buf[i + 3] >= 16 && buf[i] < 40 && buf[i + 1] < 40 && buf[i + 2] < 40
         })
     };
     let dark_col = |x: u32| -> bool {
         (0..h).all(|y| {
             let i = ((y * w + x) * 4) as usize;
-            buf[i] < 40 && buf[i + 1] < 40 && buf[i + 2] < 40
+            buf[i + 3] >= 16 && buf[i] < 40 && buf[i + 1] < 40 && buf[i + 2] < 40
         })
     };
 
@@ -801,7 +801,7 @@ fn blur_preview(buf: &mut [u8], w: usize, h: usize, radius: i32) {
     for _ in 0..2 {
         for y in 0..h {
             for x in 0..w {
-                let mut acc = [0u32; 3];
+                let mut acc = [0u32; 4];
                 let mut n = 0u32;
                 for d in -radius..=radius {
                     let xx = x as i32 + d;
@@ -812,18 +812,19 @@ fn blur_preview(buf: &mut [u8], w: usize, h: usize, radius: i32) {
                     acc[0] += buf[i] as u32;
                     acc[1] += buf[i + 1] as u32;
                     acc[2] += buf[i + 2] as u32;
+                    acc[3] += buf[i + 3] as u32;
                     n += 1;
                 }
                 let o = (y * w + x) * 4;
                 tmp[o] = (acc[0] / n) as u8;
                 tmp[o + 1] = (acc[1] / n) as u8;
                 tmp[o + 2] = (acc[2] / n) as u8;
-                tmp[o + 3] = 255;
+                tmp[o + 3] = (acc[3] / n) as u8;
             }
         }
         for y in 0..h {
             for x in 0..w {
-                let mut acc = [0u32; 3];
+                let mut acc = [0u32; 4];
                 let mut n = 0u32;
                 for d in -radius..=radius {
                     let yy = y as i32 + d;
@@ -834,13 +835,14 @@ fn blur_preview(buf: &mut [u8], w: usize, h: usize, radius: i32) {
                     acc[0] += tmp[i] as u32;
                     acc[1] += tmp[i + 1] as u32;
                     acc[2] += tmp[i + 2] as u32;
+                    acc[3] += tmp[i + 3] as u32;
                     n += 1;
                 }
                 let o = (y * w + x) * 4;
                 buf[o] = (acc[0] / n) as u8;
                 buf[o + 1] = (acc[1] / n) as u8;
                 buf[o + 2] = (acc[2] / n) as u8;
-                buf[o + 3] = 255;
+                buf[o + 3] = (acc[3] / n) as u8;
             }
         }
     }
@@ -883,11 +885,17 @@ fn decode_preview(
                                 .unwrap_or(false);
                             if !cmyk {
                                 if let Some(mut buf) = thumb_to_pixels(factory, &thumb, tw, th) {
+                                    if alpha_capable(path) && !has_alpha_px(&buf) {
+                                        // 透明图拿到了不透明缩略图：宁可不显示，
+                                        // 也不要用黑底假预览闪一下。
+                                        return None;
+                                    }
                                     // EXIF 缩略图同样带方向标记，先转正
                                     let (b, ow, oh) = apply_orientation(buf, tw, th, orientation);
                                     buf = b;
                                     // 相机缩略图常见 4:3 画布 + 3:2 图像 + 黑边
                                     let (mut buf, tw, th) = crop_bars(&buf, ow, oh);
+                                    let has_alpha = has_alpha_px(&buf);
                                     // 按宽度取模糊半径：160px 的缩略图模糊 2-3 像素
                                     let radius = ((tw / 64) as i32).clamp(1, 6);
                                     blur_preview(&mut buf, tw as usize, th as usize, radius);
@@ -904,7 +912,7 @@ fn decode_preview(
                                         disp_w: dw,
                                         disp_h: dh,
                                         full_side: sw.max(sh),
-                                        has_alpha: false,
+                                        has_alpha,
                                         anim: None,
                                         page: 0,
                                         pages: count,
@@ -962,6 +970,9 @@ fn shell_preview_frame(
         return None;
     }
     let has_alpha = has_alpha_px(&buf);
+    if alpha_capable(path) && !has_alpha {
+        return None;
+    }
     let (dw, dh, _orientation, pages) = match known {
         Some((sw, sh, o, count)) => (
             if o >= 5 { sh } else { sw },

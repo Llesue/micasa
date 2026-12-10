@@ -554,7 +554,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         DragAcceptFiles(hwnd, true);
     }
     let decoder = Decoder::spawn_with_policy(hwnd, settings.cache_policy());
-    let loupe_decoder = Decoder::spawn(hwnd);
+    let loupe_decoder = Decoder::spawn_with_policy(hwnd, settings.cache_policy());
     let pano_decoder = Decoder::spawn(hwnd);
     let thumb_worker = ThumbWorker::spawn(hwnd);
     let scanner = Scanner::spawn(hwnd);
@@ -3595,6 +3595,7 @@ impl App {
         }
         self.settings.save();
         self.decoder.set_cache_policy(self.settings.cache_policy());
+        self.loupe_decoder.set_cache_policy(self.settings.cache_policy());
         self.system_bg = crate::window::set_backdrop(self.hwnd, self.settings.background);
         self.refresh_background_art();
         self.image_anim = self.settings.image_anim.enabled(self.animations);

@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::{Interface, PCWSTR};
@@ -25,6 +26,10 @@ const VERSION: u32 = 2;
 const TILE: u32 = 1024;
 const MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// 主解码器和放大镜可能同时首次触发同一张图；全局串行化 build，
+/// 第二个线程进入时直接命中已完成的 meta，不重复覆盖。
+static BUILD_LOCK: Mutex<()> = Mutex::new(());
 
 pub struct Entry {
     dir: PathBuf,
@@ -311,6 +316,8 @@ where
     F: FnMut(u32, u32, u32, u32) -> Option<Vec<u8>>,
 {
     use std::sync::atomic::Ordering;
+    // 两个 decoder 可能并发首次建同一张图；锁只保护写入，不阻塞读缓存。
+    let _build_guard = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(root) = root() else { return false };
     let Some((_size, _mtime, key)) = meta_now(path, orientation) else {
         return false;
