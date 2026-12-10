@@ -374,6 +374,7 @@ struct App {
     nav_hold: Option<NavHold>,
     nav_anim_scale: f32,
     loupe_active: bool,
+    loupe_pinned: bool,
     loupe_factor: f32,
     loupe_cursor: Option<(f32, f32)>,
     loupe_view: Option<LoupeView>,
@@ -605,7 +606,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         nav_hold: None,
         nav_anim_scale: 1.0,
         loupe_active: false,
-        loupe_factor: 2.0,
+        loupe_pinned: false,
+        loupe_factor: 1.0,
         loupe_cursor: None,
         loupe_view: None,
         loupe_gen: 0,
@@ -962,6 +964,7 @@ impl App {
         self.pano_fov_target = 75.0_f32.to_radians();
         self.pano_gen += 1;
         self.loupe_active = false;
+        self.loupe_pinned = false;
         self.loupe_view = None;
         self.pano_next_use_base();
         self.pano_decoder
@@ -1006,6 +1009,7 @@ impl App {
                 return;
             }
             self.loupe_active = true;
+            self.loupe_pinned = false;
             if self.loupe_cursor.is_none() {
                 let mut pt = POINT::default();
                 unsafe {
@@ -1015,6 +1019,10 @@ impl App {
                 self.loupe_cursor = Some((pt.x as f32, pt.y as f32));
             }
         } else {
+            if self.loupe_pinned {
+                // 钉住后松开 Shift 不消失；等下一次点击/拖动再收起。
+                return;
+            }
             if !self.loupe_active {
                 return;
             }
@@ -1027,11 +1035,21 @@ impl App {
         self.invalidate();
     }
 
+    fn dismiss_loupe(&mut self) {
+        self.loupe_active = false;
+        self.loupe_pinned = false;
+        self.loupe_view = None;
+        self.loupe_req = None;
+        self.loupe_gen += 1;
+        self.invalidate();
+    }
+
     fn set_loupe_point(&mut self, x: f32, y: f32) {
         if !self.loupe_active {
             return;
         }
         self.loupe_cursor = Some((x, y));
+        self.loupe_pinned = true;
         self.loupe_view = None;
         self.loupe_req = None;
         self.loupe_gen += 1;
@@ -1040,11 +1058,13 @@ impl App {
     }
 
     fn tick_loupe(&mut self, now: Instant) {
-        if !self.loupe_active {
+        // 未钉住时只显示光标，不提前解码放大图。
+        if !self.loupe_active || !self.loupe_pinned {
             return;
         }
         if self.pano_active || self.view.zoom >= 0.999 {
             self.loupe_active = false;
+            self.loupe_pinned = false;
             self.loupe_view = None;
             self.loupe_gen += 1;
             self.invalidate();
@@ -1139,6 +1159,29 @@ impl App {
         }
         let Some((x, y)) = self.loupe_cursor else { return };
         let d = self.dpi;
+        if !self.loupe_pinned {
+            // 只画准星光标，不画放大图；点击后才钉住并显示旁边的放大圈。
+            let r = 17.0 * d;
+            self.renderer.stroke_round(
+                rect(x - r, y - r, r * 2.0, r * 2.0),
+                r,
+                Color::rgba(255, 255, 255, 0.78),
+                1.5 * d,
+            );
+            let arm = 7.0 * d;
+            let gap = 3.0 * d;
+            let c = Color::rgba(255, 255, 255, 0.90);
+            let shadow = Color::rgba(0, 0, 0, 0.55);
+            for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                let x0 = x + dx * gap;
+                let y0 = y + dy * gap;
+                let x1 = x + dx * (gap + arm);
+                let y1 = y + dy * (gap + arm);
+                self.renderer.line(x0 + 1.0, y0 + 1.0, x1 + 1.0, y1 + 1.0, shadow, 2.0 * d);
+                self.renderer.line(x0, y0, x1, y1, c, 1.0 * d);
+            }
+            return;
+        }
         let r = LOUPE_DIAMETER * 0.5 * d;
         let margin = 8.0 * d;
         let gap = 14.0 * d;
@@ -1472,6 +1515,7 @@ impl App {
         self.rot_anim = None;
         self.inverted = false;
         self.loupe_active = false;
+        self.loupe_pinned = false;
         self.loupe_view = None;
         self.loupe_req = None;
         self.loupe_gen += 1;
@@ -2186,6 +2230,7 @@ impl App {
         self.page = page;
         self.inverted = false;
         self.loupe_active = false;
+        self.loupe_pinned = false;
         self.loupe_view = None;
         self.loupe_req = None;
         self.loupe_gen += 1;
@@ -3458,7 +3503,7 @@ impl App {
             ("按住 ← / →", "加速切换", "Fast nav", "2 秒最快"),
             ("R / Shift+R", "旋转 90°", "Rotate 90°", "写 EXIF"),
             ("I", "详情面板", "Details", ""),
-            ("Shift", "圆形放大镜", "Magnifier", "按住显示，点击定位"),
+            ("Shift", "圆形放大镜", "Magnifier", "按住出准星，点击钉住 100%"),
             ("P", "360° 全景", "360° panorama", "2:1 图"),
             ("Ctrl+P", "打印", "Print", "当前页"),
             ("F11", "窗口 / 全屏", "Window / full", ""),
@@ -4825,6 +4870,11 @@ impl App {
             }
             return;
         }
+        if self.loupe_active && !self.loupe_pinned && !self.pano_active {
+            self.loupe_cursor = Some((x, y));
+            self.invalidate();
+            return;
+        }
         if let Some((sx, sy)) = self.title_drag {
             if (x - sx).abs() > 4.0 || (y - sy).abs() > 4.0 {
                 crate::log::line("title drag -> native move");
@@ -5022,6 +5072,12 @@ impl App {
 
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
+        if self.loupe_active && self.loupe_pinned && !self.pano_active {
+            // 钉住后的下一次点击收起光标和放大图，不再触发图片交互。
+            self.dismiss_loupe();
+            self.modal_click_swallow = true;
+            return;
+        }
         if self.pano_active {
             self.pano_auto = false;
         }
@@ -5125,6 +5181,8 @@ impl App {
                 && (y as f64) <= iy + ih;
             if inside {
                 self.set_loupe_point(x, y);
+            } else {
+                self.set_loupe_active(false);
             }
             // Shift 按住期间的点击只用于定位，不能误触全屏/窗口切换。
             self.modal_click_swallow = true;
@@ -5375,15 +5433,7 @@ impl App {
             return;
         }
         if self.loupe_active {
-            self.loupe_factor = match self.loupe_factor as i32 {
-                2 => 4.0,
-                4 => 8.0,
-                _ => 2.0,
-            };
-            self.loupe_gen += 1;
-            self.loupe_view = None;
-            self.loupe_req = None;
-            self.loupe_next = Instant::now();
+            // 放大镜固定 100%，滚轮不改变倍率，也不误缩放主图。
             self.invalidate();
             return;
         }
@@ -5973,10 +6023,7 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
         return;
     }
     if vk == VK_ESCAPE.0 && app.loupe_active {
-        app.loupe_active = false;
-        app.loupe_view = None;
-        app.loupe_gen += 1;
-        app.invalidate();
+        app.dismiss_loupe();
         return;
     }
     if vk == VK_ESCAPE.0 && app.details_open {

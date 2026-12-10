@@ -77,7 +77,7 @@ Micasa is not trying to cover every professional format. It focuses on: **one ex
 - **Zoom follows the cursor.** Double-click, wheel and keyboard all zoom around the anchor; both large and small images can be dragged freely, with no forced recentring; maximum 8×fit / 150%.
 - **Rotation:** writes only EXIF orientation; already-decoded images rotate in memory, so huge files do not wait for a re-decode; rotate buttons hide when unsupported.
 - **Printing:** Ctrl+P or the print button in the capsule, single image/current page, system print dialog, A4/Letter/PDF, aspect-fit and centred.
-- **Circular magnifier:** hold `Shift` to show, release to hide; click the image to place it. Moving the mouse does not trigger re-decoding; wheel switches 2× / 4× / 8×.
+- **Circular magnifier:** hold `Shift` to show only the crosshair; click to pin it and show a 100% magnified view beside it. Releasing Shift keeps it; the next click or drag dismisses it. Fixed magnification; the wheel does not change it.
 - **Background modes:** Acrylic / blurred current image / Black; Acrylic by default. Acrylic and image blur support brightness, opacity and a tint (presets or an HSV picker). Window and fullscreen use the same mode.
 - **GIF / APNG / animated WebP:** plays automatically, pauses when unfocused/minimized, honours loop counts, and keeps playing after zoom.
 - **Huge-image tile cache:** progressive JPEG, large TIFF and static PNG files build a 1024 px tile cache on the first 100% decode; later crops read only nearby tiles, and the next fit open uses a cached base image. Alpha PNG and RGBA TIFF use lossless PNG tiles to preserve transparency. Entries invalidate by source file and are removed after 7 days unused or above 2 GB; `settings.ini` learns `cache_ms_mp_*` / `cache_trigger_ms` per machine.
@@ -151,7 +151,7 @@ You can also drag an image onto the window or the exe.
 | ← / → | Previous / next image; holding accelerates and switches instantly from the second image; waits for the current frame before continuing |
 | ↑ / ↓ | Zoom in / out (1.1× per step, anchored at the viewport centre) |
 | P | Exit / re-enter 360° panorama (2:1 images enter automatically) |
-| Shift (hold) | Show the circular magnifier; click the image to place it; wheel changes 2×/4×/8× |
+| Shift (hold) | Show the magnifier crosshair; click to pin it and show a 100% magnified view; click/drag again to dismiss |
 | R / Shift+R | Rotate 90° CW / CCW (writes EXIF orientation; buttons hide when unsupported) |
 | Ctrl+P | Print the current image / page |
 | 0 / 1 | Fit / 100% |
