@@ -80,7 +80,7 @@ Micasa 的重点不是覆盖所有专业格式，而是：**一个 exe、无运�
 - **圆形放大镜**：按住 `Shift` 只显示准星；点击图片钉住并在旁边显示 100% 放大图；圆圈标出实际采样区域；按住 Shift 连续点击可重新钉住，松开 Shift 后下一次点击/拖动收起；固定一档，滚轮不改倍率
 - **背景模式**：亚克力 / 当前图片模糊 / 纯黑，默认亚克力；亚克力和图片模糊支持亮度、透明度与叠加色（预设或 HSV 色盘）；窗口和全屏使用同一套效果
 - **GIF / APNG / 动画 WebP**：自动播放，失焦/最小化暂停，循环次数遵循文件；缩放后不重置动画
-- **超大图 tile 缓存**：progressive JPEG / 超大 TIFF / 静态 PNG 首次 100% 全解后切 1024px tile；后续局部浏览只读附近块，第二次打开 fit 直接读缓存 base；带 alpha 的 PNG / RGBA TIFF 用无损 PNG tile 保留透明通道。缓存按源文件失效，7 天未用或超过 2GB 自动清理；`settings.ini` 会按实测耗时学习 `cache_ms_mp_*` 和 `cache_trigger_ms`，自动决定多大的图值得缓存
+- **超大图 tile 缓存**：progressive JPEG / 超大 TIFF / 静态 PNG 首次 100% 全解后切 1024px tile；后续局部浏览只读附近块，第二次打开 fit 直接读缓存 base；带 alpha 的 PNG / RGBA TIFF 用无损 PNG tile 保留透明通道。缓存切块最多 4 线程并行，当前图 tile 在内存里做 64MB LRU；缓存按源文件失效，7 天未用或超过 2GB 自动清理；`settings.ini` 会按实测耗时学习 `cache_ms_mp_*` 和 `cache_trigger_ms`，自动决定多大的图值得缓存
 - **详情面板**：左侧标签、右侧值两列；显示名称、路径、创建时间；长文件名/路径自动换行；直方图 2:1，标题层级更清楚
 - **多页 TIFF**：左右键在文件内部翻页
 - **SVG / SVGZ**：内置轻量矢量渲染，支持 path / rect / circle / ellipse / line / polyline / polygon、viewBox、transform、透明度和简单 CSS
