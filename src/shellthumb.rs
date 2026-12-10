@@ -105,8 +105,8 @@ unsafe fn hbitmap_to_bgra(hbmp: HBITMAP) -> Option<ShellThumb> {
     }
 
     // 有些 Shell 处理器返回 alpha 全 0 的 DIB；这时按不透明处理。
-    let any_alpha = pixels.chunks_exact(4).any(|p| p[3] != 0);
-    for p in pixels.chunks_exact_mut(4) {
+    let any_alpha = pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
+    for p in pixels.as_chunks_mut::<4>().0 {
         if !any_alpha {
             p[3] = 255;
         } else if p[3] != 255 {

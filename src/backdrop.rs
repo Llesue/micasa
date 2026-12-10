@@ -17,8 +17,8 @@ pub struct Snapshot {
 
 /// 抓取指定屏幕区域，返回降采样 + 模糊后的 BGRA 图像。
 pub fn capture(rect: RECT) -> Option<Snapshot> {
-    let width = (rect.right - rect.left).max(1) as i32;
-    let height = (rect.bottom - rect.top).max(1) as i32;
+    let width = (rect.right - rect.left).max(1);
+    let height = (rect.bottom - rect.top).max(1);
 
     unsafe {
         let screen = GetDC(None);

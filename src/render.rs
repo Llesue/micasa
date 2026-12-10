@@ -476,7 +476,7 @@ impl Renderer {
             }
         };
         unsafe {
-            let _ = brush.SetOpacity(opacity);
+            brush.SetOpacity(opacity);
             self.d2d.FillRectangle(&dst, &brush);
         }
     }
@@ -928,7 +928,7 @@ float4 ps_main(VSOut i) : SV_Target {
                 } else {
                     D2D1_INTERPOLATION_MODE_LINEAR
                 };
-                let _ = self.d2d.DrawImage(
+                self.d2d.DrawImage(
                     &output,
                     None,
                     None,

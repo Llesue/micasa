@@ -538,15 +538,20 @@ impl Settings {
     }
 
     /// 用实际 crop 耗时校准这台机器的每百万像素成本；钳制避免异常样本。
-    pub fn observe_cache_sample(&mut self, class: u8, elapsed_ms: u32, pixels: u64) -> bool {
+    pub fn observe_cache_sample(
+        &mut self,
+        class: crate::decode::CacheClass,
+        elapsed_ms: u32,
+        pixels: u64,
+    ) -> bool {
         if pixels < 1_000_000 {
             return false;
         }
         let per_mp = (elapsed_ms as f32 / (pixels as f32 / 1_000_000.0)).clamp(0.05, 1000.0);
-        let Some(v) = self.cache_ms_per_mp.get_mut(class as usize) else {
+        let Some(v) = self.cache_ms_per_mp.get_mut(class.index()) else {
             return false;
         };
-        let Some(count) = self.cache_samples.get_mut(class as usize) else {
+        let Some(count) = self.cache_samples.get_mut(class.index()) else {
             return false;
         };
         // 至少两个样本后才开始拒绝离群值；重任务/杀毒扫描的异常样本不污染基线。

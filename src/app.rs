@@ -191,7 +191,6 @@ struct LoupeView {
     width: u32,
     height: u32,
     cursor: (f32, f32),
-    factor: f32,
 }
 
 /// 右上角加载指示的状态机。refine 不参与，避免每次缩放都转圈。
@@ -376,12 +375,11 @@ struct App {
     loupe_active: bool,
     loupe_pinned: bool,
     loupe_shift_held: bool,
-    loupe_factor: f32,
     loupe_cursor: Option<(f32, f32)>,
     loupe_view: Option<LoupeView>,
     loupe_gen: u64,
     loupe_next: Instant,
-    loupe_req: Option<((f32, f32), f32)>,
+    loupe_req: Option<(f32, f32)>,
     pano_active: bool,
     pano_available: bool,
     pano_auto_attempted: bool,
@@ -609,7 +607,6 @@ pub fn run(path: PathBuf) -> Result<()> {
         loupe_active: false,
         loupe_pinned: false,
         loupe_shift_held: false,
-        loupe_factor: 1.0,
         loupe_cursor: None,
         loupe_view: None,
         loupe_gen: 0,
@@ -1104,20 +1101,18 @@ impl App {
         let img_x = (x as f64 - ix) / self.view.zoom;
         let img_y = (y as f64 - iy) / self.view.zoom;
         let (img_w, img_h) = self.image_dims;
-        let source = (LOUPE_DIAMETER / self.loupe_factor) as f64;
+        // 放大镜固定 100%：采样区域就是 LOUPE_DIAMETER 个图像像素。
+        let source = LOUPE_DIAMETER as f64;
         let cw = source.min(img_w).max(2.0);
         let ch = source.min(img_h).max(2.0);
         let cx = (img_x - cw * 0.5).clamp(0.0, (img_w - cw).max(0.0));
         let cy = (img_y - ch * 0.5).clamp(0.0, (img_h - ch).max(0.0));
         if let Some(v) = &self.loupe_view {
-            if (v.factor - self.loupe_factor).abs() < 0.01
-                && (v.cursor.0 - x).abs() < 3.0
-                && (v.cursor.1 - y).abs() < 3.0
-            {
+            if (v.cursor.0 - x).abs() < 3.0 && (v.cursor.1 - y).abs() < 3.0 {
                 return;
             }
         }
-        let want = ((x, y), self.loupe_factor);
+        let want = (x, y);
         if self.loupe_req == Some(want) {
             return;
         }
@@ -1149,7 +1144,7 @@ impl App {
         if frame.crop.is_none() {
             return;
         }
-        let Some((cursor, factor)) = self.loupe_req else {
+        let Some(cursor) = self.loupe_req else {
             return;
         };
         match self
@@ -1162,7 +1157,6 @@ impl App {
                     width: frame.width,
                     height: frame.height,
                     cursor,
-                    factor,
                 });
                 self.invalidate();
             }
@@ -1177,8 +1171,8 @@ impl App {
         let Some((x, y)) = self.loupe_cursor else { return };
         let d = self.dpi;
         // 圆圈必须圈住“实际被采样的图像区域”，不能是固定像素大小；
-        // 采样区域是 LOUPE_DIAMETER / factor 个图像像素，换算成当前缩放的屏幕尺寸。
-        let source_d = (LOUPE_DIAMETER / self.loupe_factor) * self.view.zoom as f32;
+        // 放大镜固定 100%，采样区域是 LOUPE_DIAMETER 个图像像素，换算成当前缩放的屏幕尺寸。
+        let source_d = LOUPE_DIAMETER * self.view.zoom as f32;
         let source_r = (source_d * 0.5).max(4.0 * d);
         if !self.loupe_pinned {
             // 只画采样区域准星，不画放大图；点击后才钉住并显示旁边的放大圈。
@@ -1261,7 +1255,7 @@ impl App {
                 if self.view.zoom > 0.0 {
                     let img_x = (x as f64 - ix) / self.view.zoom;
                     let img_y = (y as f64 - iy) / self.view.zoom;
-                    let source = (LOUPE_DIAMETER / self.loupe_factor) as f64;
+                    let source = LOUPE_DIAMETER as f64;
                     let cw = source.min(iw).max(2.0);
                     let ch = source.min(ih).max(2.0);
                     let cx0 = (img_x - cw * 0.5).clamp(0.0, (iw - cw).max(0.0));
@@ -1834,7 +1828,6 @@ impl App {
                         self.zoom_target = self.view.zoom * 4.0;
                         self.zoom_anchor = (vw as f64 * 0.5, vh as f64 * 0.5);
                     }
-                } else {
                 }
                 if settles_load {
                     self.settle_load(Instant::now());
@@ -1926,9 +1919,7 @@ impl App {
     }
 
     fn image_screen_rect(&self) -> Option<(f64, f64, f64, f64)> {
-        if self.frame.is_none() {
-            return None;
-        }
+        self.frame.as_ref()?;
         let (vw, vh) = self.content();
         let (x, y, w, h) =
             self.view
@@ -2421,17 +2412,14 @@ impl App {
         self.codec_prompt = None;
         self.codec_buttons.clear();
         let (vw, vh) = self.content();
-        if self.frame.is_some() {
-            if was_fit {
-                let z = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
-                if self.image_anim {
-                    self.animate_to_zoom(z, None);
-                } else {
-                    self.view
-                        .reset_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
-                    self.zoom_target = self.view.zoom;
-                }
+        if self.frame.is_some() && was_fit {
+            let z = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+            if self.image_anim {
+                self.animate_to_zoom(z, None);
             } else {
+                self.view
+                    .reset_fit(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
+                self.zoom_target = self.view.zoom;
             }
         }
         if open {
@@ -2994,7 +2982,7 @@ impl App {
                     if !enabled {
                         continue;
                     }
-                    let _ = self.renderer.fill_round(
+                    self.renderer.fill_round(
                         rect(cx - r, layout.left_arrow.1 - r, r * 2.0, r * 2.0),
                         r,
                         Color::rgba(255, 255, 255, 0.08 * a),
@@ -5504,7 +5492,7 @@ fn sample_pixels(pixels: &[u8]) -> Vec<u8> {
     if n <= max {
         return pixels.to_vec();
     }
-    let step = (n + max - 1) / max;
+    let step = n.div_ceil(max);
     let mut out = Vec::with_capacity(max * 4);
     let mut i = 0usize;
     while i < n && out.len() < max * 4 {
@@ -5518,7 +5506,7 @@ fn sample_pixels(pixels: &[u8]) -> Vec<u8> {
 /// 3 个 256 桶：R / G / B。透明像素跳过。
 fn histogram(pixels: &[u8]) -> Vec<u32> {
     let mut h = vec![0u32; 768];
-    for p in pixels.chunks_exact(4) {
+    for p in pixels.as_chunks::<4>().0 {
         if p[3] < 16 {
             continue;
         }
@@ -5770,7 +5758,7 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                                 app.decoder.set_cache_policy(app.settings.cache_policy());
                             }
                             crate::log::line(&format!(
-                                "cache sample class={class} {}ms {}mp changed={changed}",
+                                "cache sample class={class:?} {}ms {}mp changed={changed}",
                                 elapsed_ms,
                                 pixels / 1_000_000
                             ));

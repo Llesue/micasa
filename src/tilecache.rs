@@ -4,10 +4,11 @@
 //! 后续 100% 局部浏览只读附近几块。缓存是可丢弃数据，不需要数据库：
 //! 一个 meta.txt + 一组块文件，坏了就删掉重建。
 
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::{Interface, PCWSTR};
@@ -30,6 +31,65 @@ const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// 主解码器和放大镜可能同时首次触发同一张图；全局串行化 build，
 /// 第二个线程进入时直接命中已完成的 meta，不重复覆盖。
 static BUILD_LOCK: Mutex<()> = Mutex::new(());
+
+/// 已解码 tile 的内存 LRU。crop 通常只碰 1–4 块，重复平移/放大镜
+/// 可以直接复用，省掉 WIC 打开文件和解码的耗时。
+const TILE_MEM_BUDGET: usize = 64 * 1024 * 1024;
+
+type TileKey = (PathBuf, u32, u32);
+
+struct TileMem {
+    map: HashMap<TileKey, Arc<Vec<u8>>>,
+    order: VecDeque<TileKey>,
+    bytes: usize,
+}
+
+static TILE_MEM: std::sync::LazyLock<Mutex<TileMem>> = std::sync::LazyLock::new(|| {
+    Mutex::new(TileMem {
+        map: HashMap::new(),
+        order: VecDeque::new(),
+        bytes: 0,
+    })
+});
+
+fn tile_mem_get(file: &Path, tw: u32, th: u32) -> Option<Arc<Vec<u8>>> {
+    let key = (file.to_path_buf(), tw, th);
+    let mut mem = TILE_MEM.lock().unwrap_or_else(|e| e.into_inner());
+    let buf = mem.map.get(&key)?.clone();
+    if let Some(pos) = mem.order.iter().position(|k| k == &key) {
+        mem.order.remove(pos);
+    }
+    mem.order.push_back(key);
+    Some(buf)
+}
+
+fn tile_mem_put(file: &Path, tw: u32, th: u32, buf: Arc<Vec<u8>>) {
+    let len = buf.len();
+    if len > TILE_MEM_BUDGET {
+        return;
+    }
+    let key = (file.to_path_buf(), tw, th);
+    let mut mem = TILE_MEM.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = mem.map.remove(&key) {
+        mem.bytes = mem.bytes.saturating_sub(old.len());
+        if let Some(pos) = mem.order.iter().position(|k| k == &key) {
+            mem.order.remove(pos);
+        }
+    }
+    mem.bytes += len;
+    mem.map.insert(key.clone(), buf);
+    mem.order.push_back(key);
+    while mem.bytes > TILE_MEM_BUDGET {
+        let Some(old) = mem.order.pop_front() else { break };
+        if let Some(buf) = mem.map.remove(&old) {
+            mem.bytes = mem.bytes.saturating_sub(buf.len());
+        }
+    }
+}
+
+/// 清理不必每次 build 都全量扫盘；10 分钟内只跑一次。
+const CLEANUP_INTERVAL_SECS: u64 = 10 * 60;
+static LAST_CLEANUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct Entry {
     dir: PathBuf,
@@ -183,7 +243,7 @@ fn write_png(
 ) -> Result<(), String> {
     // WIC 的 PNG 编码器要直通 alpha；缓存里统一存 PBGRA，先反预乘。
     let mut straight = bgra.to_vec();
-    for px in straight.chunks_exact_mut(4) {
+    for px in straight.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         if a == 0 {
             px[0] = 0;
@@ -298,24 +358,38 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
+/// 建缓存需要的一组图像信息；避免 build 参数列表过长。
+pub struct BuildSpec<'a> {
+    pub path: &'a Path,
+    pub orientation: u16,
+    pub w: u32,
+    pub h: u32,
+    pub gen: u64,
+    pub alpha: bool,
+    pub base: Option<(&'a [u8], u32, u32)>,
+}
+
 /// 从全分辨率像素切 tile 写盘。`tile_pixels(level,x,y,w,h)` 返回 BGRA。
 /// 缓存写入是临时目录 + 原子 rename，半途失败不会留下可用标记。
 pub fn build<F>(
     factory: &IWICImagingFactory,
-    path: &Path,
-    orientation: u16,
-    w: u32,
-    h: u32,
-    gen: u64,
+    spec: &BuildSpec,
     latest: &std::sync::atomic::AtomicU64,
-    alpha: bool,
-    base: Option<(&[u8], u32, u32)>,
     mut tile_pixels: F,
 ) -> bool
 where
     F: FnMut(u32, u32, u32, u32) -> Option<Vec<u8>>,
 {
     use std::sync::atomic::Ordering;
+    let BuildSpec {
+        path,
+        orientation,
+        w,
+        h,
+        gen,
+        alpha,
+        base,
+    } = *spec;
     // 两个 decoder 可能并发首次建同一张图；锁只保护写入，不阻塞读缓存。
     let _build_guard = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(root) = root() else { return false };
@@ -338,8 +412,8 @@ where
             return false;
         }
     }
-    let nx = (w + TILE - 1) / TILE;
-    let ny = (h + TILE - 1) / TILE;
+    let nx = w.div_ceil(TILE);
+    let ny = h.div_ceil(TILE);
     let mut ok = true;
     'outer: for ty in 0..ny {
         for tx in 0..nx {
@@ -435,6 +509,20 @@ unsafe fn load_tile(
     Some(buf)
 }
 
+fn load_tile_cached(
+    factory: &IWICImagingFactory,
+    file: &Path,
+    tw: u32,
+    th: u32,
+) -> Option<Arc<Vec<u8>>> {
+    if let Some(buf) = tile_mem_get(file, tw, th) {
+        return Some(buf);
+    }
+    let buf = Arc::new(unsafe { load_tile(factory, file, tw, th) }?);
+    tile_mem_put(file, tw, th, buf.clone());
+    Some(buf)
+}
+
 /// 读 fit 用的 base 图（已转正），返回 BGRA。
 pub fn load_base(
     factory: &IWICImagingFactory,
@@ -467,29 +555,27 @@ pub fn load_crop(
     let ty0 = crop.y / entry.tile;
     let tx1 = (crop.x + crop.w - 1) / entry.tile;
     let ty1 = (crop.y + crop.h - 1) / entry.tile;
-    unsafe {
-        for ty in ty0..=ty1 {
-            for tx in tx0..=tx1 {
-                let x = tx * entry.tile;
-                let y = ty * entry.tile;
-                let tw = (entry.w - x).min(entry.tile);
-                let th = (entry.h - y).min(entry.tile);
-                let ext = if entry.alpha { "png" } else { "jpg" };
-                let file = entry.dir.join("full").join(format!("{tx}_{ty}.{ext}"));
-                let tile = load_tile(factory, &file, tw, th)?;
-                let ix0 = crop.x.max(x);
-                let iy0 = crop.y.max(y);
-                let ix1 = (crop.x + crop.w).min(x + tw);
-                let iy1 = (crop.y + crop.h).min(y + th);
-                if ix1 <= ix0 || iy1 <= iy0 {
-                    continue;
-                }
-                let n = ((ix1 - ix0) * 4) as usize;
-                for row in iy0..iy1 {
-                    let so = (((row - y) * tw + (ix0 - x)) * 4) as usize;
-                    let do_ = (((row - crop.y) * crop.w + (ix0 - crop.x)) * 4) as usize;
-                    out[do_..do_ + n].copy_from_slice(&tile[so..so + n]);
-                }
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            let x = tx * entry.tile;
+            let y = ty * entry.tile;
+            let tw = (entry.w - x).min(entry.tile);
+            let th = (entry.h - y).min(entry.tile);
+            let ext = if entry.alpha { "png" } else { "jpg" };
+            let file = entry.dir.join("full").join(format!("{tx}_{ty}.{ext}"));
+            let tile = load_tile_cached(factory, &file, tw, th)?;
+            let ix0 = crop.x.max(x);
+            let iy0 = crop.y.max(y);
+            let ix1 = (crop.x + crop.w).min(x + tw);
+            let iy1 = (crop.y + crop.h).min(y + th);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                continue;
+            }
+            let n = ((ix1 - ix0) * 4) as usize;
+            for row in iy0..iy1 {
+                let so = (((row - y) * tw + (ix0 - x)) * 4) as usize;
+                let do_ = (((row - crop.y) * crop.w + (ix0 - crop.x)) * 4) as usize;
+                out[do_..do_ + n].copy_from_slice(&tile[so..so + n]);
             }
         }
     }
@@ -498,8 +584,13 @@ pub fn load_crop(
 
 /// 启动后台清理：7 天未用或总量超过 2GB 的旧缓存删掉。
 pub fn cleanup() {
-    let Some(root) = root() else { return };
+    // 每次 build 后都全量扫盘没有意义；启动时和最多每 10 分钟各一次。
     let now = now_secs();
+    let last = LAST_CLEANUP.swap(now, std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) < CLEANUP_INTERVAL_SECS {
+        return;
+    }
+    let Some(root) = root() else { return };
     let mut entries: Vec<(u64, u64, PathBuf)> = Vec::new();
     let Ok(rd) = fs::read_dir(&root) else { return };
     for e in rd.flatten() {

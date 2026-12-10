@@ -660,6 +660,7 @@ impl SettingsUi {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn section(
         &self,
         r: &mut Renderer,

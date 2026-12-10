@@ -158,7 +158,7 @@ pub fn register_class() -> Result<()> {
     unsafe {
         if let Ok(h) = LoadImageW(
             Some(hinstance()),
-            PCWSTR(1 as *const u16),
+            PCWSTR(std::ptr::dangling::<u16>()),
             IMAGE_ICON,
             0,
             0,
@@ -202,7 +202,7 @@ pub fn create(fullscreen: bool, rect: RECT) -> Result<HWND> {
     unsafe {
         if let Ok(h) = LoadImageW(
             Some(hinstance()),
-            PCWSTR(1 as *const u16),
+            PCWSTR(std::ptr::dangling::<u16>()),
             IMAGE_ICON,
             GetSystemMetrics(SM_CXICON),
             GetSystemMetrics(SM_CYICON),
@@ -217,7 +217,7 @@ pub fn create(fullscreen: bool, rect: RECT) -> Result<HWND> {
         }
         if let Ok(h) = LoadImageW(
             Some(hinstance()),
-            PCWSTR(1 as *const u16),
+            PCWSTR(std::ptr::dangling::<u16>()),
             IMAGE_ICON,
             GetSystemMetrics(SM_CXSMICON),
             GetSystemMetrics(SM_CYSMICON),

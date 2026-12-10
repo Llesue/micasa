@@ -127,7 +127,7 @@ unsafe fn do_print(hdc: HDC, path: &std::path::Path, page: u32, copies: u32) -> 
 
     let mut pixels = frame.pixels;
     // 预乘 BGRA 合成到白纸上；GDI 打印不处理 alpha。
-    for p in pixels.chunks_exact_mut(4) {
+    for p in pixels.as_chunks_mut::<4>().0 {
         let a = p[3] as u32;
         if a < 255 {
             p[0] = (p[0] as u32 + 255 - a).min(255) as u8;

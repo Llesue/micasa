@@ -25,13 +25,33 @@ use crate::i18n::t;
 
 pub const WM_FRAME_READY: u32 = WM_APP + 1;
 
+/// 大图缓存按文件类型分组：progressive JPEG / TIFF / PNG / other。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheClass {
+    Progressive,
+    Tiff,
+    Png,
+    Other,
+}
+
+impl CacheClass {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Progressive => 0,
+            Self::Tiff => 1,
+            Self::Png => 2,
+            Self::Other => 3,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct CachePolicy {
     pub enabled: bool,
     pub trigger_ms: u32,
     pub min_pixels: u64,
     pub max_pixels: u64,
-    /// progressive JPEG / TIFF / PNG / other 的每百万像素耗时估计
+    /// 按 CacheClass::index() 排列的每百万像素耗时估计
     pub ms_per_mp: [f32; 4],
 }
 
@@ -46,11 +66,11 @@ impl CachePolicy {
         }
     }
 
-    pub fn should_cache(&self, class: u8, pixels: u64) -> bool {
+    pub fn should_cache(&self, class: CacheClass, pixels: u64) -> bool {
         if !self.enabled || pixels < self.min_pixels || pixels > self.max_pixels {
             return false;
         }
-        let estimate = pixels as f32 / 1_000_000.0 * self.ms_per_mp[class as usize];
+        let estimate = pixels as f32 / 1_000_000.0 * self.ms_per_mp[class.index()];
         self.trigger_ms == 0 || estimate >= self.trigger_ms as f32
     }
 }
@@ -58,8 +78,10 @@ impl CachePolicy {
 fn available_physical() -> u64 {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     unsafe {
-        let mut m = MEMORYSTATUSEX::default();
-        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        let mut m = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
         if GlobalMemoryStatusEx(&mut m).is_ok() {
             m.ullAvailPhys
         } else {
@@ -96,27 +118,43 @@ fn cpu_busy_percent() -> Option<f32> {
     }
 }
 
-/// 采样/建缓存前看负载：CPU 过高或可用内存不足就先不建，避免和重任务互相拖慢。
-fn cache_load_ok(min_free_bytes: u64) -> bool {
+/// CPU 采样要 sleep 60ms；1 秒内重复调用直接复用上一次结果，
+/// 避免缩放/切页时连续试探把解码线程拖慢。
+fn load_sample() -> (f32, u64) {
+    static SAMPLE: std::sync::Mutex<Option<(std::time::Instant, f32, u64)>> =
+        std::sync::Mutex::new(None);
+    let mut guard = SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, busy, free)) = *guard {
+        if t.elapsed() < std::time::Duration::from_secs(1) {
+            return (busy, free);
+        }
+    }
     let busy = cpu_busy_percent().unwrap_or(0.0);
     let free = available_physical();
+    *guard = Some((std::time::Instant::now(), busy, free));
+    (busy, free)
+}
+
+/// 采样/建缓存前看负载：CPU 过高或可用内存不足就先不建，避免和重任务互相拖慢。
+fn cache_load_ok(min_free_bytes: u64) -> bool {
+    let (busy, free) = load_sample();
     busy <= 65.0 && free >= min_free_bytes
 }
 
-pub fn cache_class(path: &std::path::Path) -> u8 {
+pub fn cache_class(path: &std::path::Path) -> CacheClass {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
     if (matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif")) && jpeg_is_progressive(path) {
-        0
+        CacheClass::Progressive
     } else if matches!(ext.as_str(), "tif" | "tiff") {
-        1
+        CacheClass::Tiff
     } else if ext == "png" {
-        2
+        CacheClass::Png
     } else {
-        3
+        CacheClass::Other
     }
 }
 
@@ -159,7 +197,7 @@ pub enum Event {
     Frame(Frame),
     Error { gen: u64, message: String },
     CropFailed { gen: u64, message: String },
-    CacheSample { class: u8, elapsed_ms: u32, pixels: u64 },
+    CacheSample { class: CacheClass, elapsed_ms: u32, pixels: u64 },
 }
 
 pub enum Job {
@@ -383,12 +421,14 @@ fn worker(
             &latest,
             &job_tx,
             &policy_now,
-            &path,
-            gen,
-            max_side,
-            refine,
-            page,
-            crop,
+            DecodeRequest {
+                path: &path,
+                gen,
+                max_side,
+                refine,
+                page,
+                crop,
+            },
         ) {
             Ok(mut frame) => {
                 if latest.load(Ordering::SeqCst) == gen {
@@ -622,9 +662,9 @@ fn file_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
     Some((m.len(), mtime))
 }
 
-fn ensure_session<'a>(
+fn ensure_session(
     factory: &IWICImagingFactory,
-    session: &'a mut Option<Session>,
+    session: &mut Option<Session>,
     path: &std::path::Path,
 ) -> std::result::Result<(Opened, bool), String> {
     let (size, mtime) = file_stamp(path).ok_or_else(|| t("文件不存在或无法读取", "File not found or unreadable").to_string())?;
@@ -1021,7 +1061,7 @@ fn alpha_capable(path: &std::path::Path) -> bool {
 }
 
 fn has_alpha_px(buf: &[u8]) -> bool {
-    buf.chunks_exact(4).any(|p| p[3] != 255)
+    buf.as_chunks::<4>().0.iter().any(|p| p[3] != 255)
 }
 
 /// 显示方向裁剪矩形 -> 文件原始方向裁剪矩形。所有 EXIF 方向都是轴对齐变换，
@@ -1078,20 +1118,34 @@ fn source_crop(c: CropRect, sw: u32, sh: u32, orientation: u16) -> CropRect {
     }
 }
 
-fn frame_from_pixels(
-    gen: u64,
-    refine: bool,
-    buf: Vec<u8>,
-    w: u32,
-    h: u32,
+#[derive(Clone, Copy)]
+struct FrameSrc<'a> {
     orientation: u16,
     sw: u32,
     sh: u32,
     page: u32,
     pages: u32,
     rotate: crate::rotate::Support,
-    path: &std::path::Path,
+    path: &'a std::path::Path,
+}
+
+fn frame_from_pixels(
+    gen: u64,
+    refine: bool,
+    buf: Vec<u8>,
+    w: u32,
+    h: u32,
+    src: &FrameSrc,
 ) -> Frame {
+    let FrameSrc {
+        orientation,
+        sw,
+        sh,
+        page,
+        pages,
+        rotate,
+        path,
+    } = *src;
     let (buf, dw, dh) = apply_orientation(buf, w, h, orientation);
     Frame {
         gen,
@@ -1166,19 +1220,31 @@ fn jpeg_is_progressive(path: &std::path::Path) -> bool {
     false
 }
 
+struct DecodeRequest<'a> {
+    path: &'a std::path::Path,
+    gen: u64,
+    max_side: u32,
+    refine: bool,
+    page: u32,
+    crop: Option<CropRect>,
+}
+
 fn decode_one(
     factory: &IWICImagingFactory,
     session: &mut Option<Session>,
     latest: &Arc<AtomicU64>,
     job_tx: &Sender<Job>,
     cache_policy: &CachePolicy,
-    path: &std::path::Path,
-    gen: u64,
-    max_side: u32,
-    refine: bool,
-    page: u32,
-    crop: Option<CropRect>,
+    req: DecodeRequest,
 ) -> std::result::Result<Frame, String> {
+    let DecodeRequest {
+        path,
+        gen,
+        max_side,
+        refine,
+        page,
+        crop,
+    } = req;
     let t_all = std::time::Instant::now();
     if std::fs::metadata(path).is_err() {
         return Err(t("文件不存在或无法读取", "File not found or unreadable").into());
@@ -1353,6 +1419,15 @@ fn decode_one(
             files::exif_orientation(path)
         };
         let (disp_w, disp_h) = if orientation >= 5 { (sh, sw) } else { (sw, sh) };
+        let frame_src = FrameSrc {
+            orientation,
+            sw,
+            sh,
+            page,
+            pages: page_count,
+            rotate,
+            path,
+        };
 
         // 有 base 缓存时，第二次打开 fit 直接读小图，不再走 progressive 解码。
         if crop.is_none()
@@ -1378,13 +1453,15 @@ fn decode_one(
                             out,
                             ow,
                             oh,
-                            1,
-                            entry.disp_w,
-                            entry.disp_h,
-                            page,
-                            1,
-                            rotate,
-                            path,
+                            &FrameSrc {
+                                orientation: 1,
+                                sw: entry.disp_w,
+                                sh: entry.disp_h,
+                                page,
+                                pages: 1,
+                                rotate,
+                                path,
+                            },
                         ));
                     }
                 }
@@ -1431,8 +1508,7 @@ fn decode_one(
         // 后续 crop 直接读缓存。缓存只用于屏幕显示，打印仍走原图。
         let cache_pixels = sw as u64 * sh as u64;
         let cache_class = cache_class(path);
-        if cacheable && page == 0 && src_crop.is_some() {
-            let c = src_crop.unwrap();
+        if let Some(c) = src_crop.filter(|_| cacheable && page == 0) {
             if let Some(full) = session.as_ref().and_then(|s| s.full.as_ref()) {
                 if full.gen == gen && full.path == path {
                     let region = crop_region(&full.data, full.w, c.x, c.y, c.w, c.h);
@@ -1455,13 +1531,7 @@ fn decode_one(
                                 out,
                                 ow,
                                 oh,
-                                orientation,
-                                sw,
-                                sh,
-                                page,
-                                page_count,
-                                rotate,
-                                path,
+                                &frame_src,
                             ));
                         }
                     }
@@ -1481,13 +1551,7 @@ fn decode_one(
                             out,
                             ow,
                             oh,
-                            orientation,
-                            sw,
-                            sh,
-                            page,
-                            page_count,
-                            rotate,
-                            path,
+                            &frame_src,
                         ));
                     }
                 }
@@ -1600,24 +1664,32 @@ fn decode_one(
                                         return;
                                     };
                                     let t = std::time::Instant::now();
+                                    let cmyk_build = if is_cmyk {
+                                        CmykConverter::new(icc_build.as_deref()).ok()
+                                    } else {
+                                        None
+                                    };
                                     let ok = crate::tilecache::build(
                                         &factory,
-                                        &path_build,
-                                        orientation,
-                                        sw,
-                                        sh,
-                                        gen,
+                                        &crate::tilecache::BuildSpec {
+                                            path: &path_build,
+                                            orientation,
+                                            w: sw,
+                                            h: sh,
+                                            gen,
+                                            alpha,
+                                            base: base_build
+                                                .as_ref()
+                                                .map(|(a, bw, bh)| (a.as_slice(), *bw, *bh)),
+                                        },
                                         &latest_build,
-                                        alpha,
-                                        base_build
-                                            .as_ref()
-                                            .map(|(a, bw, bh)| (a.as_slice(), *bw, *bh)),
                                         |x, y, cw, ch| {
                                             let region =
                                                 crop_region(&full_build, sw, x, y, cw, ch);
                                             if is_cmyk {
-                                                cmyk_to_bgra(icc_build.as_deref(), &region, cw, ch)
-                                                    .ok()
+                                                cmyk_build
+                                                    .as_ref()
+                                                    .map(|c| c.convert(&region))
                                             } else {
                                                 Some(region)
                                             }
@@ -1640,13 +1712,7 @@ fn decode_one(
                                 out,
                                 ow,
                                 oh,
-                                orientation,
-                                sw,
-                                sh,
-                                page,
-                                page_count,
-                                rotate,
-                                path,
+                                &frame_src,
                             ));
                         }
                     }
@@ -1759,13 +1825,7 @@ fn decode_one(
                             buf,
                             w,
                             h,
-                            orientation,
-                            sw,
-                            sh,
-                            page,
-                            page_count,
-                            rotate,
-                            path,
+                            &frame_src,
                         ));
                     }
                 }
@@ -1841,13 +1901,7 @@ fn decode_one(
                                     out,
                                     w,
                                     h,
-                                    orientation,
-                                    sw,
-                                    sh,
-                                    page,
-                                    page_count,
-                                    rotate,
-                                    path,
+                                    &frame_src,
                                 ));
                             }
                             Err(e) => crate::log::line(&format!("cmyk dct icc failed: {e}")),
@@ -1910,13 +1964,7 @@ fn decode_one(
                                                     out,
                                                     ow,
                                                     oh,
-                                                    orientation,
-                                                    sw,
-                                                    sh,
-                                                    page,
-                                                    page_count,
-                                                    rotate,
-                                                    path,
+                                                    &frame_src,
                                                 ));
                                             }
                                             Err(e) => {
@@ -2023,7 +2071,7 @@ fn decode_one(
                     .CopyPixels(std::ptr::null(), stride, &mut buf)
                     .map_err(|e| format!("{}: {e}", t("读取像素失败", "Pixel read failed")))?;
                 // CMYK 没有透明通道；有的转换器会把 alpha 留成 0。
-                for px in buf.chunks_exact_mut(4) {
+                for px in buf.as_chunks_mut::<4>().0 {
                     px[3] = 255;
                 }
                 crate::log::line(&format!("cmyk scaler output {:?} used directly", pf));
@@ -2071,20 +2119,7 @@ fn decode_one(
         }
         let t_copy = t_all.elapsed();
 
-        let frame = frame_from_pixels(
-            gen,
-            refine,
-            buf,
-            tw,
-            th,
-            orientation,
-            sw,
-            sh,
-            page,
-            page_count,
-            rotate,
-            path,
-        );
+        let frame = frame_from_pixels(gen, refine, buf, tw, th, &frame_src);
         crate::log::line(&format!(
             "timing open={:?} scale_setup={:?} copy={:?} orient={:?} total={:?}",
             t_open,
@@ -2116,12 +2151,14 @@ pub fn decode_for_print(
             &latest,
             &job_tx,
             &CachePolicy::disabled(),
-            path,
-            0,
-            max_side,
-            true,
-            page,
-            None,
+            DecodeRequest {
+                path,
+                gen: 0,
+                max_side,
+                refine: true,
+                page,
+                crop: None,
+            },
         )
     }
 }
@@ -2224,7 +2261,7 @@ fn decode_webp_anim(
         converter
             .CopyPixels(std::ptr::null(), stride, &mut buf)
             .ok()?;
-        has_alpha |= buf.chunks_exact(4).any(|p| p[3] != 255);
+        has_alpha |= buf.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
         frames.push(buf);
     }
     Some(crate::gif::Anim {
@@ -2288,6 +2325,46 @@ fn scale_bgra(
     }
 }
 
+/// 复用的 CMYK -> sRGB 转换器；缓存构建时所有 tile 共用一套 profile/transform。
+struct CmykConverter {
+    tr: lcms2::Transform<u8, u8>,
+    _src: lcms2::Profile,
+    _dst: lcms2::Profile,
+}
+
+impl CmykConverter {
+    fn new(embedded: Option<&[u8]>) -> Result<Self, String> {
+        let profile_bytes = match embedded {
+            Some(b) => b.to_vec(),
+            None => {
+                let path = system_cmyk_profile().ok_or("找不到 CMYK profile")?;
+                std::fs::read(&path).map_err(|e| format!("读取 profile 失败: {e}"))?
+            }
+        };
+        let src = lcms2::Profile::new_icc(&profile_bytes)
+            .map_err(|e| format!("profile 无效: {e}"))?;
+        let dst = lcms2::Profile::new_srgb();
+        let tr = lcms2::Transform::new(
+            &src,
+            lcms2::PixelFormat::CMYK_8,
+            &dst,
+            lcms2::PixelFormat::BGRA_8,
+            lcms2::Intent::Perceptual,
+        )
+        .map_err(|e| format!("建立色彩转换失败: {e}"))?;
+        Ok(Self { tr, _src: src, _dst: dst })
+    }
+
+    fn convert(&self, raw: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; raw.len()];
+        self.tr.transform_pixels(raw, &mut out);
+        for px in out.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        out
+    }
+}
+
 /// CMYK -> sRGB。用 lcms2，和 ImageMagick 同一个引擎。
 pub(crate) fn cmyk_to_bgra(
     embedded: Option<&[u8]>,
@@ -2295,38 +2372,11 @@ pub(crate) fn cmyk_to_bgra(
     _w: u32,
     _h: u32,
 ) -> Result<Vec<u8>, String> {
-    let profile_bytes = match embedded {
-        Some(b) => b.to_vec(),
-        None => {
-            let path = system_cmyk_profile().ok_or("找不到 CMYK profile")?;
-            std::fs::read(&path).map_err(|e| format!("读取 profile 失败: {e}"))?
-        }
-    };
     let t0 = std::time::Instant::now();
-    let src = lcms2::Profile::new_icc(&profile_bytes).map_err(|e| format!("profile 无效: {e}"))?;
-    let dst = lcms2::Profile::new_srgb();
-    let tr = lcms2::Transform::new(
-        &src,
-        lcms2::PixelFormat::CMYK_8,
-        &dst,
-        lcms2::PixelFormat::BGRA_8,
-        lcms2::Intent::Perceptual,
-    )
-    .map_err(|e| format!("建立色彩转换失败: {e}"))?;
-
-    let t1 = std::time::Instant::now();
-    let mut out = vec![0u8; raw.len()];
-    tr.transform_pixels(raw, &mut out);
+    let converter = CmykConverter::new(embedded)?;
+    let out = converter.convert(raw);
     if std::env::var_os("MICASA_LCMS_LOG").is_some() {
-        crate::log::line(&format!(
-            "lcms profile={:?} transform={:?}",
-            t1 - t0,
-            t1.elapsed()
-        ));
-    }
-    // lcms 输出的 alpha 未定义，统一置为不透明
-    for px in out.chunks_exact_mut(4) {
-        px[3] = 255;
+        crate::log::line(&format!("lcms profile+transform={:?}", t0.elapsed()));
     }
     Ok(out)
 }

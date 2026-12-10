@@ -197,10 +197,10 @@ struct Candidate {
 }
 
 fn consider(tiff: &mut Tiff, offset: u64, count: u64, out: &mut Vec<Candidate>) {
-    if count < 1024 || count > 128 * 1024 * 1024 {
+    if !(1024..=128 * 1024 * 1024).contains(&count) {
         return;
     }
-    if offset.checked_add(count).map_or(true, |end| end > tiff.len) {
+    if offset.checked_add(count).is_none_or(|end| end > tiff.len) {
         return;
     }
     let mut head = vec![0u8; 64 * 1024.min(count as usize)];

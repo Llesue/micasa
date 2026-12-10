@@ -218,11 +218,7 @@ pub fn decode(path: &Path, max_side: u32) -> Result<Anim, String> {
     let mut transparent = false;
     let mut trans_idx = 0u8;
 
-    loop {
-        let marker = match rd.byte() {
-            Ok(v) => v,
-            Err(_) => break,
-        };
+    while let Ok(marker) = rd.byte() {
         match marker {
             0x3B => break,
             0x21 => {
@@ -246,10 +242,11 @@ pub fn decode(path: &Path, max_side: u32) -> Result<Anim, String> {
                         let n = rd.byte()? as usize;
                         let id = rd.take(n)?;
                         let sub = rd.sub_blocks()?;
-                        if id == b"NETSCAPE2.0" || id == b"ANIMEXTS1.0" {
-                            if sub.len() >= 3 && sub[0] == 1 {
-                                loops = u16::from_le_bytes([sub[1], sub[2]]);
-                            }
+                        if (id == b"NETSCAPE2.0" || id == b"ANIMEXTS1.0")
+                            && sub.len() >= 3
+                            && sub[0] == 1
+                        {
+                            loops = u16::from_le_bytes([sub[1], sub[2]]);
                         }
                     }
                     _ => {
@@ -368,7 +365,7 @@ pub fn decode(path: &Path, max_side: u32) -> Result<Anim, String> {
     // 透明区域可能来自初始画布或 disposal 清除，光看源像素会漏判
     let has_alpha = frames
         .iter()
-        .any(|f| f.chunks_exact(4).any(|p| p[3] != 255));
+        .any(|f| f.as_chunks::<4>().0.iter().any(|p| p[3] != 255));
     Ok(Anim {
         frames,
         delays,

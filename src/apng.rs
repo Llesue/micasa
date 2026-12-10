@@ -99,7 +99,7 @@ pub fn decode(path: &Path, max_side: u32) -> Result<Anim, String> {
             }
             b"PLTE" => {
                 palette.clear();
-                for c in body.chunks_exact(3) {
+                for c in body.as_chunks::<3>().0 {
                     palette.push([c[0], c[1], c[2], 255]);
                 }
             }
@@ -269,7 +269,7 @@ pub fn decode(path: &Path, max_side: u32) -> Result<Anim, String> {
     }
     let has_alpha = out_frames
         .iter()
-        .any(|f| f.chunks_exact(4).any(|p| p[3] != 255));
+        .any(|f| f.as_chunks::<4>().0.iter().any(|p| p[3] != 255));
     Ok(Anim {
         frames: out_frames,
         delays,

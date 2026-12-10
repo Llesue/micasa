@@ -113,13 +113,13 @@ pub fn decode(path: &Path, max_side: u32, wic: &IWICImagingFactory) -> Result<Ra
 fn decode_text(data: &[u8]) -> String {
     if data.starts_with(&[0xFF, 0xFE]) {
         let u: Vec<u16> = data[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&u)
     } else if data.starts_with(&[0xFE, 0xFF]) {
         let u: Vec<u16> = data[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&u)
@@ -306,7 +306,7 @@ fn parse_xml(src: &str) -> Result<Node, String> {
     root.ok_or_else(|| "没有找到元素".to_string())
 }
 
-fn attach(stack: &mut Vec<Node>, root: &mut Option<Node>, mut node: Node) {
+fn attach(stack: &mut [Node], root: &mut Option<Node>, mut node: Node) {
     if let Some(parent) = stack.last_mut() {
         parent.children.push(node);
     } else if root.is_none() {
@@ -1022,7 +1022,7 @@ fn render(
             b: 0.0,
             a: 0.0,
         };
-        let _ = target.Clear(Some(&clear));
+        target.Clear(Some(&clear));
 
         let mut css_text = String::new();
         collect_style_text(svg, &mut css_text);
@@ -1131,7 +1131,7 @@ fn draw_node(
                 return None;
             }
             let pts: Vec<(f32, f32)> = v
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|p| (p[0] as f32, p[1] as f32))
                 .collect();
             build_poly(factory, &pts, name == "polygon", style.even_odd)
@@ -1150,7 +1150,7 @@ fn draw_node(
                     a: fill.a * style.fill_alpha,
                 };
                 if let Ok(brush) = target.CreateSolidColorBrush(&color, None) {
-                    let _ = target.FillGeometry(&geo, &brush, None);
+                    target.FillGeometry(&geo, &brush, None);
                 }
             }
             if let Some(stroke) = style.stroke {
@@ -1162,7 +1162,7 @@ fn draw_node(
                 };
                 if let Ok(brush) = target.CreateSolidColorBrush(&color, None) {
                     if style.stroke_width > 0.0 {
-                        let _ = target.DrawGeometry(&geo, &brush, style.stroke_width, None);
+                        target.DrawGeometry(&geo, &brush, style.stroke_width, None);
                     }
                 }
             }
@@ -1246,7 +1246,7 @@ fn build_rect(
         } else {
             D2D1_FILL_MODE_WINDING
         });
-        let p = |x: f32, y: f32| Vector2 { x: x, y: y };
+        let p = |x: f32, y: f32| Vector2 { x, y };
         sink.BeginFigure(p(x + rx, y), D2D1_FIGURE_BEGIN_FILLED);
         sink.AddLine(p(x + w - rx, y));
         if rx > 0.0 {
@@ -1303,6 +1303,7 @@ fn build_ellipse(
 
 /// 把 SVG 的椭圆弧按规范转成三次贝塞尔。Direct2D 的 AddArc 方向和
 /// SVG sweep-flag 的对应关系不可靠，直接自己算控制点。
+#[allow(clippy::too_many_arguments)] // 椭圆弧本身就是 10 个标量，打包结构体反而更难读
 fn arc_beziers(
     sink: &windows::Win32::Graphics::Direct2D::ID2D1GeometrySink,
     x1: f32,
@@ -1513,7 +1514,7 @@ impl<'a> PathParser<'a> {
     ) {
         self.begin(sink);
         unsafe {
-            sink.AddLine(Vector2 { x: x, y: y });
+            sink.AddLine(Vector2 { x, y });
         }
         self.cur = (x, y);
         self.prev_ctrl = None;
