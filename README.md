@@ -30,10 +30,13 @@
 | ImageGlass | 现代通用看图工具 | 几十 MB | ✅ | ✅ GPL | WIC / 插件 | 插件/扩展 | — | — |
 | IrfanView | 经典工具型看图 | 几 MB + 插件 | ✅ | ❌ | 插件 | 插件 | — | — |
 | XnView MP | 格式覆盖很全 | 几十 MB | ✅ | ❌ | 内置 / 插件 | 完整 | — | — |
+| 2345看图王 | 国内功能型看图/图片管理 | 约 15–20 MB | ❌ | ❌ | 内置（WebP/HEIC/AVIF/RAW/PSD 等） | 支持 | — | — |
 | JPEGView | 极简小工具 | 约 1 MB | ✅ | ✅ GPL | 基础格式 | — | — | — |
 | Windows 照片 | 系统默认查看器 | 系统内置 | ❌ | ❌ | 系统扩展 | 有限 | — | — |
 
 > “WIC（需扩展）”表示使用 Windows 自带或 Microsoft Store 解码器，不是 Micasa 内置。JPEG / PNG / GIF / APNG / TIFF / BMP 等使用系统自带能力；WebP / HEIC / AVIF 需要安装对应扩展，未安装时 Micasa 会提示并给出商店入口。
+
+> 2345看图王为国内发行版，安装器可能包含推广/捆绑选项，安装时请留意；格式与功能以官方说明为准。
 
 Picasa Photo Viewer 已于 2016 年停止更新；这里比较的是可独立运行的提取版。Micasa 基本沿用了它的“双击就看、几乎没有界面”的思路，同时补上现代格式、CMYK/ICC 颜色、全景和大图 tile 缓存。
 

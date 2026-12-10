@@ -30,10 +30,13 @@ This is a positioning comparison, not a complete specification sheet. Sizes and 
 | ImageGlass | Modern general-purpose viewer | Tens of MB | ✅ | ✅ GPL | WIC / plugins | Plugins/extensions | — | — |
 | IrfanView | Classic utility viewer | A few MB + plugins | ✅ | ❌ | Plugins | Plugins | — | — |
 | XnView MP | Broad format coverage | Tens of MB | ✅ | ❌ | Built-in / plugins | Full | — | — |
+| 2345 Image Viewer | Chinese general image viewer/manager | About 15–20 MB | ❌ | ❌ | Built-in (WebP/HEIC/AVIF/RAW/PSD etc.) | Supported | — | — |
 | JPEGView | Tiny minimal viewer | About 1 MB | ✅ | ✅ GPL | Basic formats | — | — | — |
 | Windows Photos | Built-in system viewer | Part of Windows | ❌ | ❌ | System extensions | Limited | — | — |
 
 > “WIC (extension required)” means Windows built-in or Microsoft Store codecs, not codecs bundled with Micasa. JPEG / PNG / GIF / APNG / TIFF / BMP use built-in Windows support; WebP / HEIC / AVIF need their extensions, and Micasa offers a Store prompt when one is missing.
+
+> 2345 Image Viewer is a Chinese distribution; its installer may include promotional/bundled options, so check the install steps. Format and feature support are subject to its official documentation.
 
 Picasa Photo Viewer was discontinued in 2016; this row refers to the standalone extracted build. Micasa follows its “double-click and view, almost no interface” idea, while adding modern formats, CMYK/ICC colour, panorama viewing and a huge-image tile cache.
 
