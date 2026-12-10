@@ -72,6 +72,19 @@ fn ease_in_out_cubic(t: f32) -> f32 {
     }
 }
 
+const RESPONSIVE_SLOPE: f32 = 0.6;
+
+/// 起步有一点速度、结尾速度为 0，避免 ease-in-out 的迟滞和 ease-out 的起步跳。
+fn ease_responsive(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let a = RESPONSIVE_SLOPE;
+    a * t + (3.0 - 2.0 * a) * t * t + (a - 2.0) * t * t * t
+}
+
+fn ease_responsive_slope0() -> f64 {
+    RESPONSIVE_SLOPE as f64
+}
+
 const TIMER_TICK: usize = 1;
 const TITLE_H: f32 = 36.0;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
@@ -319,6 +332,24 @@ fn codec_prompt_for(path: &std::path::Path, message: &str) -> Option<&'static Co
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ZoomEase {
+    Out,
+    Smooth,
+    Responsive,
+}
+
+#[derive(Clone, Copy)]
+struct ScreenPath {
+    p0: (f64, f64),
+    p1: (f64, f64),
+    m0: (f64, f64),
+    iw: f64,
+    ih: f64,
+    vw: f64,
+    vh: f64,
+}
+
 #[derive(Clone, Copy)]
 struct ZoomAnim {
     z0: f64,
@@ -332,8 +363,10 @@ struct ZoomAnim {
     // 鼠标下的图像点 + 屏幕偏移：放大时用它逐帧钉住锚点
     anchor: Option<(f64, f64, f64, f64)>,
     // 回中用 ease-in-out，首尾速度都接近 0；锚点放大保持 ease-out。
-    smooth: bool,
+    ease: ZoomEase,
     dur: f32,
+    // 屏幕空间 Hermite 路径：起点锚定双击点，终点回到 fit 中央。
+    screen: Option<ScreenPath>,
 }
 
 struct Drag {
@@ -1834,8 +1867,9 @@ impl App {
             cy1: target.cy,
             start: None,
             anchor: anchor_path,
-            smooth: false,
+            ease: ZoomEase::Out,
             dur: 0.26,
+            screen: None,
         });
         self.zoom_target = target.zoom;
         unsafe {
@@ -1868,10 +1902,73 @@ impl App {
             cy1: target.cy,
             start: None,
             anchor: None,
-            smooth: true,
+            ease: ZoomEase::Smooth,
             dur: 0.32,
+            screen: None,
         });
         self.zoom_target = target.zoom;
+        self.invalidate();
+    }
+
+    /// 双击回 fit：屏幕空间 Hermite。
+    /// 起点速度等于“以双击点为中心缩小”的速度，终点精确落在 fit 中央。
+    fn animate_return_to_fit(&mut self, x: f64, y: f64, z1: f64) {
+        let (vw, vh) = self.content();
+        let (iw, ih) = self.image_dims;
+        let z0 = self.view.zoom;
+        let (vwf, vhf) = (vw as f64, vh as f64);
+        if iw <= 0.0 || ih <= 0.0 || vwf <= 0.0 || vhf <= 0.0 || z1 <= 0.0 {
+            return;
+        }
+        if z0 <= z1 + 1e-6 {
+            self.animate_to_center(z1);
+            return;
+        }
+        let vc = (vwf * 0.5, vhf * 0.5);
+        let p0 = (
+            vc.0 + (iw * 0.5 - self.view.cx) * z0,
+            vc.1 + (ih * 0.5 - self.view.cy) * z0,
+        );
+        let q = (
+            self.view.cx + (x - vc.0) / z0,
+            self.view.cy + (y - vc.1) / z0,
+        );
+        // 点在黑边里时没有可锚定的图像点，退回中心动画。
+        if q.0 < 0.0 || q.0 > iw || q.1 < 0.0 || q.1 > ih {
+            self.animate_to_center(z1);
+            return;
+        }
+        let z_slope = (z1 - z0) * ease_responsive_slope0();
+        let m0 = (
+            -(q.0 - iw * 0.5) * z_slope,
+            -(q.1 - ih * 0.5) * z_slope,
+        );
+        log::line(&format!(
+            "zoom anim fit {:.4}->{:.4} p0=({:.0},{:.0}) p1=({:.0},{:.0}) m0=({:.0},{:.0}) q=({:.0},{:.0})",
+            z0, z1, p0.0, p0.1, vc.0, vc.1, m0.0, m0.1, q.0, q.1
+        ));
+        self.zoom_anim = Some(ZoomAnim {
+            z0,
+            z1,
+            cx0: self.view.cx,
+            cy0: self.view.cy,
+            cx1: iw * 0.5,
+            cy1: ih * 0.5,
+            start: None,
+            anchor: None,
+            ease: ZoomEase::Responsive,
+            dur: 0.34,
+            screen: Some(ScreenPath {
+                p0,
+                p1: vc,
+                m0,
+                iw,
+                ih,
+                vw: vwf,
+                vh: vhf,
+            }),
+        });
+        self.zoom_target = z1;
         self.invalidate();
     }
 
@@ -4382,15 +4479,24 @@ impl App {
             // 第一帧才开始计时，避免点击到首个 tick 的延迟变成首帧跳跃。
             let start = *a.start.get_or_insert(now);
             let p = (now.duration_since(start).as_secs_f32() / a.dur).min(1.0);
-            let e = if a.smooth {
-                ease_in_out_cubic(p)
-            } else {
-                ease_out_cubic(p)
+            let e = match a.ease {
+                ZoomEase::Out => ease_out_cubic(p),
+                ZoomEase::Smooth => ease_in_out_cubic(p),
+                ZoomEase::Responsive => ease_responsive(p),
             } as f64;
             let z = a.z0 + (a.z1 - a.z0) * e;
             let mut cx = a.cx0 + (a.cx1 - a.cx0) * e;
             let mut cy = a.cy0 + (a.cy1 - a.cy0) * e;
-            if let Some((ix, iy, dx, dy)) = a.anchor {
+            if let Some(s) = a.screen {
+                let t = p as f64;
+                let h00 = 2.0 * t * t * t - 3.0 * t * t + 1.0;
+                let h10 = t * t * t - 2.0 * t * t + t;
+                let h01 = -2.0 * t * t * t + 3.0 * t * t;
+                let px = h00 * s.p0.0 + h10 * s.m0.0 + h01 * s.p1.0;
+                let py = h00 * s.p0.1 + h10 * s.m0.1 + h01 * s.p1.1;
+                cx = s.iw * 0.5 - (px - s.vw * 0.5) / z;
+                cy = s.ih * 0.5 - (py - s.vh * 0.5) / z;
+            } else if let Some((ix, iy, dx, dy)) = a.anchor {
                 // 只走锚点路径，终点自然等于 cx1/cy1；不再做两段式混合。
                 cx = ix - dx / z;
                 cy = iy - dy / z;
@@ -5151,8 +5257,8 @@ impl App {
             // fit -> 100%：继续围绕鼠标位置放大。
             self.animate_to_zoom(1.0, Some((x as f64, y as f64)));
         } else {
-            // 100% -> fit/base：平滑回到图像正中，不再钉在鼠标锚点上。
-            self.animate_to_center(base);
+            // 100% -> fit/base：以双击点为起点锚点，Hermite 回到 fit 中央。
+            self.animate_return_to_fit(x as f64, y as f64, base);
         }
         self.show_zoom_hint();
     }
