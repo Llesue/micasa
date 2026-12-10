@@ -91,7 +91,7 @@ Micasa 的重点不是覆盖所有专业格式，而是：**一个 exe、无运�
 
 ### 方式一：MSI 安装包（推荐）
 
-下载 `Micasa-0.1.2-x64.msi`，双击安装。默认安装到 `C:\Program Files\Micasa`，创建开始菜单快捷方式。
+下载 `Micasa-0.1.3-x64.msi`，双击安装。默认安装到 `C:\Program Files\Micasa`，创建开始菜单快捷方式。
 
 安装向导里可以选：
 
@@ -108,7 +108,7 @@ Micasa 的重点不是覆盖所有专业格式，而是：**一个 exe、无运�
 
 ### 方式二：便携版
 
-下载 `Micasa-0.1.2-portable-x64.zip`，解压到一个**可写**的文件夹（不要放在 `Program Files` 里）。
+下载 `Micasa-0.1.3-portable-x64.zip`，解压到一个**可写**的文件夹（不要放在 `Program Files` 里）。
 
 压缩包里的 `micasa.ini` 是一个**空文件**。Micasa 启动时如果发现 exe 旁边有这个文件，就会进入便携模式：所有设置写到这个 `micasa.ini`，不写 `%APPDATA%`。把这个 ini 留在 exe 旁边就是真正的绿色版；删掉它就会回到 `%APPDATA%\micasa\settings.ini`。
 
@@ -219,7 +219,7 @@ micasa.exe "D:\Photos\example.jpg"
 - **视频**（MP4 / MOV / WebM 等）：不支持。视频解码/播放是另一个产品。
 - **PSD / AI / EPS / PDF**：不支持。这些是编辑/文档格式，不是看图格式。
 - **SVG 的文本、渐变、滤镜、@media、伪类、var()、完整 CSS 级联**：不支持。内置渲染器只覆盖图标/插画常用子集；完整的 SVG/CSS 引擎会显著增加体积。
-- **10-bit / HDR / 广色域输出**：目前输出 sRGB 8-bit；CMYK 会转到 sRGB。D2D/DXGI 的 HDR/广色域管线复杂，0.1.2 不做。
+- **10-bit / HDR / 广色域输出**：目前输出 sRGB 8-bit；CMYK 会转到 sRGB。D2D/DXGI 的 HDR/广色域管线复杂，0.1.3 不做。
 - **BigTIFF、分块 TIFF、部分专业 TIFF**：依赖 WIC，支持范围不保证；不引入 libtiff 是为了保持体积。
 - **超大的 PNG / TIFF / BMP**：WIC 通常需要整帧解码，几个 GB 的文件可能很慢甚至内存不足。
 - **超大的 GIF / APNG / WebP 动画**：动画帧会全部读入并缓存，几个 GB 的动画基本会爆内存。
