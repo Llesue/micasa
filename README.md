@@ -22,25 +22,41 @@
 
 下表只比较定位和关键能力，不是完整规格表；体积和功能会随版本、插件和系统扩展变化，具体以各项目官方说明为准。
 
-| 软件 | 定位 | 体积量级 | 便携 | 开源 | 现代格式 | RAW | 360° 全景 | 超大图 tile 缓存 |
-|---|---|---|---|---|---|---|---|---|
-| **Micasa** | 极简全屏、打开就看 | **约 1.2 MB** | ✅ | ✅ MIT | WIC（需扩展） | 仅内嵌预览 | ✅ | ✅ |
-| Picasa Photo Viewer | 直接对标：极简看图（已停止更新） | 小（提取版） | ✅ 提取版 | ❌ | 旧格式 | 有限 | — | — |
-| void Image Viewer | Everything 作者出品，轻量快速 | 约 0.4 MB | ✅ | ✅ MIT | WebP / GIF | —（原版） | — | — |
-| ImageGlass | 现代通用看图工具 | 几十 MB | ✅ | ✅ GPL | WIC / 插件 | 插件/扩展 | — | — |
-| IrfanView | 经典工具型看图 | 几 MB + 插件 | ✅ | ❌ | 插件 | 插件 | — | — |
-| XnView MP | 格式覆盖很全 | 几十 MB | ✅ | ❌ | 内置 / 插件 | 完整 | — | — |
-| 2345看图王 | 国内功能型看图/图片管理 | 约 15–20 MB | ❌ | ❌ | 内置（WebP/HEIC/AVIF/RAW/PSD 等） | 支持 | — | — |
-| JPEGView | 极简小工具 | 约 1 MB | ✅ | ✅ GPL | 基础格式 | — | — | — |
-| Windows 照片 | 系统默认查看器 | 系统内置 | ❌ | ❌ | 系统扩展 | 有限 | — | — |
+**基础信息**
 
+| 软件 | 定位 | 体积量级 | 便携 | 开源 |
+|---|---|---|---|---|
+| **Micasa** | 极简全屏、打开就看 | 约 1.2 MB | 是 | 是（MIT） |
+| Picasa Photo Viewer | 直接对标：极简看图（已停止更新） | 小（提取版） | 提取版 | 否 |
+| void Image Viewer | Everything 作者出品，轻量快速 | 约 0.4 MB | 是 | 是（MIT） |
+| ImageGlass | 现代通用看图工具 | 几十 MB | 是 | 是（GPL） |
+| IrfanView | 经典工具型看图 | 几 MB + 插件 | 是 | 否 |
+| XnView MP | 格式覆盖很全 | 几十 MB | 是 | 否 |
+| 2345 看图王 | 国内功能型看图 / 图片管理 | 约 15–20 MB | 否 | 否 |
+| JPEGView | 极简小工具 | 约 1 MB | 是 | 是（GPL） |
+| Windows 照片 | 系统默认查看器 | 系统内置 | 否 | 否 |
+
+**格式与特色**
+
+| 软件 | 现代格式 | RAW | 360° 全景 | 超大图 tile 缓存 |
+|---|---|---|---|---|
+| **Micasa** | WIC（需扩展） | 仅内嵌预览 | 有 | 有 |
+| Picasa Photo Viewer | 旧格式 | 有限 | — | — |
+| void Image Viewer | WebP / GIF | — | — | — |
+| ImageGlass | WIC / 插件 | 插件 / 扩展 | — | — |
+| IrfanView | 插件 | 插件 | — | — |
+| XnView MP | 内置 / 插件 | 完整 | — | — |
+| 2345 看图王 | 内置（含 RAW / PSD） | 支持 | — | — |
+| JPEGView | 基础格式 | — | — | — |
+| Windows 照片 | 系统扩展 | 有限 | — | — |
+
+> “—”表示没有同等能力或不是该软件的主打方向。
 > “WIC（需扩展）”表示使用 Windows 自带或 Microsoft Store 解码器，不是 Micasa 内置。JPEG / PNG / GIF / APNG / TIFF / BMP 等使用系统自带能力；WebP / HEIC / AVIF 需要安装对应扩展，未安装时 Micasa 会提示并给出商店入口。
+> Picasa Photo Viewer 已于 2016 年停止更新；这里比较的是可独立运行的提取版。
+> void Image Viewer 这里指 voidtools 原版；社区 fork 额外带 LibRaw RAW 支持，和原版不是同一个构建。
+> 2345 看图王为国内发行版，安装器可能包含推广 / 捆绑选项，安装时留意；格式与功能以官方说明为准。
 
-> 2345看图王为国内发行版，安装器可能包含推广/捆绑选项，安装时请留意；格式与功能以官方说明为准。
-
-Picasa Photo Viewer 已于 2016 年停止更新；这里比较的是可独立运行的提取版。Micasa 基本沿用了它的“双击就看、几乎没有界面”的思路，同时补上现代格式、CMYK/ICC 颜色、全景和大图 tile 缓存。
-
-void Image Viewer 这里指 voidtools 原版；社区 fork 额外带 LibRaw RAW 支持，和原版不是同一个构建。
+Micasa 基本沿用了 Picasa Photo Viewer 的“双击就看、几乎没有界面”的思路，同时补上现代格式、CMYK/ICC 颜色、全景和大图 tile 缓存。
 
 Micasa 的重点不是覆盖所有专业格式，而是：**一个 exe、无运行时、打开快、CMYK 颜色正确，并给大图做 tile 缓存和全景浏览**。需要完整 RAW 编辑、图库管理或视频播放时，其他工具更合适。
 

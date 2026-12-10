@@ -22,25 +22,41 @@ The name is Spanish **mi casa** ("my home"). Photos should live in your folders,
 
 This is a positioning comparison, not a complete specification sheet. Sizes and features vary by version, plugins and system extensions; check each project's official documentation for details.
 
-| Software | Positioning | Size class | Portable | Open source | Modern formats | RAW | 360° panorama | Huge-image tile cache |
-|---|---|---|---|---|---|---|---|---|
-| **Micasa** | Minimal full-screen, open and view | **About 1.2 MB** | ✅ | ✅ MIT | WIC (extension required) | Embedded preview only | ✅ | ✅ |
-| Picasa Photo Viewer | The direct inspiration: minimal viewing (discontinued) | Small (extracted build) | ✅ extracted | ❌ | Legacy formats | Limited | — | — |
-| void Image Viewer | By the Everything author; lightweight and fast | About 0.4 MB | ✅ | ✅ MIT | WebP / GIF | — (original) | — | — |
-| ImageGlass | Modern general-purpose viewer | Tens of MB | ✅ | ✅ GPL | WIC / plugins | Plugins/extensions | — | — |
-| IrfanView | Classic utility viewer | A few MB + plugins | ✅ | ❌ | Plugins | Plugins | — | — |
-| XnView MP | Broad format coverage | Tens of MB | ✅ | ❌ | Built-in / plugins | Full | — | — |
-| 2345 Image Viewer | Chinese general image viewer/manager | About 15–20 MB | ❌ | ❌ | Built-in (WebP/HEIC/AVIF/RAW/PSD etc.) | Supported | — | — |
-| JPEGView | Tiny minimal viewer | About 1 MB | ✅ | ✅ GPL | Basic formats | — | — | — |
-| Windows Photos | Built-in system viewer | Part of Windows | ❌ | ❌ | System extensions | Limited | — | — |
+**Basics**
 
+| Software | Positioning | Size class | Portable | Open source |
+|---|---|---|---|---|
+| **Micasa** | Minimal full-screen, open and view | About 1.2 MB | Yes | Yes (MIT) |
+| Picasa Photo Viewer | The direct inspiration: minimal viewing (discontinued) | Small (extracted build) | Extracted build | No |
+| void Image Viewer | By the Everything author; lightweight and fast | About 0.4 MB | Yes | Yes (MIT) |
+| ImageGlass | Modern general-purpose viewer | Tens of MB | Yes | Yes (GPL) |
+| IrfanView | Classic utility viewer | A few MB + plugins | Yes | No |
+| XnView MP | Broad format coverage | Tens of MB | Yes | No |
+| 2345 Image Viewer | Chinese general image viewer/manager | About 15–20 MB | No | No |
+| JPEGView | Tiny minimal viewer | About 1 MB | Yes | Yes (GPL) |
+| Windows Photos | Built-in system viewer | Part of Windows | No | No |
+
+**Formats and features**
+
+| Software | Modern formats | RAW | 360° panorama | Huge-image tile cache |
+|---|---|---|---|---|
+| **Micasa** | WIC (extension required) | Embedded preview only | Yes | Yes |
+| Picasa Photo Viewer | Legacy formats | Limited | — | — |
+| void Image Viewer | WebP / GIF | — | — | — |
+| ImageGlass | WIC / plugins | Plugins/extensions | — | — |
+| IrfanView | Plugins | Plugins | — | — |
+| XnView MP | Built-in / plugins | Full | — | — |
+| 2345 Image Viewer | Built-in (RAW / PSD included) | Supported | — | — |
+| JPEGView | Basic formats | — | — | — |
+| Windows Photos | System extensions | Limited | — | — |
+
+> “—” means no equivalent capability or not a focus of that viewer.
 > “WIC (extension required)” means Windows built-in or Microsoft Store codecs, not codecs bundled with Micasa. JPEG / PNG / GIF / APNG / TIFF / BMP use built-in Windows support; WebP / HEIC / AVIF need their extensions, and Micasa offers a Store prompt when one is missing.
-
+> Picasa Photo Viewer was discontinued in 2016; this row refers to the standalone extracted build.
+> void Image Viewer here means the original voidtools build; the community fork adds LibRaw RAW support and is a different build.
 > 2345 Image Viewer is a Chinese distribution; its installer may include promotional/bundled options, so check the install steps. Format and feature support are subject to its official documentation.
 
-Picasa Photo Viewer was discontinued in 2016; this row refers to the standalone extracted build. Micasa follows its “double-click and view, almost no interface” idea, while adding modern formats, CMYK/ICC colour, panorama viewing and a huge-image tile cache.
-
-void Image Viewer here means the original voidtools build; the community fork adds LibRaw RAW support and is a different build.
+Micasa follows Picasa Photo Viewer's “double-click and view, almost no interface” idea, while adding modern formats, CMYK/ICC colour, panorama viewing and a huge-image tile cache.
 
 Micasa is not trying to cover every professional format. It focuses on: **one exe, no runtime, fast startup, correct CMYK colour, plus a tile cache for huge images and panorama viewing**. If you need full RAW editing, library management or video playback, another tool is a better fit.
 
