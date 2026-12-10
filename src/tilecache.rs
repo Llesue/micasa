@@ -14,12 +14,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Graphics::Imaging::{
-    GUID_ContainerFormatJpeg, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
-    GUID_WICPixelFormat32bppPBGRA,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
+    GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA,
     IWICBitmapDecoder, IWICBitmapFrameEncode, IWICBitmapSource, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICDecodeMetadataCacheOnDemand,
 };
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 
 use crate::decode::CropRect;
 
@@ -375,10 +380,10 @@ pub fn build<F>(
     factory: &IWICImagingFactory,
     spec: &BuildSpec,
     latest: &std::sync::atomic::AtomicU64,
-    mut tile_pixels: F,
+    tile_pixels: F,
 ) -> bool
 where
-    F: FnMut(u32, u32, u32, u32) -> Option<Vec<u8>>,
+    F: Fn(u32, u32, u32, u32) -> Option<Vec<u8>> + Sync,
 {
     use std::sync::atomic::Ordering;
     let BuildSpec {
@@ -414,29 +419,63 @@ where
     }
     let nx = w.div_ceil(TILE);
     let ny = h.div_ceil(TILE);
-    let mut ok = true;
-    'outer: for ty in 0..ny {
-        for tx in 0..nx {
-            if latest.load(Ordering::SeqCst) != gen {
-                ok = false;
-                break 'outer;
-            }
-            let x = tx * TILE;
-            let y = ty * TILE;
-            let tw = (w - x).min(TILE);
-            let th = (h - y).min(TILE);
-            let Some(px) = tile_pixels(x, y, tw, th) else {
-                ok = false;
-                break 'outer;
-            };
-            let ext = if alpha { "png" } else { "jpg" };
-            let file = tmp.join("full").join(format!("{tx}_{ty}.{ext}"));
-            if write_image(factory, &file, alpha, tw, th, &px).is_err() {
-                ok = false;
-                break 'outer;
-            }
+    let tile_count = (nx as usize) * (ny as usize);
+    // 每个线程独立 WIC factory/encoder；最多 4 路，避免内存峰值和 IO 争抢。
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(1)
+        .min(tile_count.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let ok_flag = std::sync::atomic::AtomicBool::new(true);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                let factory: IWICImagingFactory = match unsafe {
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                } {
+                    Ok(f) => f,
+                    Err(_) => {
+                        ok_flag.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                };
+                loop {
+                    if !ok_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if latest.load(Ordering::SeqCst) != gen {
+                        ok_flag.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= tile_count {
+                        break;
+                    }
+                    let tx = (i % nx as usize) as u32;
+                    let ty = (i / nx as usize) as u32;
+                    let x = tx * TILE;
+                    let y = ty * TILE;
+                    let tw = (w - x).min(TILE);
+                    let th = (h - y).min(TILE);
+                    let Some(px) = tile_pixels(x, y, tw, th) else {
+                        ok_flag.store(false, Ordering::SeqCst);
+                        break;
+                    };
+                    let ext = if alpha { "png" } else { "jpg" };
+                    let file = tmp.join("full").join(format!("{tx}_{ty}.{ext}"));
+                    if write_image(&factory, &file, alpha, tw, th, &px).is_err() {
+                        ok_flag.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            });
         }
-    }
+    });
+    let ok = ok_flag.load(Ordering::SeqCst);
     if !ok {
         let _ = fs::remove_dir_all(&tmp);
         return false;

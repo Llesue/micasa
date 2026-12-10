@@ -1665,7 +1665,9 @@ fn decode_one(
                                     };
                                     let t = std::time::Instant::now();
                                     let cmyk_build = if is_cmyk {
-                                        CmykConverter::new(icc_build.as_deref()).ok()
+                                        CmykConverter::new(icc_build.as_deref())
+                                            .ok()
+                                            .map(std::sync::Mutex::new)
                                     } else {
                                         None
                                     };
@@ -1687,9 +1689,11 @@ fn decode_one(
                                             let region =
                                                 crop_region(&full_build, sw, x, y, cw, ch);
                                             if is_cmyk {
-                                                cmyk_build
-                                                    .as_ref()
-                                                    .map(|c| c.convert(&region))
+                                                cmyk_build.as_ref().map(|c| {
+                                                    c.lock()
+                                                        .unwrap_or_else(|e| e.into_inner())
+                                                        .convert(&region)
+                                                })
                                             } else {
                                                 Some(region)
                                             }
