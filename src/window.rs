@@ -13,9 +13,10 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-    GetDC, GetMonitorInfoW, GetStockObject, MonitorFromWindow, ReleaseDC, SelectObject,
-    UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HBRUSH,
-    HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
+    GetDC, GetMonitorInfoW, GetStockObject, MonitorFromRect, MonitorFromWindow, ReleaseDC,
+    SelectObject, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS,
+    HBRUSH, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -34,10 +35,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
     GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    GetSystemMetrics, HICON, LoadImageW, SendMessageTimeoutW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_DEFAULTSIZE,
-    LR_SHARED, SMTO_ABORTIFHUNG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, TranslateMessage,
-    WM_SETICON,
+    GetSystemMetrics, GetWindowPlacement, HICON, LoadImageW, SendMessageTimeoutW, SetWindowPos,
+    SetWindowPlacement, ShowWindow, SystemParametersInfoW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LR_SHARED, SMTO_ABORTIFHUNG, SM_CXICON, SM_CXSMICON,
+    SM_CYICON, SM_CYSMICON, TranslateMessage, WINDOWPLACEMENT, WM_SETICON,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK,
     MSG, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_RESTORE, SW_SHOW,
     SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_COPYDATA, WM_DESTROY, WM_ERASEBKGND, WM_NCCALCSIZE,
@@ -508,6 +509,78 @@ pub fn monitor_rect(hwnd: HWND) -> RECT {
             RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
         }
     }
+}
+
+/// 校验记忆窗口：尺寸合理，并且至少和某块显示器相交。
+pub fn validate_window_memory(mem: crate::settings::WindowMemory) -> Option<crate::settings::WindowMemory> {
+    let w = mem.right - mem.left;
+    let h = mem.bottom - mem.top;
+    if w < 200 || h < 150 || w > 20000 || h > 20000 {
+        return None;
+    }
+    let rect = RECT {
+        left: mem.left,
+        top: mem.top,
+        right: mem.right,
+        bottom: mem.bottom,
+    };
+    let mon = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) };
+    if mon.0.is_null() {
+        return None;
+    }
+    Some(crate::settings::WindowMemory {
+        show: if mem.show == 3 { 3 } else { 1 },
+        ..mem
+    })
+}
+
+/// 把记忆窗口转成 WINDOWPLACEMENT。记忆只保存普通窗口矩形，
+/// 最大化状态由 showCmd 恢复。
+pub fn placement_from_memory(
+    mem: crate::settings::WindowMemory,
+) -> Option<WINDOWPLACEMENT> {
+    let mem = validate_window_memory(mem)?;
+    Some(WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        showCmd: mem.show as u32,
+        rcNormalPosition: RECT {
+            left: mem.left,
+            top: mem.top,
+            right: mem.right,
+            bottom: mem.bottom,
+        },
+        ..Default::default()
+    })
+}
+
+/// 应用记忆窗口；窗口已经存在时用于退出全屏/启动恢复。
+pub fn apply_window_memory(hwnd: HWND, mem: crate::settings::WindowMemory) -> bool {
+    let Some(placement) = placement_from_memory(mem) else {
+        return false;
+    };
+    unsafe { SetWindowPlacement(hwnd, &placement).is_ok() }
+}
+
+/// 读取当前窗口的“普通窗口矩形 + 最大化状态”。
+pub fn current_window_memory(hwnd: HWND) -> Option<crate::settings::WindowMemory> {
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(hwnd, &mut placement).ok()? };
+    let rect = placement.rcNormalPosition;
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w < 200 || h < 150 {
+        return None;
+    }
+    Some(crate::settings::WindowMemory {
+        show: if placement.showCmd == 3 { 3 } else { 1 },
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    })
 }
 
 /// 过渡期间把窗口从 DWM 合成里藏起来，避免先看到旧内容/旧位置。

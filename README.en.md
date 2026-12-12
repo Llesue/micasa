@@ -178,6 +178,7 @@ Click the three-dot menu in the top-right: **Settings / Keyboard shortcuts / Lan
 | Wrap navigation | On / off |
 | Always show navigation bar | On / off |
 | Details open by default | Open the panel on launch |
+| Remember window size and position | On / off; on by default. Remembers the windowed size, position and maximized state, and restores it when leaving fullscreen |
 | Zoom on open | Smart / fit / 100% |
 
 Settings are stored in `%APPDATA%\micasa\settings.ini`; portable mode uses `micasa.ini` next to the exe.
@@ -267,7 +268,7 @@ fit:  about 90–100 MB (base only, no full-image re-decode)
 
 ### Rendering details
 
-- Per-monitor DPI V2; multi-monitor fullscreen; window position/size/maximized state restored when leaving fullscreen.
+- Per-monitor DPI V2; multi-monitor fullscreen; window position/size/maximized state restored when leaving fullscreen. With “Remember window” enabled it also persists across launches.
 - Background: Acrylic / blurred current image / Black. Acrylic and image blur support brightness, opacity and a tint; image blur is downscaled to 192 px on the long side, box-blurred, then scaled proportionally.
 - Transparent images: checkerboard drawn by a GPU bitmap brush.
 - Closing the window calls `TerminateProcess` directly to avoid hangs in D3D/DComp/DLL detach.

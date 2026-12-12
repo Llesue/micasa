@@ -25,9 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetCursor, SetTimer, SetWindowPlacement, SetWindowPos, ShowCursor, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT,
-    WM_CLOSE, WM_COPYDATA, WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SIZE,
-    WM_TIMER,
+    WM_CLOSE, WM_COPYDATA, WM_DPICHANGED, WM_DROPFILES, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_TIMER,
 };
 
 use crate::decode::{CropRect, Decoder, Event, Frame, WM_FRAME_READY};
@@ -555,16 +555,33 @@ pub fn run(path: PathBuf) -> Result<()> {
     let env_window = std::env::var_os("MICASA_WINMODE").is_some();
     let setting_window = !settings.start_fullscreen && !env_window;
     let start_window = env_window || setting_window;
+    let start_memory = if start_window && settings.remember_window {
+        settings
+            .window_memory
+            .and_then(crate::window::validate_window_memory)
+    } else {
+        None
+    };
+    let start_maximized = start_memory.map(|m| m.show == 3).unwrap_or(false);
     let start = if start_window {
-        let mon_w = (mon.right - mon.left).max(64);
-        let mon_h = (mon.bottom - mon.top).max(64);
-        let ww = (mon_w * 3 / 4).clamp(800, 1400);
-        let wh = (mon_h * 3 / 4).clamp(600, 900);
-        RECT {
-            left: mon.left + (mon_w - ww) / 2,
-            top: mon.top + (mon_h - wh) / 2,
-            right: mon.left + (mon_w - ww) / 2 + ww,
-            bottom: mon.top + (mon_h - wh) / 2 + wh,
+        if let Some(m) = start_memory {
+            RECT {
+                left: m.left,
+                top: m.top,
+                right: m.right,
+                bottom: m.bottom,
+            }
+        } else {
+            let mon_w = (mon.right - mon.left).max(64);
+            let mon_h = (mon.bottom - mon.top).max(64);
+            let ww = (mon_w * 3 / 4).clamp(800, 1400);
+            let wh = (mon_h * 3 / 4).clamp(600, 900);
+            RECT {
+                left: mon.left + (mon_w - ww) / 2,
+                top: mon.top + (mon_h - wh) / 2,
+                right: mon.left + (mon_w - ww) / 2 + ww,
+                bottom: mon.top + (mon_h - wh) / 2 + wh,
+            }
         }
     } else {
         mon
@@ -746,7 +763,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         start_in_window: start_in_window_env,
         toggled_once: false,
         cover_pending: None,
-        windowed_placement: None,
+        windowed_placement: start_memory.and_then(crate::window::placement_from_memory),
     };
 
     APP.with(|slot| *slot.borrow_mut() = Some(app));
@@ -762,6 +779,12 @@ pub fn run(path: PathBuf) -> Result<()> {
         enter_fullscreen(hwnd, mon);
         log::line("fullscreen set");
     } else {
+        if start_maximized {
+            if let Some(mem) = start_memory {
+                let ok = crate::window::apply_window_memory(hwnd, mem);
+                log::line(&format!("windowed start restore maximized ok={ok}"));
+            }
+        }
         log::line("windowed start");
     }
     let background = APP.with(|slot| {
@@ -1169,6 +1192,7 @@ impl App {
             return;
         }
         self.stop_nav_hold();
+        self.remember_window_now();
         self.closing = Some(Instant::now());
         log::line("close requested");
         unsafe {
@@ -1680,6 +1704,29 @@ impl App {
         Some((origin.x as f64 + x, origin.y as f64 + y, w, h))
     }
 
+    /// 把当前窗口模式的位置/大小/最大化状态写进 INI。
+    fn remember_window_now(&mut self) {
+        if !self.settings.remember_window || self.mode != Mode::Window {
+            return;
+        }
+        let Some(mem) = crate::window::current_window_memory(self.hwnd) else {
+            return;
+        };
+        if self.settings.window_memory == Some(mem) {
+            return;
+        }
+        self.settings.window_memory = Some(mem);
+        self.settings.save();
+        crate::log::line(&format!(
+            "window memory saved {}x{} at {},{} show={}",
+            mem.right - mem.left,
+            mem.bottom - mem.top,
+            mem.left,
+            mem.top,
+            mem.show
+        ));
+    }
+
     fn toggle_mode(&mut self) {
         // 主窗口是 WS_EX_NOREDIRECTIONBITMAP + DComp：换尺寸、切 topmost 时
         // 交换链会有一两帧没有内容，窗口透明就等于直接透出桌面。先抓一张
@@ -1702,13 +1749,28 @@ impl App {
         crate::window::flush_composition();
         match self.mode {
             Mode::Fullscreen => {
-                if let Some(placement) = self.windowed_placement {
-                    // 回到窗口模式：原样恢复上次的位置/大小/最大化状态。
-                    unsafe {
-                        let _ = SetWindowPlacement(self.hwnd, &placement);
-                    }
-                    crate::log::line("toggle -> window restore placement");
+                let remembered = if self.settings.remember_window {
+                    self.settings.window_memory
                 } else {
+                    None
+                };
+                let mut restored = false;
+                if let Some(mem) = remembered {
+                    if crate::window::apply_window_memory(self.hwnd, mem) {
+                        restored = true;
+                        crate::log::line("toggle -> window restore remembered");
+                    }
+                }
+                if !restored {
+                    if let Some(placement) = self.windowed_placement {
+                        // 没有跨重启记忆时，至少恢复本次进入全屏前的窗口。
+                        restored = unsafe { SetWindowPlacement(self.hwnd, &placement).is_ok() };
+                        if restored {
+                            crate::log::line("toggle -> window restore placement");
+                        }
+                    }
+                }
+                if !restored {
                     // 第一次从全屏切窗口：按图片位置自适应（没有历史窗口可恢复）。
                     let work = crate::window::work_area(self.hwnd);
                     let (x, y, w, h) = match self.image_screen_rect() {
@@ -1774,6 +1836,7 @@ impl App {
             }
             Mode::Window => {
                 // 进入全屏前保存窗口位置/大小/最大化状态，回来时原样恢复。
+                self.remember_window_now();
                 let mut placement = WINDOWPLACEMENT {
                     length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                     ..Default::default()
@@ -3503,6 +3566,9 @@ impl App {
             SettingsAction::Changed | SettingsAction::Reset => {}
         }
         self.settings.save();
+        if self.settings.remember_window {
+            self.remember_window_now();
+        }
         self.decoder.set_cache_policy(self.settings.cache_policy());
         self.loupe_decoder.set_cache_policy(self.settings.cache_policy());
         self.system_bg = crate::window::set_backdrop(self.hwnd, self.settings.background);
@@ -5533,6 +5599,10 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             });
+            Some(LRESULT(0))
+        }
+        WM_EXITSIZEMOVE => {
+            with_app(|app| app.remember_window_now());
             Some(LRESULT(0))
         }
         WM_TIMER if wparam.0 == TIMER_TICK => {

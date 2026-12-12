@@ -245,7 +245,7 @@ impl SettingsUi {
             + (3.0 + bg_rows + color_row) * row_h
             + gap
             + sec_h
-            + 7.0 * row_h
+            + 8.0 * row_h
             + gap
             + sec_h
             + formats_rows * 30.0 * d
@@ -441,6 +441,19 @@ impl SettingsUi {
             t("启动时全屏", "Start fullscreen"),
             s.start_fullscreen,
             11,
+            left,
+            right,
+            cy,
+            row_h,
+            d,
+            a,
+        );
+        cy += row_h;
+        self.row_toggle(
+            r,
+            t("记忆窗口大小和位置", "Remember window size and position"),
+            s.remember_window,
+            12,
             left,
             right,
             cy,
@@ -1344,6 +1357,11 @@ impl SettingsUi {
                     s.details_default = !s.details_default;
                 } else if slot == 11 {
                     s.start_fullscreen = !s.start_fullscreen;
+                } else if slot == 12 {
+                    s.remember_window = !s.remember_window;
+                    if !s.remember_window {
+                        s.window_memory = None;
+                    }
                 }
                 Action::Changed
             }

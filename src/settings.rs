@@ -113,6 +113,16 @@ pub const FORMAT_GROUPS: &[FormatGroup] = &[
     },
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowMemory {
+    /// 1 = normal, 3 = maximized
+    pub show: i32,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
 #[derive(Clone)]
 pub struct Settings {
     pub lang: crate::i18n::Lang,
@@ -125,6 +135,8 @@ pub struct Settings {
     pub nav_bar: bool,
     pub details_default: bool,
     pub start_fullscreen: bool,
+    pub remember_window: bool,
+    pub window_memory: Option<WindowMemory>,
     pub open_zoom: OpenZoom,
     pub background: BackgroundMode,
     pub background_tint: BackgroundTint,
@@ -150,6 +162,8 @@ impl Default for Settings {
             nav_bar: false,
             details_default: false,
             start_fullscreen: true,
+            remember_window: true,
+            window_memory: None,
             open_zoom: OpenZoom::Smart,
             background: BackgroundMode::Acrylic,
             background_tint: BackgroundTint::None,
@@ -195,6 +209,14 @@ impl Settings {
         };
         let mut version = 0u32;
         let mut legacy_fs_black = false;
+        let mut window_saved = false;
+        let mut window = WindowMemory {
+            show: 1,
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -291,6 +313,27 @@ impl Settings {
                 }
                 "start_fullscreen" => {
                     s.start_fullscreen = !matches!(value, "0" | "false" | "no" | "off");
+                }
+                "remember_window" => {
+                    s.remember_window = !matches!(value, "0" | "false" | "no" | "off");
+                }
+                "window_saved" => {
+                    window_saved = matches!(value, "1" | "true" | "yes" | "on");
+                }
+                "window_show" => {
+                    window.show = value.parse().unwrap_or(1).clamp(1, 3);
+                }
+                "window_left" => {
+                    window.left = value.parse().unwrap_or(0);
+                }
+                "window_top" => {
+                    window.top = value.parse().unwrap_or(0);
+                }
+                "window_right" => {
+                    window.right = value.parse().unwrap_or(0);
+                }
+                "window_bottom" => {
+                    window.bottom = value.parse().unwrap_or(0);
                 }
                 "open_zoom" => {
                     s.open_zoom = match value {
@@ -432,6 +475,12 @@ impl Settings {
             }
             migrated = true;
         }
+        if window_saved
+            && window.right > window.left + 100
+            && window.bottom > window.top + 80
+        {
+            s.window_memory = Some(window);
+        }
         crate::i18n::set(s.lang);
         if migrated {
             s.save();
@@ -489,6 +538,20 @@ impl Settings {
             "start_fullscreen={}\n",
             if self.start_fullscreen { 1 } else { 0 }
         ));
+        out.push_str(&format!(
+            "remember_window={}\n",
+            if self.remember_window { 1 } else { 0 }
+        ));
+        if self.remember_window {
+            if let Some(w) = self.window_memory {
+                out.push_str("window_saved=1\n");
+                out.push_str(&format!("window_show={}\n", w.show));
+                out.push_str(&format!("window_left={}\n", w.left));
+                out.push_str(&format!("window_top={}\n", w.top));
+                out.push_str(&format!("window_right={}\n", w.right));
+                out.push_str(&format!("window_bottom={}\n", w.bottom));
+            }
+        }
         out.push_str(&format!("open_zoom={}\n", match self.open_zoom {
             OpenZoom::Smart => "smart",
             OpenZoom::Fit => "fit",
