@@ -92,6 +92,15 @@ impl Color {
 }
 
 
+enum Presenter {
+    Legacy {
+        _dcomp: IDCompositionDevice,
+        _target: IDCompositionTarget,
+        _visual: IDCompositionVisual,
+    },
+    Wuc(crate::wuc::WucPresenter),
+}
+
 pub struct Renderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -103,9 +112,7 @@ pub struct Renderer {
     icon_format: IDWriteTextFormat,
     brushes: Vec<(D2D1_COLOR_F, ID2D1SolidColorBrush)>,
     wic: IWICImagingFactory,
-    dcomp: IDCompositionDevice,
-    _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    presenter: Presenter,
     width: u32,
     height: u32,
     checker_light: Option<ID2D1BitmapBrush1>,
@@ -163,13 +170,39 @@ impl Renderer {
                 })?;
             crate::log::line("swapchain ok");
 
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
-            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = dcomp.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            target.SetRoot(&visual)?;
-            dcomp.Commit()?;
-            crate::log::line("dcomp ok");
+            // Win11 22H2+ 默认走 WUC 实时 backdrop；可用 MICASA_WUC=0 强制回退旧 DWM 路径做对比。
+            let wuc_enabled = crate::window::acrylic_supported()
+                && std::env::var("MICASA_WUC").map(|v| v != "0").unwrap_or(true);
+            let wuc = if wuc_enabled {
+                match crate::wuc::WucPresenter::new(hwnd, &swap, width, height) {
+                    Ok(p) => {
+                        crate::log::line("wuc ok");
+                        Some(p)
+                    }
+                    Err(e) => {
+                        crate::log::line(&format!("wuc FAIL {e}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let presenter = if let Some(p) = wuc {
+                Presenter::Wuc(p)
+            } else {
+                let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
+                let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+                let visual = dcomp.CreateVisual()?;
+                visual.SetContent(&swap)?;
+                target.SetRoot(&visual)?;
+                dcomp.Commit()?;
+                crate::log::line("dcomp ok");
+                Presenter::Legacy {
+                    _dcomp: dcomp,
+                    _target: target,
+                    _visual: visual,
+                }
+            };
 
             let d2d_factory: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -198,9 +231,7 @@ impl Renderer {
                 icon_format,
                 brushes: Vec::new(),
                 wic,
-                dcomp,
-                _target: target,
-                _visual: visual,
+                presenter,
                 width,
                 height,
                 checker_light: None,
@@ -217,6 +248,16 @@ impl Renderer {
         (self.width, self.height)
     }
 
+    pub fn wuc_active(&self) -> bool {
+        matches!(self.presenter, Presenter::Wuc(_))
+    }
+
+    pub fn set_wuc_backdrop(&mut self, enabled: bool) {
+        if let Presenter::Wuc(p) = &self.presenter {
+            p.set_backdrop_enabled(enabled);
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         if width == 0 || height == 0 || (width == self.width && height == self.height) {
             return Ok(());
@@ -224,6 +265,9 @@ impl Renderer {
         unsafe {
             self.d2d.SetTarget(None);
             self.swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+        }
+        if let Presenter::Wuc(p) = &self.presenter {
+            p.resize(width, height);
         }
         self.width = width;
         self.height = height;
@@ -265,7 +309,9 @@ impl Renderer {
                 }
             }
             self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
-            let _ = self.dcomp.Commit();
+            if let Presenter::Legacy { _dcomp, .. } = &self.presenter {
+                let _ = _dcomp.Commit();
+            }
         }
         Ok(())
     }

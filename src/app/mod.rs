@@ -802,11 +802,19 @@ pub fn run(path: PathBuf) -> Result<()> {
             .map(|app| app.settings.background)
             .unwrap_or(BackgroundMode::Acrylic)
     });
-    let system_bg = crate::window::set_backdrop(hwnd, background);
+    let wuc = APP.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|app| app.renderer.wuc_active())
+            .unwrap_or(false)
+    });
+    let system_bg = crate::window::set_backdrop(hwnd, background, wuc);
     log::line(if system_bg { "system backdrop on" } else { "system backdrop off" });
     APP.with(|slot| {
         if let Some(app) = slot.borrow_mut().as_mut() {
             app.system_bg = system_bg;
+            app.renderer
+                .set_wuc_backdrop(background == BackgroundMode::Acrylic);
             app.dpi = crate::window::dpi(hwnd);
             let (cw, ch) = app.client();
             log::line(&format!("startup client {cw}x{ch} dpi={}", app.dpi));
@@ -952,7 +960,10 @@ impl App {
     }
 
     fn effective_background(&self) -> BackgroundMode {
-        if self.settings.background == BackgroundMode::Acrylic && !self.system_bg {
+        if self.settings.background == BackgroundMode::Acrylic
+            && !self.system_bg
+            && !self.renderer.wuc_active()
+        {
             BackgroundMode::Glass
         } else {
             self.settings.background
@@ -1044,7 +1055,10 @@ impl App {
         }
         self.active = active;
         log::line(&format!("window active={active}"));
-        if self.settings.background == BackgroundMode::Acrylic && self.system_bg {
+        if self.settings.background == BackgroundMode::Acrylic
+            && self.system_bg
+            && !self.renderer.wuc_active()
+        {
             // 亚克力失焦会被 DWM 换成灰色 fallback，立刻盖成深色；重新聚焦再交回材质。
             self.draw();
             crate::window::flush_composition();
@@ -1913,7 +1927,12 @@ impl App {
         if let Some(h) = cover {
             crate::window::raise_cover(h);
         }
-        self.system_bg = crate::window::set_backdrop(self.hwnd, self.settings.background);
+        let wuc_active = self.renderer.wuc_active();
+        self.system_bg = crate::window::set_backdrop(
+            self.hwnd,
+            self.settings.background,
+            wuc_active,
+        );
         if self.background_is_glass() {
             // 切换几何时先压黑，等遮挡快照撤掉后再抓新尺寸的背景。
             self.glass_fade = 1.0;
@@ -2611,12 +2630,23 @@ impl App {
                 let vis = 1.0 - self.glass_fade.clamp(0.0, 1.0);
                 if vis > 0.001 {
                     if let Some(bd) = &self.glass_bg {
-                        self.renderer.image(bd, rect(0.0, 0.0, fw, fh), vis * 0.92, true);
+                        self.renderer
+                            .image(bd, rect(0.0, 0.0, fw, fh), vis, true);
+                    }
+                    let (r, g, b) = self.settings.glass_color.rgb();
+                    let a = self.settings.glass_opacity.clamp(0.0, 1.0) * vis;
+                    if a > 0.001 {
+                        self.renderer
+                            .fill(rect(0.0, 0.0, fw, fh), Color::rgba(r, g, b, a));
                     }
                 }
                 return;
             }
             BackgroundMode::Acrylic => {}
+        }
+        // WUC 自绘实时模糊不受失焦影响，保持透明把背景交给底层 backdrop visual。
+        if self.renderer.wuc_active() {
+            return;
         }
         // 亚克力失焦：DWM 会把实时材质换成灰色 fallback，用不透明深色盖住。
         if !self.active {
@@ -3589,7 +3619,14 @@ impl App {
         }
         self.decoder.set_cache_policy(self.settings.cache_policy());
         self.loupe_decoder.set_cache_policy(self.settings.cache_policy());
-        self.system_bg = crate::window::set_backdrop(self.hwnd, self.settings.background);
+        let wuc_active = self.renderer.wuc_active();
+        self.system_bg = crate::window::set_backdrop(
+            self.hwnd,
+            self.settings.background,
+            wuc_active,
+        );
+        self.renderer
+            .set_wuc_backdrop(self.settings.background == BackgroundMode::Acrylic);
         if self.background_is_glass() {
             // 切入毛玻璃时立即抓一张当前窗口背后的桌面，避免拿旧位置的快照。
             if self.refresh_glass_bg() {

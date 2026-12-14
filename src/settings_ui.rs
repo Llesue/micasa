@@ -235,8 +235,8 @@ impl SettingsUi {
         let footer_h = 58.0 * d;
         let formats_rows = FORMAT_GROUPS.len().div_ceil(3) as f32;
         let bg_rows = match s.background {
-            BackgroundMode::Solid => 2.0,
-            BackgroundMode::Acrylic | BackgroundMode::Glass => 0.0,
+            BackgroundMode::Glass | BackgroundMode::Solid => 2.0,
+            BackgroundMode::Acrylic => 0.0,
         };
         let content_h = 10.0 * d
             + sec_h
@@ -365,13 +365,18 @@ impl SettingsUi {
             bg_disabled,
         );
         cy += row_h;
-        if s.background == BackgroundMode::Solid {
+        if matches!(s.background, BackgroundMode::Glass | BackgroundMode::Solid) {
             self.row_color(r, s, left, right, cy, row_h, d, a);
             cy += row_h;
+            let opacity = if s.background == BackgroundMode::Glass {
+                s.glass_opacity
+            } else {
+                s.solid_opacity
+            };
             self.row_slider(
                 r,
                 t("不透明度", "Opacity"),
-                s.solid_opacity,
+                opacity,
                 23,
                 left,
                 right,
@@ -916,9 +921,10 @@ impl SettingsUi {
         let sw = 22.0 * d;
         let custom_w = 60.0 * d;
         let mut x = right - (preset_count * (sw + gap) + custom_w + gap);
+        let current = bg_color(s);
         for opt in 0..6usize {
             let color = solid_for_opt(opt);
-            let selected = s.solid_color == color;
+            let selected = current == color;
             let cr = rect(x, cy - sw * 0.5, sw, sw);
             if selected {
                 r.fill_round(
@@ -944,7 +950,7 @@ impl SettingsUi {
             x += sw + gap;
         }
         let custom = rect(x, cy - 13.0 * d, custom_w, 26.0 * d);
-        let custom_selected = matches!(s.solid_color, SolidColor::Custom(..));
+        let custom_selected = matches!(current, SolidColor::Custom(..));
         if custom_selected || self.color_open {
             r.fill_round(custom, 6.0 * d, fade(SELECT, a));
         }
@@ -1186,7 +1192,7 @@ impl SettingsUi {
                 }
             }
             let (r, g, b) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
-            s.solid_color = SolidColor::Custom(r, g, b);
+            set_bg_color(s, SolidColor::Custom(r, g, b));
             self.dirty = true;
             return true;
         }
@@ -1237,7 +1243,7 @@ impl SettingsUi {
             return false;
         }
         if let Some(prev) = self.color_prev.take() {
-            s.solid_color = prev;
+            set_bg_color(s, prev);
         }
         self.color_open = false;
         self.color_drag = None;
@@ -1270,7 +1276,7 @@ impl SettingsUi {
                 self.picker_v =
                     (1.0 - (y - self.sv_rect.top) / (self.sv_rect.bottom - self.sv_rect.top).max(1.0)).clamp(0.0, 1.0);
                 let (r, g, b) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
-                s.solid_color = SolidColor::Custom(r, g, b);
+                set_bg_color(s, SolidColor::Custom(r, g, b));
                 self.dirty = true;
                 return Action::Changed;
             }
@@ -1279,7 +1285,7 @@ impl SettingsUi {
                 self.picker_h =
                     ((y - self.hue_rect.top) / (self.hue_rect.bottom - self.hue_rect.top).max(1.0)).clamp(0.0, 1.0);
                 let (r, g, b) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
-                s.solid_color = SolidColor::Custom(r, g, b);
+                set_bg_color(s, SolidColor::Custom(r, g, b));
                 self.dirty = true;
                 return Action::Changed;
             }
@@ -1346,7 +1352,8 @@ impl SettingsUi {
             }
             Kind::ColorPreset { opt } => {
                 if opt == 6 {
-                    let (r, g, b) = match s.solid_color {
+                    let current = bg_color(s);
+                    let (r, g, b) = match current {
                         SolidColor::Custom(r, g, b) => (r, g, b),
                         other => other.rgb(),
                     };
@@ -1355,13 +1362,13 @@ impl SettingsUi {
                     self.picker_s = sat;
                     self.picker_v = v;
                     if !self.color_open {
-                        self.color_prev = Some(s.solid_color);
+                        self.color_prev = Some(current);
                     }
                     self.color_open = true;
-                    s.solid_color = SolidColor::Custom(r, g, b);
+                    set_bg_color(s, SolidColor::Custom(r, g, b));
                     crate::log::line(&format!("color modal open rgb={r},{g},{b}"));
                 } else {
-                    s.solid_color = solid_for_opt(opt);
+                    set_bg_color(s, solid_for_opt(opt));
                     self.color_open = false;
                 }
                 self.dirty = true;
@@ -1481,10 +1488,30 @@ fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
     (h, if max <= 0.0001 { 0.0 } else { d / max }, max)
 }
 
+fn bg_color(s: &Settings) -> SolidColor {
+    if s.background == BackgroundMode::Glass {
+        s.glass_color
+    } else {
+        s.solid_color
+    }
+}
+
+fn set_bg_color(s: &mut Settings, color: SolidColor) {
+    match s.background {
+        BackgroundMode::Glass => s.glass_color = color,
+        BackgroundMode::Solid => s.solid_color = color,
+        BackgroundMode::Acrylic => {}
+    }
+}
+
 fn set_slider_value(s: &mut Settings, slot: usize, value: f32) {
     let v = value.clamp(0.0, 1.0);
     if slot == 23 {
-        s.solid_opacity = v;
+        match s.background {
+            BackgroundMode::Glass => s.glass_opacity = v,
+            BackgroundMode::Solid => s.solid_opacity = v,
+            BackgroundMode::Acrylic => {}
+        }
     }
 }
 

@@ -172,6 +172,8 @@ pub struct Settings {
     pub window_memory: Option<WindowMemory>,
     pub open_zoom: OpenZoom,
     pub background: BackgroundMode,
+    pub glass_color: SolidColor,
+    pub glass_opacity: f32,
     pub solid_color: SolidColor,
     pub solid_opacity: f32,
     pub cache_auto: bool,
@@ -197,8 +199,10 @@ impl Default for Settings {
             window_memory: None,
             open_zoom: OpenZoom::Smart,
             background: BackgroundMode::Acrylic,
+            glass_color: SolidColor::Black,
+            glass_opacity: 0.8,
             solid_color: SolidColor::Black,
-            solid_opacity: 1.0,
+            solid_opacity: 0.8,
             cache_auto: true,
             cache_trigger_ms: 500,
             cache_ms_per_mp: [8.0, 20.0, 3.0, 4.0],
@@ -383,13 +387,21 @@ impl Settings {
                         _ => BackgroundMode::Acrylic,
                     };
                 }
+                "glass_color" => {
+                    if let Some(c) = SolidColor::parse(value) {
+                        s.glass_color = c;
+                    }
+                }
+                "glass_opacity" => {
+                    s.glass_opacity = value.parse::<f32>().unwrap_or(0.8).clamp(0.0, 1.0);
+                }
                 "solid_color" => {
                     if let Some(c) = SolidColor::parse(value) {
                         s.solid_color = c;
                     }
                 }
                 "solid_opacity" => {
-                    s.solid_opacity = value.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
+                    s.solid_opacity = value.parse::<f32>().unwrap_or(0.8).clamp(0.0, 1.0);
                 }
                 _ => {}
             }
@@ -471,6 +483,14 @@ impl Settings {
             crate::log::line("settings migrate: background v13");
             migrated = true;
         }
+        if version < 14 {
+            // v14：毛玻璃也支持颜色/不透明度；纯色不透明度默认改为 80%。
+            if (s.solid_opacity - 1.0).abs() < 0.0001 {
+                s.solid_opacity = 0.8;
+            }
+            crate::log::line("settings migrate: background v14");
+            migrated = true;
+        }
         if window_saved
             && window.right > window.left + 100
             && window.bottom > window.top + 80
@@ -490,7 +510,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=13\n");
+        let mut out = String::from("# micasa settings\nversion=14\n");
         out.push_str(&format!("lang={}\n", match self.lang {
             crate::i18n::Lang::Zh => "zh",
             crate::i18n::Lang::En => "en",
@@ -558,6 +578,8 @@ impl Settings {
             BackgroundMode::Glass => "glass",
             BackgroundMode::Solid => "solid",
         }));
+        out.push_str(&format!("glass_color={}\n", self.glass_color.save_str()));
+        out.push_str(&format!("glass_opacity={:.4}\n", self.glass_opacity));
         out.push_str(&format!("solid_color={}\n", self.solid_color.save_str()));
         out.push_str(&format!("solid_opacity={:.4}\n", self.solid_opacity));
         out.push_str(&format!("cache_auto={}\n", if self.cache_auto { 1 } else { 0 }));

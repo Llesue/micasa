@@ -22,6 +22,7 @@ mod svg;
 mod thumbs;
 mod tilecache;
 mod view;
+mod wuc;
 mod window;
 
 use std::path::PathBuf;

@@ -412,9 +412,13 @@ pub fn acrylic_supported() -> bool {
 
 /// 应用窗口背景材质。返回 true 表示 DWM 亚克力材质正在生效。
 /// 玻璃/纯色会关闭系统材质；Win10 不支持亚克力，调用失败返回 false。
-pub fn set_backdrop(hwnd: HWND, mode: crate::settings::BackgroundMode) -> bool {
+pub fn set_backdrop(
+    hwnd: HWND,
+    mode: crate::settings::BackgroundMode,
+    wuc_backdrop: bool,
+) -> bool {
     use crate::settings::BackgroundMode;
-    let acrylic = matches!(mode, BackgroundMode::Acrylic) && acrylic_supported();
+    let acrylic = matches!(mode, BackgroundMode::Acrylic) && acrylic_supported() && !wuc_backdrop;
     unsafe {
         // 亚克力需要把整个客户区扩成 DWM 框架，材质才透得出来；
         // 毛玻璃/纯色把边距清零，避免扩展框架垫一层系统纯白，
