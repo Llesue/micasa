@@ -90,6 +90,8 @@ fn ease_responsive_slope0() -> f64 {
 const TIMER_TICK: usize = 1;
 const TITLE_H: f32 = 36.0;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+const NARROW_DETAILS_WIDTH: f32 = 560.0;
+const NARROW_FILM_WIDTH: f32 = 440.0;
 const CAPSULE_PAD: f32 = 10.0;
 const CAPSULE_H: f32 = 26.0;
 
@@ -463,6 +465,8 @@ struct App {
     next_theme_check: Instant,
     applied_background: BackgroundMode,
     applied_glass_blur: f32,
+    topmost_override: Option<bool>,
+    last_always_on_top: bool,
     prev: Option<Loaded>,
     transition: f32,
     transition_dur: f32,
@@ -641,6 +645,7 @@ pub fn run(path: PathBuf) -> Result<()> {
     let start_in_window_env = env_window && settings.start_fullscreen;
     let init_background = settings.background;
     let init_glass_blur = settings.glass_blur;
+    let init_always_on_top = settings.always_on_top;
 
     let app = App {
         hwnd,
@@ -722,6 +727,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         next_theme_check: Instant::now() + Duration::from_secs(2),
         applied_background: init_background,
         applied_glass_blur: init_glass_blur,
+        topmost_override: None,
+        last_always_on_top: init_always_on_top,
         prev: None,
         transition: 1.0,
         transition_dur: 0.18,
@@ -951,8 +958,22 @@ impl App {
         )
     }
 
+    fn too_narrow_details(&self) -> bool {
+        let (cw, _) = self.client();
+        cw < NARROW_DETAILS_WIDTH * self.dpi
+    }
+
+    fn too_narrow_film(&self) -> bool {
+        let (cw, _) = self.client();
+        cw < NARROW_FILM_WIDTH * self.dpi
+    }
+
+    fn details_visible(&self) -> bool {
+        self.details_open && !self.too_narrow_details()
+    }
+
     fn details_width_for(&self, cw: f32) -> f32 {
-        if self.details_open {
+        if self.details_open && cw >= NARROW_DETAILS_WIDTH * self.dpi {
             (360.0 * self.dpi).min(cw * 0.45)
         } else {
             0.0
@@ -1103,12 +1124,36 @@ impl App {
         }
     }
 
+    fn effective_topmost(&self) -> bool {
+        self.mode == Mode::Fullscreen
+            || self.topmost_override.unwrap_or(self.settings.always_on_top)
+    }
+
     fn apply_topmost(&self) {
-        let top = self.settings.always_on_top || self.mode == Mode::Fullscreen;
+        let top = self.effective_topmost();
         crate::window::set_topmost(self.hwnd, top);
         if let Some(h) = self.settings_hwnd {
             crate::window::set_topmost(h, top);
         }
+    }
+
+    fn toggle_topmost_pin(&mut self) {
+        if self.mode != Mode::Window {
+            return;
+        }
+        let current = self.topmost_override.unwrap_or(self.settings.always_on_top);
+        let next = !current;
+        self.topmost_override = if next == self.settings.always_on_top {
+            None
+        } else {
+            Some(next)
+        };
+        self.apply_topmost();
+        log::line(&format!(
+            "pin topmost={} override={:?}",
+            next, self.topmost_override
+        ));
+        self.invalidate();
     }
 
     fn invalidate_settings(&self) {
@@ -1166,7 +1211,7 @@ impl App {
         self.settings_ui.show();
         self.refresh_codec_support();
         if let Some(h) = self.settings_hwnd {
-            let top = self.settings.always_on_top || self.mode == Mode::Fullscreen;
+            let top = self.effective_topmost();
             crate::window::set_topmost(h, top);
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
@@ -1213,7 +1258,7 @@ impl App {
         };
         self.settings_hwnd = Some(hwnd);
         self.settings_renderer = Some(renderer);
-        let top = self.settings.always_on_top || self.mode == Mode::Fullscreen;
+        let top = self.effective_topmost();
         crate::window::set_topmost(hwnd, top);
         self.draw_settings_window();
         unsafe {
@@ -1987,10 +2032,16 @@ impl App {
             ids.push(1);
             ids.push(2);
         }
+        if self.mode == Mode::Window {
+            ids.push(7);
+        }
         if self.ui_has_frame {
             ids.push(6);
         }
-        ids.extend_from_slice(&[3, 4, 5]);
+        if !self.too_narrow_details() {
+            ids.push(3);
+        }
+        ids.extend_from_slice(&[4, 5]);
         ids
     }
 
@@ -2114,7 +2165,7 @@ impl App {
                         let scale = (wi / w).min(hi / h).min(1.0);
                         ((w * scale).max(320.0), (h * scale).max(240.0))
                     };
-                    if self.details_open && !big {
+                    if self.details_visible() && !big {
                         ww = (ww + (320.0 * self.dpi) as f64).min(wi);
                     }
                     let cx = x + w * 0.5;
@@ -2637,6 +2688,9 @@ impl App {
     }
 
     fn toggle_details(&mut self) {
+        if !self.details_open && self.too_narrow_details() {
+            return;
+        }
         self.set_details(!self.details_open);
     }
 
@@ -3170,11 +3224,16 @@ impl App {
                     4 => '\0',
                     5 => '\u{E711}',
                     6 => '\u{E749}',
+                    7 => '\u{E718}',
                     _ => '\0',
                 };
+                let pin_active = *id == 7 && self.effective_topmost();
                 let slot =
                     layout.capsule.left + CAPSULE_PAD * self.dpi + (i as f32) * 26.0 * self.dpi;
-                if self.pressed_button == Some(*id) || self.hover_button == Some(*id) {
+                if self.pressed_button == Some(*id)
+                    || self.hover_button == Some(*id)
+                    || pin_active
+                {
                     self.renderer.fill_round(
                         rect(
                             slot + 2.0 * self.dpi,
@@ -3183,7 +3242,19 @@ impl App {
                             20.0 * self.dpi,
                         ),
                         8.0 * self.dpi,
-                        Color::rgba(255, 255, 255, 0.20 * a),
+                        Color::rgba(
+                            255,
+                            255,
+                            255,
+                            if pin_active
+                                && self.pressed_button != Some(*id)
+                                && self.hover_button != Some(*id)
+                            {
+                                0.16 * a
+                            } else {
+                                0.20 * a
+                            },
+                        ),
                     );
                 }
                 if *id == 4 {
@@ -3209,7 +3280,12 @@ impl App {
                                 26.0 * self.dpi,
                                 22.0 * self.dpi,
                             ),
-                            Color::rgba(255, 255, 255, 0.85 * a),
+                            Color::rgba(
+                                255,
+                                255,
+                                255,
+                                if pin_active { 1.0 * a } else { 0.85 * a },
+                            ),
                         )
                         .ok();
                 }
@@ -3261,7 +3337,7 @@ impl App {
                 let h = 22.0 * d;
                 // 详情面板打开时，把徽标放到面板左上角的空白“额头”里；
                 // 否则保持在胶囊下方。
-                let (bx, by) = if self.details_open {
+                let (bx, by) = if self.details_visible() {
                     let pw = self.details_width_for(cw);
                     (cw - pw + 18.0 * d, 12.0 * d)
                 } else {
@@ -3903,6 +3979,10 @@ impl App {
         self.decoder.set_cache_policy(self.settings.cache_policy());
         self.loupe_decoder.set_cache_policy(self.settings.cache_policy());
         let wuc_active = self.renderer.wuc_active();
+        if self.settings.always_on_top != self.last_always_on_top {
+            self.last_always_on_top = self.settings.always_on_top;
+            self.topmost_override = None;
+        }
         self.system_bg = crate::window::set_backdrop(
             self.hwnd,
             self.settings.background,
@@ -3994,7 +4074,7 @@ impl App {
 
     /// 加载指示画在胶囊左侧，但不吃 overlay 的透明度：胶囊淡出了它也要在。
     fn draw_details(&mut self, cw: f32, ch: f32) {
-        if !self.details_open {
+        if !self.details_visible() {
             return;
         }
         let pw = self.details_width_for(cw);
@@ -4309,7 +4389,7 @@ impl App {
     }
 
     fn film_visible(&self) -> bool {
-        self.folder.len() > 1 && !self.pinned_hidden
+        self.folder.len() > 1 && !self.pinned_hidden && !self.too_narrow_film()
     }
 
     fn film_metrics(
@@ -5605,6 +5685,7 @@ impl App {
                     }
                     5 => self.begin_close(),
                     6 => self.print_current(),
+                    7 => self.toggle_topmost_pin(),
                     _ => {}
                 }
             }

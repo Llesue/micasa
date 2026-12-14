@@ -77,6 +77,8 @@ Micasa is not trying to cover every professional format. It focuses on: **one ex
 - **Zoom follows the cursor.** Wheel and keyboard zoom around the anchor; double-click zooms in to 100% around the cursor, and returning to the fit/base view smoothly recentres without a two-stage jump; both large and small images can be dragged freely, with no forced recentring; maximum 8×fit / 150%.
 - **Rotation:** writes only EXIF orientation; already-decoded images rotate in memory, so huge files do not wait for a re-decode; rotate buttons hide when unsupported.
 - **Printing:** Ctrl+P or the print button in the capsule, single image/current page, system print dialog, A4/Letter/PDF, aspect-fit and centred.
+- **Temporary pin:** a pin button sits before the print button in the window-mode capsule. When Always on top is off it pins temporarily; when on it temporarily unpins; click again to restore. This does not write to settings, and fullscreen is always on top.
+- **Narrow-window adaptation:** below 560 DIP wide, the capsule hides the details button and the details panel is not shown; below 440 DIP wide, the bottom filmstrip is hidden. Both return when the window is widened (scaled by DPI).
 - **Circular magnifier:** hold `Shift` to show only the crosshair; click to pin it and show a 100% magnified view beside it. The circle marks the sampled area. Clicking again while Shift is held re-pins it; after releasing Shift, the next click or drag dismisses it. Fixed magnification; the wheel does not change it.
 - **Background modes:** Acrylic / Glass / Solid; Acrylic by default. Window and fullscreen share the same mode.
   - **Acrylic:** on Windows 11 22H2+ uses a Windows.UI.Composition backdrop blur for live desktop blurring with a fine noise layer; colour and opacity control the tint layer's colour and coverage (brightness), defaulting to black at 80%; noise strength and blur strength are adjustable, both defaulting to 50%. It keeps blurring and updating live when unfocused instead of falling back to grey or black, and falls back to an opaque version of the chosen colour under high contrast, battery saver, or when system transparency is disabled. Disabled on Windows 10, which falls back to Glass automatically.
@@ -186,7 +188,7 @@ Click the three-dot menu in the top-right: **Settings / Keyboard shortcuts / Lan
 | Always show navigation bar | On / off |
 | Details open by default | Open the panel on launch |
 | Remember window size and position | On / off; on by default. Remembers the windowed size, position and maximized state, and restores it when leaving fullscreen |
-| Always on top | On / off; off by default. Keeps the main window above other windows in windowed mode |
+| Always on top | On / off; off by default. Keeps the main window above other windows in windowed mode; the capsule pin button toggles it temporarily |
 | Zoom on open | Smart / fit / 100% |
 
 Settings are stored in `%APPDATA%\micasa\settings.ini`; portable mode uses `micasa.ini` next to the exe.
