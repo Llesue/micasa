@@ -260,7 +260,7 @@ impl SettingsUi {
             + (3.0 + bg_rows) * row_h
             + gap
             + sec_h
-            + 8.0 * row_h
+            + 9.0 * row_h
             + gap
             + sec_h
             + formats_rows * 30.0 * d
@@ -533,6 +533,19 @@ impl SettingsUi {
             t("记忆窗口大小和位置", "Remember window size and position"),
             s.remember_window,
             12,
+            left,
+            right,
+            cy,
+            row_h,
+            d,
+            a,
+        );
+        cy += row_h;
+        self.row_toggle(
+            r,
+            t("总是置顶", "Always on top"),
+            s.always_on_top,
+            13,
             left,
             right,
             cy,
@@ -1468,6 +1481,8 @@ impl SettingsUi {
                     if !s.remember_window {
                         s.window_memory = None;
                     }
+                } else if slot == 13 {
+                    s.always_on_top = !s.always_on_top;
                 }
                 Action::Changed
             }

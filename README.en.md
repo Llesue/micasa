@@ -186,6 +186,7 @@ Click the three-dot menu in the top-right: **Settings / Keyboard shortcuts / Lan
 | Always show navigation bar | On / off |
 | Details open by default | Open the panel on launch |
 | Remember window size and position | On / off; on by default. Remembers the windowed size, position and maximized state, and restores it when leaving fullscreen |
+| Always on top | On / off; off by default. Keeps the main window above other windows in windowed mode |
 | Zoom on open | Smart / fit / 100% |
 
 Settings are stored in `%APPDATA%\micasa\settings.ini`; portable mode uses `micasa.ini` next to the exe.

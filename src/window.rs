@@ -48,7 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, SystemParametersInfoW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR,
     LR_DEFAULTSIZE, LR_SHARED, SMTO_ABORTIFHUNG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
     TranslateMessage, WINDOWPLACEMENT, WM_SETICON, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HTCLIENT,
-    HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK, MSG, SPI_GETCLIENTAREAANIMATION,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK, MSG, SPI_GETCLIENTAREAANIMATION,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE,
     WM_COPYDATA, WM_DESTROY, WM_ERASEBKGND, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
     WNDCLASSW, WINDOW_STYLE, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
@@ -415,6 +415,21 @@ pub fn acrylic_supported() -> bool {
         let status = RtlGetVersion(&mut info);
         status == 0 && info.dwMajorVersion >= 10 && info.dwBuildNumber >= 22621
     })
+}
+
+/// 切换主窗口是否置顶。
+pub fn set_topmost(hwnd: HWND, on: bool) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(if on { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
 }
 
 /// 窗口外框物理像素矩形。

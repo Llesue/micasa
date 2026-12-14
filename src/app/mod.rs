@@ -834,6 +834,7 @@ pub fn run(path: PathBuf) -> Result<()> {
     APP.with(|slot| {
         if let Some(app) = slot.borrow_mut().as_mut() {
             app.system_bg = system_bg;
+            app.apply_topmost();
             let show_wuc = background == BackgroundMode::Acrylic && !app.acrylic_look.use_fallback;
             app.renderer.set_wuc_backdrop(show_wuc);
             let std_dev = (app.settings.acrylic_blur.clamp(0.0, 1.0) * 48.0).max(0.01);
@@ -1102,6 +1103,14 @@ impl App {
         }
     }
 
+    fn apply_topmost(&self) {
+        let top = self.settings.always_on_top || self.mode == Mode::Fullscreen;
+        crate::window::set_topmost(self.hwnd, top);
+        if let Some(h) = self.settings_hwnd {
+            crate::window::set_topmost(h, top);
+        }
+    }
+
     fn invalidate_settings(&self) {
         if let Some(h) = self.settings_hwnd {
             unsafe {
@@ -1157,6 +1166,8 @@ impl App {
         self.settings_ui.show();
         self.refresh_codec_support();
         if let Some(h) = self.settings_hwnd {
+            let top = self.settings.always_on_top || self.mode == Mode::Fullscreen;
+            crate::window::set_topmost(h, top);
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
                     h,
@@ -1202,6 +1213,8 @@ impl App {
         };
         self.settings_hwnd = Some(hwnd);
         self.settings_renderer = Some(renderer);
+        let top = self.settings.always_on_top || self.mode == Mode::Fullscreen;
+        crate::window::set_topmost(hwnd, top);
         self.draw_settings_window();
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
@@ -2183,6 +2196,7 @@ impl App {
         if let Some(h) = cover {
             crate::window::raise_cover(h);
         }
+        self.apply_topmost();
         let wuc_active = self.renderer.wuc_active();
         self.system_bg = crate::window::set_backdrop(
             self.hwnd,
@@ -3894,6 +3908,7 @@ impl App {
             self.settings.background,
             wuc_active,
         );
+        self.apply_topmost();
         self.sync_wuc_backdrop();
         if self.renderer.wuc_active() {
             let std_dev = (self.settings.acrylic_blur.clamp(0.0, 1.0) * 48.0).max(0.01);

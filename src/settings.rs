@@ -169,6 +169,7 @@ pub struct Settings {
     pub details_default: bool,
     pub start_fullscreen: bool,
     pub remember_window: bool,
+    pub always_on_top: bool,
     pub window_memory: Option<WindowMemory>,
     pub open_zoom: OpenZoom,
     pub background: BackgroundMode,
@@ -201,6 +202,7 @@ impl Default for Settings {
             details_default: false,
             start_fullscreen: true,
             remember_window: true,
+            always_on_top: false,
             window_memory: None,
             open_zoom: OpenZoom::Smart,
             background: BackgroundMode::Acrylic,
@@ -359,6 +361,9 @@ impl Settings {
                 }
                 "remember_window" => {
                     s.remember_window = !matches!(value, "0" | "false" | "no" | "off");
+                }
+                "always_on_top" => {
+                    s.always_on_top = matches!(value, "1" | "true" | "yes" | "on");
                 }
                 "window_saved" => {
                     window_saved = matches!(value, "1" | "true" | "yes" | "on");
@@ -551,6 +556,11 @@ impl Settings {
             crate::log::line("settings migrate: background v17");
             migrated = true;
         }
+        if version < 18 {
+            // v18：新增总是置顶（默认关闭）。
+            crate::log::line("settings migrate: always_on_top v18");
+            migrated = true;
+        }
         if window_saved
             && window.right > window.left + 100
             && window.bottom > window.top + 80
@@ -570,7 +580,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=17\n");
+        let mut out = String::from("# micasa settings\nversion=18\n");
         out.push_str(&format!("lang={}\n", match self.lang {
             crate::i18n::Lang::Zh => "zh",
             crate::i18n::Lang::En => "en",
@@ -617,6 +627,10 @@ impl Settings {
         out.push_str(&format!(
             "remember_window={}\n",
             if self.remember_window { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "always_on_top={}\n",
+            if self.always_on_top { 1 } else { 0 }
         ));
         if self.remember_window {
             if let Some(w) = self.window_memory {
