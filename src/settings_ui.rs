@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use crate::i18n::t;
 use crate::render::{rect, Align, Bitmap, Color, Renderer};
 use crate::settings::{
-    AlphaBg, BackgroundMode, BackgroundTint, ImageAnim, OpenZoom, OverlayIdle, Settings, WheelMode,
+    AlphaBg, BackgroundMode, ImageAnim, OpenZoom, OverlayIdle, Settings, SolidColor, WheelMode,
     FORMAT_GROUPS,
 };
 
@@ -121,7 +121,7 @@ pub struct SettingsUi {
     slider_drag: Option<usize>,
     slider_tracks: Vec<(usize, D2D_RECT_F)>,
     color_open: bool,
-    color_prev: Option<BackgroundTint>,
+    color_prev: Option<SolidColor>,
     color_drag: Option<ColorDrag>,
     picker_h: f32,
     picker_s: f32,
@@ -235,14 +235,12 @@ impl SettingsUi {
         let footer_h = 58.0 * d;
         let formats_rows = FORMAT_GROUPS.len().div_ceil(3) as f32;
         let bg_rows = match s.background {
-            BackgroundMode::Acrylic => 2.0,
-            BackgroundMode::ImageBlur => 1.0,
-            BackgroundMode::Black => 0.0,
+            BackgroundMode::Solid => 2.0,
+            BackgroundMode::Acrylic | BackgroundMode::Glass => 0.0,
         };
-        let color_row = if s.background != BackgroundMode::Black { 1.0 } else { 0.0 };
         let content_h = 10.0 * d
             + sec_h
-            + (3.0 + bg_rows + color_row) * row_h
+            + (3.0 + bg_rows) * row_h
             + gap
             + sec_h
             + 8.0 * row_h
@@ -347,45 +345,41 @@ impl SettingsUi {
             1, left, right, cy, row_h, d, a,
         );
         cy += row_h;
-        self.row_segment(
+        let acrylic_ok = crate::window::acrylic_supported();
+        let bg_selected = match s.background {
+            BackgroundMode::Acrylic if acrylic_ok => 0,
+            BackgroundMode::Acrylic => 1,
+            BackgroundMode::Glass => 1,
+            BackgroundMode::Solid => 2,
+        };
+        let bg_disabled: &[usize] = if acrylic_ok { &[] } else { &[0] };
+        self.row_segment_disabled(
             r, t("背景", "Background"),
             &[
                 t("亚克力", "Acrylic"),
-                t("图片模糊", "Blur"),
-                t("纯黑", "Black"),
+                t("毛玻璃", "Glass"),
+                t("纯色", "Solid"),
             ],
-            match s.background {
-                BackgroundMode::Acrylic => 0,
-                BackgroundMode::ImageBlur => 1,
-                BackgroundMode::Black => 2,
-            },
+            bg_selected,
             9, left, right, cy, row_h, d, a,
+            bg_disabled,
         );
         cy += row_h;
-        match s.background {
-            BackgroundMode::Acrylic => {
-                self.row_slider(
-                    r, t("明度", "Brightness"), s.acrylic_brightness, 20,
-                    left, right, cy, row_h, d, a,
-                );
-                cy += row_h;
-                self.row_slider(
-                    r, t("透明度", "Transparency"), s.acrylic_opacity, 21,
-                    left, right, cy, row_h, d, a,
-                );
-                cy += row_h;
-            }
-            BackgroundMode::ImageBlur => {
-                self.row_slider(
-                    r, t("明度", "Brightness"), s.image_blur_brightness, 22,
-                    left, right, cy, row_h, d, a,
-                );
-                cy += row_h;
-            }
-            BackgroundMode::Black => {}
-        }
-        if s.background != BackgroundMode::Black {
+        if s.background == BackgroundMode::Solid {
             self.row_color(r, s, left, right, cy, row_h, d, a);
+            cy += row_h;
+            self.row_slider(
+                r,
+                t("不透明度", "Opacity"),
+                s.solid_opacity,
+                23,
+                left,
+                right,
+                cy,
+                row_h,
+                d,
+                a,
+            );
             cy += row_h;
         }
         cy += gap;
@@ -714,6 +708,27 @@ impl SettingsUi {
         d: f32,
         a: f32,
     ) {
+        self.row_segment_disabled(
+            r, label, opts, selected, slot, left, right, y, row_h, d, a, &[],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn row_segment_disabled(
+        &mut self,
+        r: &mut Renderer,
+        label: &str,
+        opts: &[&str],
+        selected: usize,
+        slot: usize,
+        left: f32,
+        right: f32,
+        y: f32,
+        row_h: f32,
+        d: f32,
+        a: f32,
+        disabled: &[usize],
+    ) {
         let cy = y + row_h * 0.5;
         r.text(
             label,
@@ -735,17 +750,22 @@ impl SettingsUi {
         sx += 2.0 * d;
         for (i, w) in widths.iter().enumerate() {
             let sr = rect(sx, cy - h * 0.5 + 2.0 * d, *w, h - 4.0 * d);
-            if i == selected {
-                r.fill_round(sr, 6.0 * d, fade(SELECT, a));
-            } else if self.hover_rect(sr) {
-                r.fill_round(sr, 6.0 * d, fade(HOVER, a));
+            let off = disabled.contains(&i);
+            if !off {
+                if i == selected {
+                    r.fill_round(sr, 6.0 * d, fade(SELECT, a));
+                } else if self.hover_rect(sr) {
+                    r.fill_round(sr, 6.0 * d, fade(HOVER, a));
+                }
             }
             r.text(
                 opts[i],
                 rect(sr.left, sr.top, sr.right - sr.left, sr.bottom - sr.top),
                 12.0 * d,
                 fade(
-                    if i == selected {
+                    if off {
+                        Color::rgba(255, 255, 255, 0.22)
+                    } else if i == selected {
                         Color::rgba(255, 255, 255, 0.95)
                     } else {
                         Color::rgba(255, 255, 255, 0.52)
@@ -755,7 +775,9 @@ impl SettingsUi {
                 Align::Center,
             )
             .ok();
-            self.items.push(Item { rect: sr, kind: Kind::Segment { slot, opt: i } });
+            if !off {
+                self.items.push(Item { rect: sr, kind: Kind::Segment { slot, opt: i } });
+            }
             sx += *w;
         }
     }
@@ -895,8 +917,8 @@ impl SettingsUi {
         let custom_w = 60.0 * d;
         let mut x = right - (preset_count * (sw + gap) + custom_w + gap);
         for opt in 0..6usize {
-            let tint = tint_for_opt(opt);
-            let selected = s.background_tint == tint;
+            let color = solid_for_opt(opt);
+            let selected = s.solid_color == color;
             let cr = rect(x, cy - sw * 0.5, sw, sw);
             if selected {
                 r.fill_round(
@@ -905,17 +927,14 @@ impl SettingsUi {
                     fade(Color::rgba(255, 255, 255, 0.92), a),
                 );
             }
-            if let Some((rr, gg, bb)) = tint.rgb() {
-                r.fill_round(cr, sw * 0.5, Color::rgba(rr, gg, bb, 1.0));
-            } else {
-                r.fill_round(cr, sw * 0.5, fade(Color::rgba(255, 255, 255, 0.08), a));
-                r.line(
-                    cr.left + 5.0 * d,
-                    cr.top + sw - 5.0 * d,
-                    cr.right - 5.0 * d,
-                    cr.top + 5.0 * d,
-                    fade(Color::rgba(255, 255, 255, 0.55), a),
-                    1.5 * d,
+            let (rr, gg, bb) = color.rgb();
+            r.fill_round(cr, sw * 0.5, Color::rgba(rr, gg, bb, 1.0));
+            if !selected {
+                r.stroke_round(
+                    cr,
+                    sw * 0.5,
+                    fade(Color::rgba(255, 255, 255, 0.20), a),
+                    1.0,
                 );
             }
             self.items.push(Item {
@@ -925,7 +944,7 @@ impl SettingsUi {
             x += sw + gap;
         }
         let custom = rect(x, cy - 13.0 * d, custom_w, 26.0 * d);
-        let custom_selected = matches!(s.background_tint, BackgroundTint::Custom(..));
+        let custom_selected = matches!(s.solid_color, SolidColor::Custom(..));
         if custom_selected || self.color_open {
             r.fill_round(custom, 6.0 * d, fade(SELECT, a));
         }
@@ -1167,7 +1186,7 @@ impl SettingsUi {
                 }
             }
             let (r, g, b) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
-            s.background_tint = BackgroundTint::Custom(r, g, b);
+            s.solid_color = SolidColor::Custom(r, g, b);
             self.dirty = true;
             return true;
         }
@@ -1218,7 +1237,7 @@ impl SettingsUi {
             return false;
         }
         if let Some(prev) = self.color_prev.take() {
-            s.background_tint = prev;
+            s.solid_color = prev;
         }
         self.color_open = false;
         self.color_drag = None;
@@ -1251,7 +1270,7 @@ impl SettingsUi {
                 self.picker_v =
                     (1.0 - (y - self.sv_rect.top) / (self.sv_rect.bottom - self.sv_rect.top).max(1.0)).clamp(0.0, 1.0);
                 let (r, g, b) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
-                s.background_tint = BackgroundTint::Custom(r, g, b);
+                s.solid_color = SolidColor::Custom(r, g, b);
                 self.dirty = true;
                 return Action::Changed;
             }
@@ -1260,7 +1279,7 @@ impl SettingsUi {
                 self.picker_h =
                     ((y - self.hue_rect.top) / (self.hue_rect.bottom - self.hue_rect.top).max(1.0)).clamp(0.0, 1.0);
                 let (r, g, b) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
-                s.background_tint = BackgroundTint::Custom(r, g, b);
+                s.solid_color = SolidColor::Custom(r, g, b);
                 self.dirty = true;
                 return Action::Changed;
             }
@@ -1310,7 +1329,7 @@ impl SettingsUi {
         match self.items[i].kind {
             Kind::Segment { slot, opt } => {
                 set_segment(s, slot, opt);
-                if slot == 9 && opt == 2 {
+                if slot == 9 {
                     self.color_open = false;
                 }
                 self.dirty = true;
@@ -1327,22 +1346,22 @@ impl SettingsUi {
             }
             Kind::ColorPreset { opt } => {
                 if opt == 6 {
-                    let (r, g, b) = match s.background_tint {
-                        BackgroundTint::Custom(r, g, b) => (r, g, b),
-                        _ => (120, 160, 255),
+                    let (r, g, b) = match s.solid_color {
+                        SolidColor::Custom(r, g, b) => (r, g, b),
+                        other => other.rgb(),
                     };
                     let (h, sat, v) = rgb_to_hsv(r, g, b);
                     self.picker_h = h;
                     self.picker_s = sat;
                     self.picker_v = v;
                     if !self.color_open {
-                        self.color_prev = Some(s.background_tint);
+                        self.color_prev = Some(s.solid_color);
                     }
                     self.color_open = true;
-                    s.background_tint = BackgroundTint::Custom(r, g, b);
+                    s.solid_color = SolidColor::Custom(r, g, b);
                     crate::log::line(&format!("color modal open rgb={r},{g},{b}"));
                 } else {
-                    s.background_tint = tint_for_opt(opt);
+                    s.solid_color = solid_for_opt(opt);
                     self.color_open = false;
                 }
                 self.dirty = true;
@@ -1410,14 +1429,14 @@ impl SettingsUi {
     }
 }
 
-fn tint_for_opt(opt: usize) -> BackgroundTint {
+fn solid_for_opt(opt: usize) -> SolidColor {
     match opt {
-        1 => BackgroundTint::Blue,
-        2 => BackgroundTint::Purple,
-        3 => BackgroundTint::Green,
-        4 => BackgroundTint::Orange,
-        5 => BackgroundTint::Pink,
-        _ => BackgroundTint::None,
+        1 => SolidColor::Charcoal,
+        2 => SolidColor::Navy,
+        3 => SolidColor::Forest,
+        4 => SolidColor::Purple,
+        5 => SolidColor::Brown,
+        _ => SolidColor::Black,
     }
 }
 
@@ -1464,11 +1483,8 @@ fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
 
 fn set_slider_value(s: &mut Settings, slot: usize, value: f32) {
     let v = value.clamp(0.0, 1.0);
-    match slot {
-        20 => s.acrylic_brightness = v,
-        21 => s.acrylic_opacity = v,
-        22 => s.image_blur_brightness = v,
-        _ => {}
+    if slot == 23 {
+        s.solid_opacity = v;
     }
 }
 
@@ -1503,8 +1519,8 @@ fn set_segment(s: &mut Settings, slot: usize, opt: usize) {
         9 => {
             s.background = [
                 BackgroundMode::Acrylic,
-                BackgroundMode::ImageBlur,
-                BackgroundMode::Black,
+                BackgroundMode::Glass,
+                BackgroundMode::Solid,
             ][opt];
         }
         _ => {}

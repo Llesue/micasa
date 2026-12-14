@@ -78,7 +78,11 @@ Micasa is not trying to cover every professional format. It focuses on: **one ex
 - **Rotation:** writes only EXIF orientation; already-decoded images rotate in memory, so huge files do not wait for a re-decode; rotate buttons hide when unsupported.
 - **Printing:** Ctrl+P or the print button in the capsule, single image/current page, system print dialog, A4/Letter/PDF, aspect-fit and centred.
 - **Circular magnifier:** hold `Shift` to show only the crosshair; click to pin it and show a 100% magnified view beside it. The circle marks the sampled area. Clicking again while Shift is held re-pins it; after releasing Shift, the next click or drag dismisses it. Fixed magnification; the wheel does not change it.
-- **Background modes:** Acrylic / blurred current image / Black; Acrylic by default. Acrylic and image blur support brightness, opacity and a tint (presets or an HSV picker). Window and fullscreen use the same mode.
+- **Background modes:** Acrylic / Glass / Solid; Acrylic by default. Window and fullscreen share the same mode.
+  - **Acrylic:** follows the system appearance; available on Windows 11 22H2+. Disabled on Windows 10, which falls back to Glass automatically; losing focus covers the system gray fallback with a dark fill.
+  - **Glass:** fully self-drawn screenshot blur; dragging or resizing fades the background to black over 200 ms, and dropping captures the desktop behind the window and fades back in over 200 ms. Capture uses `WDA_EXCLUDEFROMCAPTURE` to exclude the window itself, so it neither captures itself nor flashes a hidden window.
+  - **Solid:** black by default, with dark presets (black / charcoal / navy / forest / purple / brown) plus a custom HSV picker; opacity is adjustable, and translucency shows the desktop directly.
+
 - **GIF / APNG / animated WebP:** plays automatically, pauses when unfocused/minimized, honours loop counts, and keeps playing after zoom.
 - **Huge-image tile cache:** progressive JPEG, large TIFF and static PNG files build a 1024 px tile cache on the first 100% decode; later crops read only nearby tiles, and the next fit open uses a cached base image. Alpha PNG and RGBA TIFF use lossless PNG tiles to preserve transparency. Entries invalidate by source file and are removed after 7 days unused or above 2 GB; `settings.ini` learns `cache_ms_mp_*` / `cache_trigger_ms` per machine.
 - **Details panel:** two-column label/value layout with name, path and created time; long names and paths wrap; the histogram is 2:1 and section headings are clearer.
@@ -168,9 +172,9 @@ Click the three-dot menu in the top-right: **Settings / Keyboard shortcuts / Lan
 |---|---|
 | Transparent background | None / light checker / dark checker / solid black / solid white |
 | Image animations | Follow system / on / off (GIF / APNG / animated WebP) |
-| Background | Acrylic / blurred image / Black; Acrylic by default |
-| Background brightness / opacity | Sliders; affect Acrylic and image blur only |
-| Background tint | None / red / orange / yellow / green / cyan / blue / purple / pink; Custom opens a modal HSV picker with Cancel and Apply |
+| Background | Acrylic / Glass / Solid; Acrylic by default. Acrylic is disabled on Windows 10 and falls back to Glass |
+| Solid colour | Dark presets (black / charcoal / navy / forest / purple / brown) + custom HSV picker; black by default |
+| Solid opacity | Slider; 100% is opaque, lower values show more of the desktop |
 | Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / RAW preview; WebP animation / HEIC / AVIF need system extensions; RAW is off by default |
 | Large-image cache | Automatic; `settings.ini` learns `cache_auto` / `cache_trigger_ms` / `cache_ms_mp_*` from measured decode time. `cache_trigger_ms=0` caches anything above the pixel floor. Cache building is deferred above 65% CPU or when memory is low |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
@@ -269,7 +273,7 @@ fit:  about 90–100 MB (base only, no full-image re-decode)
 ### Rendering details
 
 - Per-monitor DPI V2; multi-monitor fullscreen; window position/size/maximized state restored when leaving fullscreen. With “Remember window” enabled it also persists across launches.
-- Background: Acrylic / blurred current image / Black. Acrylic and image blur support brightness, opacity and a tint; image blur is downscaled to 192 px on the long side, box-blurred, then scaled proportionally.
+- Background: Acrylic (Win11 22H2+, follows the system) / Glass (screenshot downscaled to 1/8, box-blurred and stretched; drag fades to black then drop recaptures the desktop behind the window via `WDA_EXCLUDEFROMCAPTURE`) / Solid (dark presets or custom + opacity).
 - Transparent images: checkerboard drawn by a GPU bitmap brush.
 - Closing the window calls `TerminateProcess` directly to avoid hangs in D3D/DComp/DLL detach.
 

@@ -12,18 +12,18 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-    GetDC, GetMonitorInfoW, GetStockObject, MonitorFromRect, MonitorFromWindow, ReleaseDC,
-    SelectObject, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS,
-    HBRUSH, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
-    PAINTSTRUCT, SRCCOPY,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC,
+    DeleteObject, EndPaint, GetDC, GetMonitorInfoW, GetStockObject, MonitorFromRect,
+    MonitorFromWindow, ReleaseDC, SelectObject, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, BLACK_BRUSH, DIB_RGB_COLORS, HBRUSH, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -34,17 +34,18 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    GetSystemMetrics, GetWindowPlacement, HICON, LoadImageW, SendMessageTimeoutW, SetWindowPos,
-    SetWindowPlacement, ShowWindow, SystemParametersInfoW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
-    LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LR_SHARED, SMTO_ABORTIFHUNG, SM_CXICON, SM_CXSMICON,
-    SM_CYICON, SM_CYSMICON, TranslateMessage, WINDOWPLACEMENT, WM_SETICON,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK,
-    MSG, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_RESTORE, SW_SHOW,
-    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_COPYDATA, WM_DESTROY, WM_ERASEBKGND, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WINDOW_STYLE, WS_EX_TOOLWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_POPUP, WS_THICKFRAME, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE,
+    GetClientRect, GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW,
+    SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, GetSystemMetrics,
+    GetWindowPlacement, HICON, LoadImageW, SendMessageTimeoutW, SetWindowPos, SetWindowPlacement,
+    ShowWindow, SystemParametersInfoW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR,
+    LR_DEFAULTSIZE, LR_SHARED, SMTO_ABORTIFHUNG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WINDOWPLACEMENT, WINDOW_DISPLAY_AFFINITY,
+    WM_SETICON, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
+    MB_ICONERROR, MB_OK, MSG, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_COPYDATA, WM_DESTROY,
+    WM_ERASEBKGND, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WNDCLASSW,
+    WINDOW_STYLE, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_POPUP,
+    WS_THICKFRAME, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
 };
 
 static CLASS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
@@ -365,22 +366,6 @@ pub fn monitor_at_cursor() -> RECT {
     }
 }
 
-#[repr(C)]
-struct AccentPolicy {
-    state: i32,
-    flags: i32,
-    gradient_color: u32,
-    animation_id: i32,
-}
-
-#[repr(C)]
-struct WcaData {
-    attribute: i32,
-    data: *mut core::ffi::c_void,
-    size: usize,
-}
-
-
 /// 打开系统亚克力。成功返回 true；失败时上层用纯色兜底。
 /// 全屏时关掉 DWM 的圆角和 1px 边框，否则屏幕四角会漏出桌面。
 pub fn set_chrome(hwnd: HWND, fullscreen: bool) {
@@ -402,68 +387,106 @@ pub fn set_chrome(hwnd: HWND, fullscreen: bool) {
     }
 }
 
-/// 应用窗口背景材质。返回 true 表示系统材质正在生效。
-/// Mica/Mica Alt 需要 Win11 22H2+，失败时回退亚克力；ImageBlur 会关闭系统材质。
+/// 亚克力需要 Win11 22H2+（build 22621+）的 DWM system backdrop。
+/// Win10 及更早版本禁用亚克力，由上层的毛玻璃模式接管。
+pub fn acrylic_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| unsafe {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlGetVersion(
+                info: *mut windows::Win32::System::SystemInformation::OSVERSIONINFOW,
+            ) -> i32;
+        }
+        let mut info =
+            windows::Win32::System::SystemInformation::OSVERSIONINFOW {
+                dwOSVersionInfoSize: std::mem::size_of::<
+                    windows::Win32::System::SystemInformation::OSVERSIONINFOW,
+                >() as u32,
+                ..Default::default()
+            };
+        let status = RtlGetVersion(&mut info);
+        status == 0 && info.dwMajorVersion >= 10 && info.dwBuildNumber >= 22621
+    })
+}
+
+/// 应用窗口背景材质。返回 true 表示 DWM 亚克力材质正在生效。
+/// 玻璃/纯色会关闭系统材质；Win10 不支持亚克力，调用失败返回 false。
 pub fn set_backdrop(hwnd: HWND, mode: crate::settings::BackgroundMode) -> bool {
     use crate::settings::BackgroundMode;
+    let acrylic = matches!(mode, BackgroundMode::Acrylic) && acrylic_supported();
     unsafe {
-        // 让整个客户区都算作“扩展框架”，DWM 背景材质才能透出来
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cyTopHeight: -1,
-            cxRightWidth: -1,
-            cyBottomHeight: -1,
+        // 亚克力需要把整个客户区扩成 DWM 框架，材质才透得出来；
+        // 毛玻璃/纯色把边距清零，避免扩展框架垫一层系统纯白，
+        // 这样纯色的半透明区域才能由 DComp 直接和桌面合成。
+        let margins = if acrylic {
+            MARGINS {
+                cxLeftWidth: -1,
+                cyTopHeight: -1,
+                cxRightWidth: -1,
+                cyBottomHeight: -1,
+            }
+        } else {
+            MARGINS::default()
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-        let kind: u32 = match mode {
-            BackgroundMode::Acrylic => 3, // DWMSBT_TRANSIENTWINDOW
-            BackgroundMode::ImageBlur | BackgroundMode::Black => 1, // DWMSBT_NONE
+        let kind: u32 = if acrylic {
+            3 // DWMSBT_TRANSIENTWINDOW
+        } else {
+            0 // DWMSBT_AUTO
         };
-        if DwmSetWindowAttribute(
+        let ok = DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
             &kind as *const u32 as *const core::ffi::c_void,
             4,
         )
-        .is_ok()
-        {
-            return !matches!(mode, BackgroundMode::ImageBlur | BackgroundMode::Black);
-        }
-
-        // Win10 1809+：没有 Mica，统一回退到亚克力
-        if matches!(mode, BackgroundMode::ImageBlur | BackgroundMode::Black) {
-            let _ = set_accent(hwnd, 0);
-            return false;
-        }
-        set_accent(hwnd, 4)
+        .is_ok();
+        acrylic && ok
     }
 }
 
-unsafe fn set_accent(hwnd: HWND, state: i32) -> bool {
+/// 客户区在屏幕上的物理像素矩形（多屏/DPI 下也准确）。
+pub fn client_rect_screen(hwnd: HWND) -> RECT {
+    let mut rc = RECT::default();
     unsafe {
-        let mut policy = AccentPolicy {
-            state,
-            flags: 2,
-            gradient_color: 0x0000_0000,
-            animation_id: 0,
-        };
-        let mut data = WcaData {
-            attribute: 19, // WCA_ACCENT_POLICY
-            data: &mut policy as *mut _ as *mut core::ffi::c_void,
-            size: std::mem::size_of::<AccentPolicy>(),
-        };
-        // 这是未文档化 API，user32.lib 里没有导出符号，只能运行时取地址
-        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
-            return false;
-        };
-        let Some(proc) = GetProcAddress(user32, windows::core::s!("SetWindowCompositionAttribute"))
-        else {
-            return false;
-        };
-        let f: unsafe extern "system" fn(HWND, *mut WcaData) -> i32 = std::mem::transmute(proc);
-        f(hwnd, &mut data) != 0
+        let _ = GetClientRect(hwnd, &mut rc);
     }
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut pt);
+    }
+    RECT {
+        left: pt.x,
+        top: pt.y,
+        right: pt.x + (rc.right - rc.left).max(1),
+        bottom: pt.y + (rc.bottom - rc.top).max(1),
+    }
+}
+
+/// 抓当前窗口背后的桌面：临时把窗口排除在捕获之外，抓完立刻恢复。
+/// WDA_EXCLUDEFROMCAPTURE 需要 Win10 2004+；不支持时返回 None，不抓自己。
+pub fn capture_without_self(hwnd: HWND) -> Option<crate::backdrop::Snapshot> {
+    unsafe {
+        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {
+            crate::log::line("capture_without_self: WDA unavailable");
+            return None;
+        }
+    }
+    // 等 DWM 用“不含本窗口”的状态合成一帧再抓。
+    flush_composition();
+    flush_composition();
+    let rect = client_rect_screen(hwnd);
+    let snap = crate::backdrop::capture(rect);
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, WINDOW_DISPLAY_AFFINITY(0));
+    }
+    flush_composition();
+    if snap.is_none() {
+        crate::log::line("capture_without_self: BitBlt failed");
+    }
+    snap
 }
 
 pub fn message_box(text: &str) {

@@ -25,16 +25,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetCursor, SetTimer, SetWindowPlacement, SetWindowPos, ShowCursor, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT,
-    WM_CLOSE, WM_COPYDATA, WM_DPICHANGED, WM_DROPFILES, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_TIMER,
+    WM_ACTIVATE, WM_CLOSE, WM_COPYDATA, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE,
+    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_TIMER,
 };
 
 use crate::decode::{CropRect, Decoder, Event, Frame, WM_FRAME_READY};
 use crate::details::Details;
 use crate::files;
 use crate::log;
-use crate::render::{rect, Align, Bitmap, Color, Renderer, BG};
+use crate::render::{rect, Align, Bitmap, Color, Renderer};
 use crate::scan::{ScanResult, Scanner, WM_SCAN_READY};
 use crate::settings::{AlphaBg, BackgroundMode, OpenZoom, Settings, WheelMode};
 use crate::settings_ui::{Action as SettingsAction, SettingsUi};
@@ -73,6 +73,7 @@ fn ease_in_out_cubic(t: f32) -> f32 {
 }
 
 const RESPONSIVE_SLOPE: f32 = 0.6;
+const GLASS_FADE_SECS: f32 = 0.20;
 
 /// 起步有一点速度、结尾速度为 0，避免 ease-in-out 的迟滞和 ease-out 的起步跳。
 fn ease_responsive(t: f32) -> f32 {
@@ -403,7 +404,16 @@ struct App {
     nav_present_pending: bool,
 
     renderer: Renderer,
-    backdrop: Option<Bitmap>,
+    glass_bg: Option<Bitmap>,
+    glass_fade: f32,
+    glass_fade_from: f32,
+    glass_fade_to: f32,
+    glass_fade_start: Option<Instant>,
+    glass_dragging: bool,
+    glass_refresh_at: Option<Instant>,
+    glass_refresh_after_cover: bool,
+    in_toggle: bool,
+    active: bool,
     decoder: Decoder,
     loupe_decoder: Decoder,
     pano_decoder: Decoder,
@@ -446,8 +456,6 @@ struct App {
     error: Option<String>,
     pressed_button: Option<u8>,
     system_bg: bool,
-    bg_blur: Option<Bitmap>,
-    bg_blur_dims: (u32, u32),
     prev: Option<Loaded>,
     transition: f32,
     transition_dur: f32,
@@ -512,6 +520,7 @@ struct App {
     dbl_test: Option<(Instant, u8)>,
     anim_logged: u8,
     title_drag: Option<(f32, f32)>,
+    pending_native_move: Option<POINT>,
     shot_path: Option<String>,
     shot_done: bool,
     start_in_window: bool,
@@ -604,16 +613,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         (start.right - start.left).max(64) as u32,
         (start.bottom - start.top).max(64) as u32,
     );
-    let mut renderer = Renderer::new(hwnd, w, h)?;
+    let renderer = Renderer::new(hwnd, w, h)?;
     log::line(&format!("renderer ok {}x{}", w, h));
-    // 窗口还没显示，此时抓屏不会抓到自己
-    let backdrop = crate::backdrop::capture_window(hwnd)
-        .and_then(|snap| renderer.upload(snap.width, snap.height, &snap.pixels).ok());
-    log::line(if backdrop.is_some() {
-        "backdrop ok"
-    } else {
-        "backdrop none"
-    });
     unsafe {
         DragAcceptFiles(hwnd, true);
     }
@@ -652,7 +653,16 @@ pub fn run(path: PathBuf) -> Result<()> {
         appear_dur: 0.22,
         nav_present_pending: false,
         renderer,
-        backdrop,
+        glass_bg: None,
+        glass_fade: 0.0,
+        glass_fade_from: 0.0,
+        glass_fade_to: 0.0,
+        glass_fade_start: None,
+        glass_dragging: false,
+        glass_refresh_at: None,
+        glass_refresh_after_cover: false,
+        in_toggle: false,
+        active: true,
         decoder,
         loupe_decoder,
         pano_decoder,
@@ -694,8 +704,6 @@ pub fn run(path: PathBuf) -> Result<()> {
         error: None,
         pressed_button: None,
         system_bg: false,
-        bg_blur: None,
-        bg_blur_dims: (0, 0),
         prev: None,
         transition: 1.0,
         transition_dur: 0.18,
@@ -757,6 +765,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         dbl_test: std::env::var_os("MICASA_DBLTEST").map(|_| (Instant::now(), 0)),
         anim_logged: 0,
         title_drag: None,
+        pending_native_move: None,
         shot_path: std::env::var("MICASA_SHOT").ok(),
         shot_done: false,
         // setting 关闭时已经在窗口模式创建；env 测试仍沿用首帧后切换的旧路径。
@@ -798,13 +807,20 @@ pub fn run(path: PathBuf) -> Result<()> {
     APP.with(|slot| {
         if let Some(app) = slot.borrow_mut().as_mut() {
             app.system_bg = system_bg;
-        }
-    });
-    APP.with(|slot| {
-        if let Some(app) = slot.borrow_mut().as_mut() {
             app.dpi = crate::window::dpi(hwnd);
             let (cw, ch) = app.client();
             log::line(&format!("startup client {cw}x{ch} dpi={}", app.dpi));
+            // 窗口还没显示，此时抓屏不会抓到自己。
+            let rc = crate::window::client_rect_screen(hwnd);
+            let snap = crate::backdrop::capture(rc);
+            if let Some(snap) = snap {
+                if let Ok(bmp) = app.renderer.upload(snap.width, snap.height, &snap.pixels) {
+                    app.glass_bg = Some(bmp);
+                    log::line(&format!("glass bg ok {}x{}", snap.width, snap.height));
+                }
+            } else {
+                log::line("glass bg none");
+            }
         }
     });
     // 先把背景帧推上屏幕再显示窗口。窗口一显示 DWM 就会合成 DComp 表面，
@@ -935,80 +951,105 @@ impl App {
         (((w.max(h) as f64) * factor) as u32).clamp(1024, 8192)
     }
 
-    /// 用当前已解码像素生成低分辨率背景和主色，不额外解码。
-    fn update_background_art(&mut self, pixels: &[u8], w: u32, h: u32) {
-        let mode = self.settings.background;
-        if mode != BackgroundMode::ImageBlur
-            || w == 0
-            || h == 0
-            || pixels.len() < (w as usize * h as usize * 4)
-        {
+    fn effective_background(&self) -> BackgroundMode {
+        if self.settings.background == BackgroundMode::Acrylic && !self.system_bg {
+            BackgroundMode::Glass
+        } else {
+            self.settings.background
+        }
+    }
+
+    fn background_is_glass(&self) -> bool {
+        self.effective_background() == BackgroundMode::Glass
+    }
+
+    fn glass_fade_to(&mut self, target: f32) {
+        let target = target.clamp(0.0, 1.0);
+        if (self.glass_fade - target).abs() < 0.001 && self.glass_fade_start.is_none() {
+            self.glass_fade = target;
             return;
         }
-        // 192 px 长边 + 三次盒式模糊，再放大；比直接缩到 48 px 再用线性采样
-        // 平滑得多，也不会出现一块块的色斑。
-        let max = 192u32;
-        let scale = (max as f64 / w.max(h) as f64).min(1.0);
-        let bw = ((w as f64 * scale).round() as u32).max(1);
-        let bh = ((h as f64 * scale).round() as u32).max(1);
-        let mut buf = vec![0u8; (bw * bh * 4) as usize];
-        for y in 0..bh {
-            let y0 = y as u64 * h as u64 / bh as u64;
-            let y1 = ((y as u64 + 1) * h as u64 / bh as u64).max(y0 + 1);
-            for x in 0..bw {
-                let x0 = x as u64 * w as u64 / bw as u64;
-                let x1 = ((x as u64 + 1) * w as u64 / bw as u64).max(x0 + 1);
-                let mut acc = [0u64; 3];
-                let mut count = 0u64;
-                // 每个目标像素取 4×4 个源采样点做平均，避免最近邻的锯齿。
-                for j in 0..4u64 {
-                    let sy = y0 + (y1 - y0) * j / 4;
-                    for i in 0..4u64 {
-                        let sx = x0 + (x1 - x0) * i / 4;
-                        let si = ((sy * w as u64 + sx) * 4) as usize;
-                        let a = pixels[si + 3] as u32;
-                        let bg = (255 - a) / 255;
-                        acc[0] += (pixels[si + 2] as u32 + 20 * bg).min(255) as u64;
-                        acc[1] += (pixels[si + 1] as u32 + 20 * bg).min(255) as u64;
-                        acc[2] += (pixels[si] as u32 + 22 * bg).min(255) as u64;
-                        count += 1;
-                    }
-                }
-                let count = count.max(1);
-                let r = (acc[0] / count) as u8;
-                let g = (acc[1] / count) as u8;
-                let b = (acc[2] / count) as u8;
-                let o = ((y * bw + x) * 4) as usize;
-                buf[o] = b;
-                buf[o + 1] = g;
-                buf[o + 2] = r;
-                buf[o + 3] = 255;
-            }
+        self.glass_fade_from = self.glass_fade;
+        self.glass_fade_to = target;
+        self.glass_fade_start = Some(Instant::now());
+        self.invalidate();
+    }
+
+    fn tick_glass_fade(&mut self, now: Instant) {
+        let Some(start) = self.glass_fade_start else {
+            return;
+        };
+        let p = (now.duration_since(start).as_secs_f32() / GLASS_FADE_SECS).clamp(0.0, 1.0);
+        let e = ease_in_out_cubic(p);
+        self.glass_fade = self.glass_fade_from
+            + (self.glass_fade_to - self.glass_fade_from) * e;
+        if p >= 1.0 {
+            self.glass_fade = self.glass_fade_to;
+            self.glass_fade_start = None;
         }
-        if mode == BackgroundMode::ImageBlur {
-            for _ in 0..3 {
-                crate::backdrop::box_blur(&mut buf, bw as usize, bh as usize, 6);
+        self.invalidate();
+    }
+
+    fn refresh_glass_bg(&mut self) -> bool {
+        let Some(snap) = crate::window::capture_without_self(self.hwnd) else {
+            log::line("glass refresh: capture failed");
+            return false;
+        };
+        match self.renderer.upload(snap.width, snap.height, &snap.pixels) {
+            Ok(bmp) => {
+                self.glass_bg = Some(bmp);
+                log::line(&format!("glass bg updated {}x{}", snap.width, snap.height));
+                true
             }
-            // 模糊后再压暗，避免背景比主图还亮。
-            for px in buf.as_chunks_mut::<4>().0 {
-                px[0] = (px[0] as u32 * 55 / 100) as u8;
-                px[1] = (px[1] as u32 * 55 / 100) as u8;
-                px[2] = (px[2] as u32 * 55 / 100) as u8;
-            }
-            if let Ok(bmp) = self.renderer.upload(bw, bh, &buf) {
-                self.bg_blur = Some(bmp);
-                self.bg_blur_dims = (bw, bh);
+            Err(e) => {
+                log::line(&format!("glass bg upload failed: {e}"));
+                false
             }
         }
     }
 
-    fn refresh_background_art(&mut self) {
-        if self.settings.background != BackgroundMode::ImageBlur {
+    fn schedule_glass_refresh(&mut self, delay: Duration) {
+        if self.background_is_glass() && !self.glass_dragging && !self.in_toggle {
+            self.glass_refresh_at = Some(Instant::now() + delay);
+        }
+    }
+
+    fn begin_window_drag(&mut self) {
+        if !self.background_is_glass() {
             return;
         }
-        let Some(frame) = self.frame.take() else { return };
-        self.update_background_art(&frame.pixels, frame.width, frame.height);
-        self.frame = Some(frame);
+        self.glass_dragging = true;
+        self.glass_refresh_at = None;
+        self.glass_fade_to(1.0);
+        log::line("glass drag start");
+    }
+
+    fn end_window_drag(&mut self) {
+        if !self.glass_dragging {
+            return;
+        }
+        self.glass_dragging = false;
+        self.glass_refresh_at = None;
+        if !self.background_is_glass() {
+            return;
+        }
+        let ok = self.refresh_glass_bg();
+        log::line(&format!("glass drag end refresh={ok}"));
+        self.glass_fade_to(0.0);
+    }
+
+    fn set_active(&mut self, active: bool) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        log::line(&format!("window active={active}"));
+        if self.settings.background == BackgroundMode::Acrylic && self.system_bg {
+            // 亚克力失焦会被 DWM 换成灰色 fallback，立刻盖成深色；重新聚焦再交回材质。
+            self.draw();
+            crate::window::flush_composition();
+        }
+        self.invalidate();
     }
 
     fn toggle_panorama(&mut self) {
@@ -1455,9 +1496,6 @@ impl App {
         if frame.rotate != crate::rotate::Support::Unknown {
             self.rotate_support = frame.rotate;
         }
-        if self.settings.background == BackgroundMode::ImageBlur {
-            self.update_background_art(&frame.pixels, frame.width, frame.height);
-        }
         let analysis = sample_pixels(&frame.pixels);
         let hist = histogram(&analysis);
         match self
@@ -1732,6 +1770,7 @@ impl App {
         // 交换链会有一两帧没有内容，窗口透明就等于直接透出桌面。先抓一张
         // 当前屏幕盖在最前面，等新帧稳定上屏后再撤掉。
         let t0 = Instant::now();
+        self.in_toggle = true;
         if let Some((h, _)) = self.cover_pending.take() {
             crate::window::hide_cover(h);
             crate::window::flush_composition();
@@ -1875,6 +1914,15 @@ impl App {
             crate::window::raise_cover(h);
         }
         self.system_bg = crate::window::set_backdrop(self.hwnd, self.settings.background);
+        if self.background_is_glass() {
+            // 切换几何时先压黑，等遮挡快照撤掉后再抓新尺寸的背景。
+            self.glass_fade = 1.0;
+            self.glass_fade_from = 1.0;
+            self.glass_fade_to = 1.0;
+            self.glass_fade_start = None;
+            self.glass_refresh_at = None;
+            self.glass_refresh_after_cover = true;
+        }
         // 先按新几何画一帧并提交，DWM 合成完成后再取消 cloak
         self.draw();
         crate::window::flush_composition();
@@ -1883,6 +1931,7 @@ impl App {
         // 快照不立刻销毁：新交换链的第一帧要过几个合成周期才真正稳定，
         // 提前撤掉就会闪一帧空白。交给 tick 延迟清理。
         self.cover_pending = cover.map(|h| (h, Instant::now()));
+        self.in_toggle = false;
         crate::log::line(&format!("toggle done in {}ms", t0.elapsed().as_millis()));
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -2446,7 +2495,6 @@ impl App {
                     }
                     self.prev = None;
                     self.transition = 1.0;
-                    self.refresh_background_art();
                     if self.details_open {
                         self.ensure_details();
                     }
@@ -2546,64 +2594,34 @@ impl App {
     }
 
     fn draw_background(&mut self, fw: f32, fh: f32) {
-        let mode = self.settings.background;
+        let mode = self.effective_background();
         match mode {
-            BackgroundMode::Black => {
-                self.renderer
-                    .fill(rect(0.0, 0.0, fw, fh), Color::rgb(6, 6, 8));
+            BackgroundMode::Solid => {
+                let (r, g, b) = self.settings.solid_color.rgb();
+                let a = self.settings.solid_opacity.clamp(0.0, 1.0);
+                if a > 0.001 {
+                    self.renderer
+                        .fill(rect(0.0, 0.0, fw, fh), Color::rgba(r, g, b, a));
+                }
                 return;
             }
-            BackgroundMode::ImageBlur => {
-                self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
-                if let Some(bd) = &self.bg_blur {
-                    let (bw, bh) = self.bg_blur_dims;
-                    if bw > 0 && bh > 0 {
-                        let dst = cover_rect(fw, fh, bw as f32, bh as f32);
-                        self.renderer.image(bd, dst, 1.0, true);
+            BackgroundMode::Glass => {
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgb(6, 6, 8));
+                let vis = 1.0 - self.glass_fade.clamp(0.0, 1.0);
+                if vis > 0.001 {
+                    if let Some(bd) = &self.glass_bg {
+                        self.renderer.image(bd, rect(0.0, 0.0, fw, fh), vis * 0.92, true);
                     }
-                }
-                let brightness = self.settings.image_blur_brightness.clamp(0.0, 1.0);
-                let extra = (1.0 - brightness) * 0.50;
-                self.renderer.fill(
-                    rect(0.0, 0.0, fw, fh),
-                    Color::rgba(0, 0, 0, 0.20 + extra),
-                );
-                if let Some((r, g, b)) = self.settings.background_tint.rgb() {
-                    self.renderer
-                        .fill(rect(0.0, 0.0, fw, fh), Color::rgba(r, g, b, 0.30));
                 }
                 return;
             }
             BackgroundMode::Acrylic => {}
         }
-
-        // Acrylic：优先 DWM 实时材质；系统材质不可用时退回桌面快照。
-        if !self.system_bg {
-            self.renderer.fill(rect(0.0, 0.0, fw, fh), BG);
-            if let Some(bd) = &self.backdrop {
-                self.renderer
-                    .image(bd, rect(0.0, 0.0, fw, fh), 0.92, true);
-            }
-        }
-
-        let brightness = self.settings.acrylic_brightness.clamp(0.0, 1.0);
-        let extra = (1.0 - brightness) * 0.45;
-        self.renderer.fill(
-            rect(0.0, 0.0, fw, fh),
-            Color::rgba(0, 0, 0, 0.16 + extra),
-        );
-
-        // 透明度用背景色叠加近似；DWM system backdrop 没有公开 opacity 参数。
-        let opacity = self.settings.acrylic_opacity.clamp(0.0, 1.0);
-        if opacity < 0.999 {
-            self.renderer.fill(
-                rect(0.0, 0.0, fw, fh),
-                Color(BG.0, BG.1, BG.2, (1.0 - opacity) * 0.65),
-            );
-        }
-        if let Some((r, g, b)) = self.settings.background_tint.rgb() {
+        // 亚克力失焦：DWM 会把实时材质换成灰色 fallback，用不透明深色盖住。
+        if !self.active {
             self.renderer
-                .fill(rect(0.0, 0.0, fw, fh), Color::rgba(r, g, b, 0.35));
+                .fill(rect(0.0, 0.0, fw, fh), Color::rgb(6, 6, 8));
         }
     }
 
@@ -3572,7 +3590,20 @@ impl App {
         self.decoder.set_cache_policy(self.settings.cache_policy());
         self.loupe_decoder.set_cache_policy(self.settings.cache_policy());
         self.system_bg = crate::window::set_backdrop(self.hwnd, self.settings.background);
-        self.refresh_background_art();
+        if self.background_is_glass() {
+            // 切入毛玻璃时立即抓一张当前窗口背后的桌面，避免拿旧位置的快照。
+            if self.refresh_glass_bg() {
+                log::line("glass bg refreshed by settings");
+            }
+            self.glass_fade = 0.0;
+            self.glass_fade_start = None;
+            self.glass_refresh_at = None;
+        } else {
+            self.glass_dragging = false;
+            self.glass_refresh_at = None;
+            self.glass_fade_start = None;
+            self.glass_refresh_after_cover = false;
+        }
         self.image_anim = self.settings.image_anim.enabled(self.animations);
         if self.settings.nav_bar {
             self.film.center_pending = true;
@@ -4349,6 +4380,35 @@ impl App {
         }
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
+        self.tick_glass_fade(now);
+        if self.glass_refresh_after_cover
+            && self.cover_pending.is_none()
+            && !self.in_toggle
+        {
+            self.glass_refresh_after_cover = false;
+            if self.background_is_glass() {
+                let ok = self.refresh_glass_bg();
+                log::line(&format!("glass bg refreshed after cover={ok}"));
+                self.glass_fade_to(0.0);
+            }
+        }
+        if let Some(at) = self.glass_refresh_at {
+            if now >= at {
+                self.glass_refresh_at = None;
+                if self.background_is_glass()
+                    && !self.glass_dragging
+                    && !self.in_toggle
+                    && self.cover_pending.is_none()
+                    && !self.glass_refresh_after_cover
+                {
+                    let ok = self.refresh_glass_bg();
+                    log::line(&format!("glass bg refreshed after resize={ok}"));
+                    self.glass_fade = 0.0;
+                    self.glass_fade_start = None;
+                    self.invalidate();
+                }
+            }
+        }
         if self.pano_active && self.pano_auto {
             // 非常缓慢的自动环视；只有拖动、点击或滚轮才停，
             // 鼠标悬停移动不打断，否则用户一动鼠标就看不到转动。
@@ -4818,21 +4878,17 @@ impl App {
             if (x - sx).abs() > 4.0 || (y - sy).abs() > 4.0 {
                 crate::log::line("title drag -> native move");
                 self.title_drag = None;
+                let mut pt = POINT {
+                    x: x as i32,
+                    y: y as i32,
+                };
                 unsafe {
                     let _ = ReleaseCapture();
-                    let mut pt = POINT {
-                        x: x as i32,
-                        y: y as i32,
-                    };
                     let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
-                    let lp = ((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF);
-                    let _ = SendMessageW(
-                        self.hwnd,
-                        WM_NCLBUTTONDOWN,
-                        Some(WPARAM(HTCAPTION as usize)),
-                        Some(LPARAM(lp)),
-                    );
                 }
+                // 不能在 with_app 借用期间同步进入系统移动循环：那样嵌套的
+                // WM_ENTERSIZEMOVE / WM_TIMER / WM_PAINT 都会被重入保护丢掉。
+                self.pending_native_move = Some(pt);
             }
             return;
         }
@@ -5595,14 +5651,27 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 let (w, h) = app.client();
                 let _ = app.renderer.resize(w as u32, h as u32);
                 app.film.center_pending = true;
+                app.schedule_glass_refresh(Duration::from_millis(80));
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             });
             Some(LRESULT(0))
         }
+        WM_ENTERSIZEMOVE => {
+            with_app(|app| app.begin_window_drag());
+            Some(LRESULT(0))
+        }
         WM_EXITSIZEMOVE => {
-            with_app(|app| app.remember_window_now());
+            with_app(|app| {
+                app.remember_window_now();
+                app.end_window_drag();
+            });
+            Some(LRESULT(0))
+        }
+        WM_ACTIVATE => {
+            let active = (wparam.0 & 0xFFFF) != 0;
+            with_app(|app| app.set_active(active));
             Some(LRESULT(0))
         }
         WM_TIMER if wparam.0 == TIMER_TICK => {
@@ -5742,7 +5811,22 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         }
         WM_MOUSEMOVE => {
             let (x, y) = mouse_xy(lparam);
-            with_app(|app| app.on_mouse_move(x, y));
+            let pending = with_app(|app| {
+                app.on_mouse_move(x, y);
+                app.pending_native_move.take()
+            })
+            .flatten();
+            if let Some(pt) = pending {
+                let lp = ((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF);
+                unsafe {
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_NCLBUTTONDOWN,
+                        Some(WPARAM(HTCAPTION as usize)),
+                        Some(LPARAM(lp)),
+                    );
+                }
+            }
             None
         }
         WM_LBUTTONDOWN => {
@@ -5834,6 +5918,7 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 let _ = app
                     .renderer
                     .resize((rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32);
+                app.schedule_glass_refresh(Duration::from_millis(80));
             });
             unsafe {
                 let _ = SetWindowPos(
@@ -6089,15 +6174,6 @@ fn pano_auto_dir(path: &std::path::Path) -> f32 {
     }
 }
 
-fn cover_rect(fw: f32, fh: f32, iw: f32, ih: f32) -> windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
-    if iw <= 0.0 || ih <= 0.0 {
-        return rect(0.0, 0.0, fw, fh);
-    }
-    let scale = (fw / iw).max(fh / ih);
-    let w = iw * scale;
-    let h = ih * scale;
-    rect((fw - w) * 0.5, (fh - h) * 0.5, w, h)
-}
 
 fn mouse_xy(l: LPARAM) -> (f32, f32) {
     // 鼠标坐标是 16 位有符号值；拖出窗口左侧/上方时会是负数。

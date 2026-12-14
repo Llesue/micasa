@@ -91,7 +91,6 @@ impl Color {
     }
 }
 
-pub const BG: Color = Color::rgb(20, 20, 22);
 
 pub struct Renderer {
     device: ID3D11Device,

@@ -3,7 +3,7 @@
 //! 之所以用 CPU 而不是 D2D 的 GaussianBlur：1/8 尺寸下只有几十万像素，
 //! CPU 三遍盒式模糊不到 1ms，还省掉一整套 effect 接口。
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
@@ -159,9 +159,4 @@ pub(crate) fn box_blur(buf: &mut [u8], w: usize, h: usize, radius: i32) {
             buf[o + 3] = 255;
         }
     }
-}
-
-pub fn capture_window(hwnd: HWND) -> Option<Snapshot> {
-    let mon = crate::window::monitor_rect(hwnd);
-    capture(mon)
 }

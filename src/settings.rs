@@ -50,27 +50,60 @@ pub enum OpenZoom {
     Actual,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum BackgroundTint {
-    None,
-    Blue,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SolidColor {
+    Black,
+    Charcoal,
+    Navy,
+    Forest,
     Purple,
-    Green,
-    Orange,
-    Pink,
+    Brown,
     Custom(u8, u8, u8),
 }
 
-impl BackgroundTint {
-    pub fn rgb(self) -> Option<(u8, u8, u8)> {
+impl SolidColor {
+    pub fn rgb(self) -> (u8, u8, u8) {
         match self {
-            BackgroundTint::None => None,
-            BackgroundTint::Blue => Some((58, 120, 255)),
-            BackgroundTint::Purple => Some((146, 92, 255)),
-            BackgroundTint::Green => Some((52, 190, 138)),
-            BackgroundTint::Orange => Some((255, 148, 72)),
-            BackgroundTint::Pink => Some((255, 94, 154)),
-            BackgroundTint::Custom(r, g, b) => Some((r, g, b)),
+            SolidColor::Black => (6, 6, 8),
+            SolidColor::Charcoal => (28, 28, 32),
+            SolidColor::Navy => (14, 26, 46),
+            SolidColor::Forest => (14, 33, 27),
+            SolidColor::Purple => (27, 20, 41),
+            SolidColor::Brown => (36, 24, 18),
+            SolidColor::Custom(r, g, b) => (r, g, b),
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "black" => Some(SolidColor::Black),
+            "charcoal" => Some(SolidColor::Charcoal),
+            "navy" => Some(SolidColor::Navy),
+            "forest" => Some(SolidColor::Forest),
+            "purple" => Some(SolidColor::Purple),
+            "brown" => Some(SolidColor::Brown),
+            other => {
+                let hex = other.strip_prefix('#')?;
+                if hex.len() != 6 {
+                    return None;
+                }
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(SolidColor::Custom(r, g, b))
+            }
+        }
+    }
+
+    pub fn save_str(self) -> String {
+        match self {
+            SolidColor::Black => "black".to_string(),
+            SolidColor::Charcoal => "charcoal".to_string(),
+            SolidColor::Navy => "navy".to_string(),
+            SolidColor::Forest => "forest".to_string(),
+            SolidColor::Purple => "purple".to_string(),
+            SolidColor::Brown => "brown".to_string(),
+            SolidColor::Custom(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
         }
     }
 }
@@ -78,8 +111,8 @@ impl BackgroundTint {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BackgroundMode {
     Acrylic,
-    ImageBlur,
-    Black,
+    Glass,
+    Solid,
 }
 
 pub struct FormatGroup {
@@ -139,10 +172,8 @@ pub struct Settings {
     pub window_memory: Option<WindowMemory>,
     pub open_zoom: OpenZoom,
     pub background: BackgroundMode,
-    pub background_tint: BackgroundTint,
-    pub acrylic_brightness: f32,
-    pub acrylic_opacity: f32,
-    pub image_blur_brightness: f32,
+    pub solid_color: SolidColor,
+    pub solid_opacity: f32,
     pub cache_auto: bool,
     pub cache_trigger_ms: u32,
     pub cache_ms_per_mp: [f32; 4],
@@ -166,10 +197,8 @@ impl Default for Settings {
             window_memory: None,
             open_zoom: OpenZoom::Smart,
             background: BackgroundMode::Acrylic,
-            background_tint: BackgroundTint::None,
-            acrylic_brightness: 1.0,
-            acrylic_opacity: 1.0,
-            image_blur_brightness: 1.0,
+            solid_color: SolidColor::Black,
+            solid_opacity: 1.0,
             cache_auto: true,
             cache_trigger_ms: 500,
             cache_ms_per_mp: [8.0, 20.0, 3.0, 4.0],
@@ -347,58 +376,20 @@ impl Settings {
                 }
                 "background" => {
                     s.background = match value {
-                        "image_blur" => BackgroundMode::ImageBlur,
-                        "black" => BackgroundMode::Black,
+                        "glass" | "image_blur" => BackgroundMode::Glass,
+                        "solid" | "black" => BackgroundMode::Solid,
                         // v10：Mica / Mica Alt / 带色亚克力统一回退到亚克力
                         "mica" | "mica_alt" | "tinted_acrylic" => BackgroundMode::Acrylic,
                         _ => BackgroundMode::Acrylic,
                     };
                 }
-                "tint" => {
-                    s.background_tint = match value {
-                        "blue" => BackgroundTint::Blue,
-                        "purple" => BackgroundTint::Purple,
-                        "green" => BackgroundTint::Green,
-                        "orange" => BackgroundTint::Orange,
-                        "pink" => BackgroundTint::Pink,
-                        _ => BackgroundTint::None,
-                    };
+                "solid_color" => {
+                    if let Some(c) = SolidColor::parse(value) {
+                        s.solid_color = c;
+                    }
                 }
-                "background_tint" => {
-                    s.background_tint = if let Some(hex) = value.strip_prefix('#') {
-                        if hex.len() == 6 {
-                            if let (Ok(r), Ok(g), Ok(b)) = (
-                                u8::from_str_radix(&hex[0..2], 16),
-                                u8::from_str_radix(&hex[2..4], 16),
-                                u8::from_str_radix(&hex[4..6], 16),
-                            ) {
-                                BackgroundTint::Custom(r, g, b)
-                            } else {
-                                BackgroundTint::None
-                            }
-                        } else {
-                            BackgroundTint::None
-                        }
-                    } else {
-                        match value {
-                            "blue" => BackgroundTint::Blue,
-                            "purple" => BackgroundTint::Purple,
-                            "green" => BackgroundTint::Green,
-                            "orange" => BackgroundTint::Orange,
-                            "pink" => BackgroundTint::Pink,
-                            _ => BackgroundTint::None,
-                        }
-                    };
-                }
-                "acrylic_brightness" => {
-                    s.acrylic_brightness = value.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
-                }
-                "acrylic_opacity" => {
-                    s.acrylic_opacity = value.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
-                }
-                "image_blur_brightness" => {
-                    s.image_blur_brightness =
-                        value.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
+                "solid_opacity" => {
+                    s.solid_opacity = value.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
                 }
                 _ => {}
             }
@@ -462,8 +453,8 @@ impl Settings {
         if version < 9 {
             // v9：合并“全屏背景”到统一背景模式；旧的纯黑全屏迁移为纯黑背景
             if legacy_fs_black {
-                s.background = BackgroundMode::Black;
-                crate::log::line("settings migrate: fullscreen black -> background black");
+                s.background = BackgroundMode::Solid;
+                crate::log::line("settings migrate: fullscreen black -> background solid");
             }
             migrated = true;
         }
@@ -473,6 +464,11 @@ impl Settings {
                 // 旧 tinted_acrylic 的 tint 已由上面的 tint 键读入。
                 crate::log::line("settings migrate: background v10");
             }
+            migrated = true;
+        }
+        if version < 13 {
+            // v13：亚克力去掉调节项；图片模糊换成毛玻璃；纯黑改成纯色。
+            crate::log::line("settings migrate: background v13");
             migrated = true;
         }
         if window_saved
@@ -494,7 +490,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=12\n");
+        let mut out = String::from("# micasa settings\nversion=13\n");
         out.push_str(&format!("lang={}\n", match self.lang {
             crate::i18n::Lang::Zh => "zh",
             crate::i18n::Lang::En => "en",
@@ -559,22 +555,11 @@ impl Settings {
         }));
         out.push_str(&format!("background={}\n", match self.background {
             BackgroundMode::Acrylic => "acrylic",
-            BackgroundMode::ImageBlur => "image_blur",
-            BackgroundMode::Black => "black",
+            BackgroundMode::Glass => "glass",
+            BackgroundMode::Solid => "solid",
         }));
-        let tint = match self.background_tint {
-            BackgroundTint::None => "none".to_string(),
-            BackgroundTint::Blue => "blue".to_string(),
-            BackgroundTint::Purple => "purple".to_string(),
-            BackgroundTint::Green => "green".to_string(),
-            BackgroundTint::Orange => "orange".to_string(),
-            BackgroundTint::Pink => "pink".to_string(),
-            BackgroundTint::Custom(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
-        };
-        out.push_str(&format!("background_tint={tint}\n"));
-        out.push_str(&format!("acrylic_brightness={:.4}\n", self.acrylic_brightness));
-        out.push_str(&format!("acrylic_opacity={:.4}\n", self.acrylic_opacity));
-        out.push_str(&format!("image_blur_brightness={:.4}\n", self.image_blur_brightness));
+        out.push_str(&format!("solid_color={}\n", self.solid_color.save_str()));
+        out.push_str(&format!("solid_opacity={:.4}\n", self.solid_opacity));
         out.push_str(&format!("cache_auto={}\n", if self.cache_auto { 1 } else { 0 }));
         out.push_str(&format!("cache_trigger_ms={}\n", self.cache_trigger_ms));
         out.push_str(&format!("cache_ms_mp_progressive={:.4}\n", self.cache_ms_per_mp[0]));
