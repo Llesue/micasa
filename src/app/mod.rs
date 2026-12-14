@@ -3224,7 +3224,7 @@ impl App {
                     4 => '\0',
                     5 => '\u{E711}',
                     6 => '\u{E749}',
-                    7 => '\u{E718}',
+                    7 => '\u{E840}',
                     _ => '\0',
                 };
                 let pin_active = *id == 7 && self.effective_topmost();
