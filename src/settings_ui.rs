@@ -2,6 +2,7 @@
 
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
+use crate::decode::ExtensionSupport;
 use crate::i18n::t;
 use crate::render::{rect, Align, Bitmap, Color, Renderer};
 use crate::settings::{
@@ -48,6 +49,15 @@ fn info_spec(key: &str) -> Option<&'static InfoSpec> {
         "heic" => Some(&HEIC_INFO),
         "avif" => Some(&AVIF_INFO),
         _ => None,
+    }
+}
+
+fn info_needed(key: &str, support: ExtensionSupport) -> bool {
+    match key {
+        "webp" | "webp_anim" => !support.webp,
+        "heic" => !support.heic,
+        "avif" => !support.avif,
+        _ => false,
     }
 }
 
@@ -203,16 +213,18 @@ impl SettingsUi {
         self.color_prev = None;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_window(
         &mut self,
         r: &mut Renderer,
         s: &Settings,
         show_glass: bool,
+        support: ExtensionSupport,
         d: f32,
         cw: f32,
         ch: f32,
     ) {
-        self.draw_inner(r, s, show_glass, d, cw, ch, true);
+        self.draw_inner(r, s, show_glass, support, d, cw, ch, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -221,6 +233,7 @@ impl SettingsUi {
         r: &mut Renderer,
         s: &Settings,
         show_glass: bool,
+        support: ExtensionSupport,
         d: f32,
         cw: f32,
         ch: f32,
@@ -579,7 +592,7 @@ impl SettingsUi {
                 Align::Left,
             )
             .ok();
-            if info_spec(group.key).is_some() {
+            if info_needed(group.key, support) {
                 let ir = rect(cr.right - 22.0 * d, cr.top + 7.0 * d, 14.0 * d, 14.0 * d);
                 let hovered = self.info_hover == Some(i);
                 r.stroke_round(

@@ -65,11 +65,11 @@ impl SolidColor {
     pub fn rgb(self) -> (u8, u8, u8) {
         match self {
             SolidColor::Black => (6, 6, 8),
-            SolidColor::Charcoal => (28, 28, 32),
-            SolidColor::Navy => (14, 26, 46),
-            SolidColor::Forest => (14, 33, 27),
-            SolidColor::Purple => (27, 20, 41),
-            SolidColor::Brown => (36, 24, 18),
+            SolidColor::Charcoal => (48, 48, 54),
+            SolidColor::Navy => (28, 48, 78),
+            SolidColor::Forest => (26, 62, 48),
+            SolidColor::Purple => (50, 36, 72),
+            SolidColor::Brown => (62, 42, 30),
             SolidColor::Custom(r, g, b) => (r, g, b),
         }
     }
@@ -205,14 +205,14 @@ impl Default for Settings {
             open_zoom: OpenZoom::Smart,
             background: BackgroundMode::Acrylic,
             acrylic_color: SolidColor::Black,
-            acrylic_opacity: 0.8,
-            acrylic_noise: 0.5,
+            acrylic_opacity: 0.7,
+            acrylic_noise: 0.2,
             acrylic_blur: 0.5,
             glass_color: SolidColor::Black,
-            glass_opacity: 0.8,
-            glass_blur: 0.5,
+            glass_opacity: 0.7,
+            glass_blur: 0.3,
             solid_color: SolidColor::Black,
-            solid_opacity: 0.8,
+            solid_opacity: 0.7,
             cache_auto: true,
             cache_trigger_ms: 500,
             cache_ms_per_mp: [8.0, 20.0, 3.0, 4.0],
@@ -403,10 +403,10 @@ impl Settings {
                     }
                 }
                 "acrylic_opacity" => {
-                    s.acrylic_opacity = value.parse::<f32>().unwrap_or(0.8).clamp(0.0, 1.0);
+                    s.acrylic_opacity = value.parse::<f32>().unwrap_or(0.7).clamp(0.0, 1.0);
                 }
                 "acrylic_noise" => {
-                    s.acrylic_noise = value.parse::<f32>().unwrap_or(0.5).clamp(0.0, 1.0);
+                    s.acrylic_noise = value.parse::<f32>().unwrap_or(0.2).clamp(0.0, 1.0);
                 }
                 "acrylic_blur" => {
                     s.acrylic_blur = value.parse::<f32>().unwrap_or(0.5).clamp(0.0, 1.0);
@@ -417,10 +417,10 @@ impl Settings {
                     }
                 }
                 "glass_opacity" => {
-                    s.glass_opacity = value.parse::<f32>().unwrap_or(0.8).clamp(0.0, 1.0);
+                    s.glass_opacity = value.parse::<f32>().unwrap_or(0.7).clamp(0.0, 1.0);
                 }
                 "glass_blur" => {
-                    s.glass_blur = value.parse::<f32>().unwrap_or(0.5).clamp(0.0, 1.0);
+                    s.glass_blur = value.parse::<f32>().unwrap_or(0.3).clamp(0.0, 1.0);
                 }
                 "solid_color" => {
                     if let Some(c) = SolidColor::parse(value) {
@@ -428,7 +428,7 @@ impl Settings {
                     }
                 }
                 "solid_opacity" => {
-                    s.solid_opacity = value.parse::<f32>().unwrap_or(0.8).clamp(0.0, 1.0);
+                    s.solid_opacity = value.parse::<f32>().unwrap_or(0.7).clamp(0.0, 1.0);
                 }
                 _ => {}
             }
@@ -530,6 +530,27 @@ impl Settings {
             crate::log::line("settings migrate: background v16");
             migrated = true;
         }
+        if version < 17 {
+            // v17：新默认值（70% / 20% / 30%）；只迁移仍是旧默认值的项，自定义值保留。
+            let is = |v: f32, old: f32| (v - old).abs() < 0.0005;
+            if is(s.acrylic_opacity, 0.8) {
+                s.acrylic_opacity = 0.7;
+            }
+            if is(s.acrylic_noise, 0.5) {
+                s.acrylic_noise = 0.2;
+            }
+            if is(s.glass_opacity, 0.8) {
+                s.glass_opacity = 0.7;
+            }
+            if is(s.glass_blur, 0.5) {
+                s.glass_blur = 0.3;
+            }
+            if is(s.solid_opacity, 0.8) {
+                s.solid_opacity = 0.7;
+            }
+            crate::log::line("settings migrate: background v17");
+            migrated = true;
+        }
         if window_saved
             && window.right > window.left + 100
             && window.bottom > window.top + 80
@@ -549,7 +570,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=16\n");
+        let mut out = String::from("# micasa settings\nversion=17\n");
         out.push_str(&format!("lang={}\n", match self.lang {
             crate::i18n::Lang::Zh => "zh",
             crate::i18n::Lang::En => "en",

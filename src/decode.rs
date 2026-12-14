@@ -12,11 +12,12 @@ use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppCMYK, GUID_WICPixelFormat32bppPBGRA,
-    IWICBitmapDecoder, IWICBitmapSource, IWICImagingFactory, IWICStream, WICBitmapDitherTypeNone,
-    WICBitmapInterpolationModeHighQualityCubic, WICDecodeMetadataCacheOnDemand, WICRect,
+    IWICBitmapCodecInfo, IWICBitmapDecoder, IWICBitmapSource, IWICImagingFactory, IWICStream,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic,
+    WICComponentEnumerateDefault, WICDecodeMetadataCacheOnDemand, WICDecoder, WICRect,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -24,6 +25,105 @@ use crate::files;
 use crate::i18n::t;
 
 pub const WM_FRAME_READY: u32 = WM_APP + 1;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExtensionSupport {
+    pub webp: bool,
+    pub heic: bool,
+    pub avif: bool,
+}
+
+/// 探测系统已安装的 WIC 扩展解码器（只在设置窗口打开/获得焦点时调用，并缓存结果）。
+pub fn extension_support() -> ExtensionSupport {
+    let mut support = ExtensionSupport::default();
+    let factory: IWICImagingFactory = match unsafe {
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+    } {
+        Ok(f) => f,
+        Err(_) => return support,
+    };
+    unsafe {
+        let Ok(enumerator) = factory.CreateComponentEnumerator(
+            WICDecoder.0 as u32,
+            WICComponentEnumerateDefault.0 as u32,
+        ) else {
+            return support;
+        };
+        let mut item = [None];
+        loop {
+            if enumerator.Next(&mut item, None).is_err() {
+                break;
+            }
+            let Some(unk) = item[0].take() else {
+                break;
+            };
+            let Ok(info) = unk.cast::<IWICBitmapCodecInfo>() else {
+                continue;
+            };
+            let mut buf = [0u16; 256];
+            let mut actual = 0u32;
+            if info.GetFileExtensions(&mut buf, &mut actual).is_err() {
+                continue;
+            }
+            let end = (actual as usize).min(buf.len());
+            let text = String::from_utf16_lossy(&buf[..end]).to_ascii_lowercase();
+            for part in text.split([';', ',', ' ', '\0']) {
+                let ext = part.trim().trim_start_matches('*').trim_start_matches('.');
+                match ext {
+                    "webp" => support.webp = true,
+                    "heic" | "heif" => support.heic = true,
+                    "avif" => support.avif = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if support.heic && !hevc_decoder_available() {
+        support.heic = false;
+    }
+    support
+}
+
+fn hevc_decoder_available() -> bool {
+    use windows::Win32::Media::MediaFoundation::{
+        MFTEnumEx, IMFActivate, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL,
+        MFT_REGISTER_TYPE_INFO, MFMediaType_Video, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    };
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_HEVC,
+    };
+    let output = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_NV12,
+    };
+    let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    let ok = unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            MFT_ENUM_FLAG_ALL,
+            Some(&input),
+            Some(&output),
+            &mut activates,
+            &mut count,
+        )
+    }
+    .is_ok();
+    if !ok || activates.is_null() {
+        return false;
+    }
+    unsafe {
+        for i in 0..count as usize {
+            let slot = &mut *activates.add(i);
+            if let Some(activate) = slot.take() {
+                drop(activate);
+            }
+        }
+        CoTaskMemFree(Some(activates as *const core::ffi::c_void));
+    }
+    count > 0
+}
 
 /// 大图缓存按文件类型分组：progressive JPEG / TIFF / PNG / other。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

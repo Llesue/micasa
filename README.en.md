@@ -162,6 +162,7 @@ You can also drag an image onto the window or the exe.
 | I | Toggle the details panel |
 | F1 | Open / close keyboard shortcuts |
 | F11 | Window / fullscreen |
+| F2 | Debug: show / hide the Glass background option |
 | Esc | Close menus / panels layer by layer, then the app |
 
 ### Settings
@@ -174,10 +175,10 @@ Click the three-dot menu in the top-right: **Settings / Keyboard shortcuts / Lan
 | Image animations | Follow system / on / off (GIF / APNG / animated WebP) |
 | Background | Acrylic / Solid; Acrylic by default. Glass is hidden unless F2 is pressed for debugging; on Windows 10 Acrylic is disabled and falls back to Glass automatically |
 | Colour (Acrylic / Glass / Solid) | Dark presets (black / charcoal / navy / forest / purple / brown) + custom HSV picker; black by default |
-| Opacity (Acrylic / Glass / Solid) | Slider, default 80%; for Acrylic it controls the tint layer's coverage (brightness), for Glass how much the colour layer covers the blurred backdrop, for Solid how much it covers the desktop |
-| Noise (Acrylic) | Slider, default 50%; 0% disables it, higher values add more grain |
-| Blur (Acrylic / Glass) | Slider, default 50%; for Acrylic it controls the live blur radius, for Glass the screenshot blur strength; 0% means no blur |
-| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / RAW preview; WebP animation / HEIC / AVIF need system extensions; RAW is off by default |
+| Opacity (Acrylic / Glass / Solid) | Slider, default 70%; for Acrylic it controls the tint layer's coverage (brightness), for Glass how much the colour layer covers the blurred backdrop, for Solid how much it covers the desktop |
+| Noise (Acrylic) | Slider, default 20%; 0% disables it, higher values add more grain |
+| Blur (Acrylic / Glass) | Slider, default 50% for Acrylic and 30% for Glass; for Acrylic it controls the live blur radius, for Glass the screenshot blur strength; 0% means no blur |
+| Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / RAW preview; WebP animation / HEIC / AVIF need system extensions; RAW is off by default. Formats whose extensions are installed and usable no longer show the `i` hint icon; HEIC requires both HEIF + HEVC |
 | Large-image cache | Automatic; `settings.ini` learns `cache_auto` / `cache_trigger_ms` / `cache_ms_mp_*` from measured decode time. `cache_trigger_ms=0` caches anything above the pixel floor. Cache building is deferred above 65% CPU or when memory is low |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
 | Wheel action | Zoom / paging |

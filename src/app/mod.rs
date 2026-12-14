@@ -22,7 +22,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetForegroundWindow, GetWindowPlacement, IsIconic, KillTimer, PostQuitMessage,
-    SendMessageW, SetCursor, SetTimer, SetWindowPlacement, SetWindowPos, ShowCursor, HTBOTTOM,
+    SendMessageW, SetCursor, SetTimer, SetWindowPlacement, SetWindowPos, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT,
     WM_ACTIVATE, WM_CLOSE, WM_COPYDATA, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE,
@@ -476,7 +476,6 @@ struct App {
     zoom_anchor: (f64, f64),
     last_tick: Instant,
     hover_button: Option<u8>,
-    cursor_hidden: bool,
     pending_click: Option<(f32, f32, Instant)>,
     pinned_hidden: bool,
     pin_anchor: (f32, f32),
@@ -503,6 +502,7 @@ struct App {
     settings_hwnd: Option<HWND>,
     settings_renderer: Option<Renderer>,
     show_glass: bool,
+    codec_support: crate::decode::ExtensionSupport,
     modal_click_swallow: bool,
     thumb_worker: ThumbWorker,
     thumbs: HashMap<PathBuf, ThumbState>,
@@ -735,7 +735,6 @@ pub fn run(path: PathBuf) -> Result<()> {
         zoom_anchor: (0.0, 0.0),
         last_tick: Instant::now(),
         hover_button: None,
-        cursor_hidden: false,
         pending_click: None,
         pinned_hidden: false,
         pin_anchor: (0.0, 0.0),
@@ -762,6 +761,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         settings_hwnd: None,
         settings_renderer: None,
         show_glass: false,
+        codec_support: crate::decode::ExtensionSupport::default(),
         modal_click_swallow: false,
         thumb_worker,
         thumbs: HashMap::new(),
@@ -1133,6 +1133,7 @@ impl App {
             renderer,
             &self.settings,
             self.show_glass,
+            self.codec_support,
             dpi,
             cw as f32,
             ch as f32,
@@ -1140,8 +1141,21 @@ impl App {
         let _ = renderer.end();
     }
 
+    fn refresh_codec_support(&mut self) {
+        let support = crate::decode::extension_support();
+        if support != self.codec_support {
+            self.codec_support = support;
+            log::line(&format!(
+                "extensions webp={} heic={} avif={}",
+                support.webp, support.heic, support.avif
+            ));
+            self.invalidate_settings();
+        }
+    }
+
     fn open_settings_window(&mut self) {
         self.settings_ui.show();
+        self.refresh_codec_support();
         if let Some(h) = self.settings_hwnd {
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
@@ -5039,18 +5053,6 @@ impl App {
             }
         }
 
-        // 界面全隐时把光标也藏起来
-        if self.overlay_alpha < 0.05
-            && !self.cursor_hidden
-            && !self.menu_open
-            && !self.about_open
-            && !self.help_open
-        {
-            unsafe {
-                ShowCursor(false);
-            }
-            self.cursor_hidden = true;
-        }
         // 放大后请求视口裁剪；不支持裁剪的格式保留整图精修
         if !self.pano_active && (self.zoom_target - self.view.zoom).abs() < 0.01 {
             if self.crop_supported() {
@@ -5091,12 +5093,6 @@ impl App {
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
-        if self.cursor_hidden {
-            unsafe {
-                ShowCursor(true);
-            }
-            self.cursor_hidden = false;
-        }
         if self.about_open {
             let hand = self
                 .about_link
@@ -5957,6 +5953,12 @@ pub fn dispatch_settings(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             Some(LRESULT(0))
         }
         WM_KEYUP => Some(LRESULT(0)),
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) != 0 {
+                with_app(|app| app.refresh_codec_support());
+            }
+            Some(LRESULT(0))
+        }
         WM_DPICHANGED => Some(LRESULT(0)),
         WM_SIZE => Some(LRESULT(0)),
         _ => None,
