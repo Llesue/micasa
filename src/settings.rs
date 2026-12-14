@@ -112,6 +112,7 @@ impl SolidColor {
 pub enum BackgroundMode {
     Acrylic,
     Glass,
+    ImageBlur,
     Solid,
 }
 
@@ -180,6 +181,7 @@ pub struct Settings {
     pub glass_color: SolidColor,
     pub glass_opacity: f32,
     pub glass_blur: f32,
+    pub image_blur: f32,
     pub solid_color: SolidColor,
     pub solid_opacity: f32,
     pub cache_auto: bool,
@@ -213,6 +215,7 @@ impl Default for Settings {
             glass_color: SolidColor::Black,
             glass_opacity: 0.7,
             glass_blur: 0.3,
+            image_blur: 0.5,
             solid_color: SolidColor::Black,
             solid_opacity: 0.7,
             cache_auto: true,
@@ -395,7 +398,8 @@ impl Settings {
                 }
                 "background" => {
                     s.background = match value {
-                        "glass" | "image_blur" => BackgroundMode::Glass,
+                        "glass" => BackgroundMode::Glass,
+                        "image_blur" => BackgroundMode::ImageBlur,
                         "solid" | "black" => BackgroundMode::Solid,
                         // v10：Mica / Mica Alt / 带色亚克力统一回退到亚克力
                         "mica" | "mica_alt" | "tinted_acrylic" => BackgroundMode::Acrylic,
@@ -426,6 +430,9 @@ impl Settings {
                 }
                 "glass_blur" => {
                     s.glass_blur = value.parse::<f32>().unwrap_or(0.3).clamp(0.0, 1.0);
+                }
+                "image_blur" => {
+                    s.image_blur = value.parse::<f32>().unwrap_or(0.5).clamp(0.0, 1.0);
                 }
                 "solid_color" => {
                     if let Some(c) = SolidColor::parse(value) {
@@ -511,7 +518,7 @@ impl Settings {
             migrated = true;
         }
         if version < 13 {
-            // v13：亚克力去掉调节项；图片模糊换成毛玻璃；纯黑改成纯色。
+            // v13：亚克力去掉调节项；图片模糊曾被换成毛玻璃（现已恢复为独立模式）；纯黑改成纯色。
             crate::log::line("settings migrate: background v13");
             migrated = true;
         }
@@ -561,6 +568,11 @@ impl Settings {
             crate::log::line("settings migrate: always_on_top v18");
             migrated = true;
         }
+        if version < 19 {
+            // v19：恢复图片模糊背景，新增模糊度 image_blur。
+            crate::log::line("settings migrate: image_blur v19");
+            migrated = true;
+        }
         if window_saved
             && window.right > window.left + 100
             && window.bottom > window.top + 80
@@ -580,7 +592,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=18\n");
+        let mut out = String::from("# micasa settings\nversion=19\n");
         out.push_str(&format!("lang={}\n", match self.lang {
             crate::i18n::Lang::Zh => "zh",
             crate::i18n::Lang::En => "en",
@@ -650,6 +662,7 @@ impl Settings {
         out.push_str(&format!("background={}\n", match self.background {
             BackgroundMode::Acrylic => "acrylic",
             BackgroundMode::Glass => "glass",
+            BackgroundMode::ImageBlur => "image_blur",
             BackgroundMode::Solid => "solid",
         }));
         out.push_str(&format!("acrylic_color={}\n", self.acrylic_color.save_str()));
@@ -659,6 +672,7 @@ impl Settings {
         out.push_str(&format!("glass_color={}\n", self.glass_color.save_str()));
         out.push_str(&format!("glass_opacity={:.4}\n", self.glass_opacity));
         out.push_str(&format!("glass_blur={:.4}\n", self.glass_blur));
+        out.push_str(&format!("image_blur={:.4}\n", self.image_blur));
         out.push_str(&format!("solid_color={}\n", self.solid_color.save_str()));
         out.push_str(&format!("solid_opacity={:.4}\n", self.solid_opacity));
         out.push_str(&format!("cache_auto={}\n", if self.cache_auto { 1 } else { 0 }));

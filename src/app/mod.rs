@@ -409,6 +409,8 @@ struct App {
     renderer: Renderer,
     desk: Option<crate::backdrop::Desk>,
     glass_bg: Option<Bitmap>,
+    img_blur: Option<Bitmap>,
+    img_blur_dims: (u32, u32),
     glass_fade: f32,
     glass_fade_from: f32,
     glass_fade_to: f32,
@@ -465,6 +467,7 @@ struct App {
     next_theme_check: Instant,
     applied_background: BackgroundMode,
     applied_glass_blur: f32,
+    applied_image_blur: f32,
     topmost_override: Option<bool>,
     last_always_on_top: bool,
     prev: Option<Loaded>,
@@ -645,6 +648,7 @@ pub fn run(path: PathBuf) -> Result<()> {
     let start_in_window_env = env_window && settings.start_fullscreen;
     let init_background = settings.background;
     let init_glass_blur = settings.glass_blur;
+    let init_image_blur = settings.image_blur;
     let init_always_on_top = settings.always_on_top;
 
     let app = App {
@@ -672,6 +676,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         renderer,
         desk: None,
         glass_bg: None,
+        img_blur: None,
+        img_blur_dims: (0, 0),
         glass_fade: 0.0,
         glass_fade_from: 0.0,
         glass_fade_to: 0.0,
@@ -727,6 +733,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         next_theme_check: Instant::now() + Duration::from_secs(2),
         applied_background: init_background,
         applied_glass_blur: init_glass_blur,
+        applied_image_blur: init_image_blur,
         topmost_override: None,
         last_always_on_top: init_always_on_top,
         prev: None,
@@ -1078,6 +1085,26 @@ impl App {
                 log::line(&format!("glass bg upload failed: {e}"));
                 false
             }
+        }
+    }
+
+    fn update_image_blur(&mut self) {
+        if self.effective_background() != BackgroundMode::ImageBlur {
+            return;
+        }
+        let blur = self.settings.image_blur;
+        let snap = self.frame.as_ref().and_then(|frame| {
+            crate::backdrop::image_blur_snapshot(&frame.pixels, frame.width, frame.height, blur)
+        });
+        let Some(snap) = snap else {
+            return;
+        };
+        match self.renderer.upload(snap.width, snap.height, &snap.pixels) {
+            Ok(bmp) => {
+                self.img_blur = Some(bmp);
+                self.img_blur_dims = (snap.width, snap.height);
+            }
+            Err(e) => log::line(&format!("image blur upload failed: {e}")),
         }
     }
 
@@ -1869,6 +1896,7 @@ impl App {
                     hist,
                     pixels: frame.pixels,
                 });
+                self.update_image_blur();
                 self.image_dims = disp;
                 self.pano_available = self.image_dims.0 >= 2048.0
                     && self.image_dims.1 > 0.0
@@ -2896,6 +2924,7 @@ impl App {
         frame.height = bh;
         frame.pixels = buf;
         self.frame = Some(frame);
+        self.update_image_blur();
 
         if let Some(crop) = self.crop.take() {
             let (buf, cw, ch) =
@@ -2974,6 +3003,23 @@ impl App {
                             .fill(rect(0.0, 0.0, fw, fh), Color::rgba(r, g, b, a));
                     }
                 }
+                return;
+            }
+            BackgroundMode::ImageBlur => {
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgb(6, 6, 8));
+                if let Some(bd) = &self.img_blur {
+                    let (bw, bh) = self.img_blur_dims;
+                    if bw > 0 && bh > 0 {
+                        let scale = (fw / bw as f32).max(fh / bh as f32);
+                        let w = bw as f32 * scale;
+                        let h = bh as f32 * scale;
+                        let dst = rect((fw - w) * 0.5, (fh - h) * 0.5, w, h);
+                        self.renderer.image(bd, dst, 1.0, true);
+                    }
+                }
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(0, 0, 0, 0.20));
                 return;
             }
             BackgroundMode::Acrylic => {}
@@ -4006,6 +4052,13 @@ impl App {
         let mode_changed = self.applied_background != self.settings.background;
         let blur_changed =
             (self.settings.glass_blur - self.applied_glass_blur).abs() > 0.0005;
+        let image_blur_changed =
+            (self.settings.image_blur - self.applied_image_blur).abs() > 0.0005;
+        if self.effective_background() == BackgroundMode::ImageBlur
+            && (mode_changed || image_blur_changed || self.img_blur.is_none())
+        {
+            self.update_image_blur();
+        }
         if self.background_is_glass() {
             if mode_changed || self.glass_bg.is_none() {
                 // 切入毛玻璃时立即抓一张当前窗口背后的桌面，避免拿旧位置的快照。
@@ -4029,6 +4082,7 @@ impl App {
         }
         self.applied_background = self.settings.background;
         self.applied_glass_blur = self.settings.glass_blur;
+        self.applied_image_blur = self.settings.image_blur;
         self.image_anim = self.settings.image_anim.enabled(self.animations);
         if self.settings.nav_bar {
             self.film.center_pending = true;

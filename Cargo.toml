@@ -1,6 +1,6 @@
 [package]
 name = "micasa"
-version = "0.1.5-beta.11"
+version = "0.1.5-beta.12"
 edition = "2021"
 description = "Minimal Windows photo viewer"
 license = "MIT"

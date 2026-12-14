@@ -285,6 +285,7 @@ impl SettingsUi {
                 }
             }
             BackgroundMode::Glass => 3.0,
+            BackgroundMode::ImageBlur => 1.0,
             BackgroundMode::Solid => 2.0,
         };
         let content_h = 10.0 * d
@@ -401,12 +402,20 @@ impl SettingsUi {
         );
         cy += row_h;
         if !acrylic_ok {
-            // 系统没有可用的亚克力：直接展示实际使用的 [毛玻璃, 纯色]。
-            let bg_selected = if view_bg == BackgroundMode::Solid { 1 } else { 0 };
+            // 系统没有可用的亚克力：直接展示实际使用的 [毛玻璃, 图片模糊, 纯色]。
+            let bg_selected = match view_bg {
+                BackgroundMode::ImageBlur => 1,
+                BackgroundMode::Solid => 2,
+                _ => 0,
+            };
             self.row_segment(
                 r,
                 t("背景", "Background"),
-                &[t("毛玻璃", "Glass"), t("纯色", "Solid")],
+                &[
+                    t("毛玻璃", "Glass"),
+                    t("图片模糊", "Image blur"),
+                    t("纯色", "Solid"),
+                ],
                 bg_selected,
                 14,
                 left,
@@ -420,7 +429,8 @@ impl SettingsUi {
             let bg_selected = match view_bg {
                 BackgroundMode::Acrylic => 0,
                 BackgroundMode::Glass => 1,
-                BackgroundMode::Solid => 2,
+                BackgroundMode::ImageBlur => 2,
+                BackgroundMode::Solid => 3,
             };
             self.row_segment(
                 r,
@@ -428,6 +438,7 @@ impl SettingsUi {
                 &[
                     t("亚克力", "Acrylic"),
                     t("毛玻璃", "Glass"),
+                    t("图片模糊", "Image blur"),
                     t("纯色", "Solid"),
                 ],
                 bg_selected,
@@ -440,11 +451,19 @@ impl SettingsUi {
                 a,
             );
         } else {
-            let bg_selected = if view_bg == BackgroundMode::Solid { 1 } else { 0 };
+            let bg_selected = match view_bg {
+                BackgroundMode::ImageBlur => 1,
+                BackgroundMode::Solid => 2,
+                _ => 0,
+            };
             self.row_segment(
                 r,
                 t("背景", "Background"),
-                &[t("亚克力", "Acrylic"), t("纯色", "Solid")],
+                &[
+                    t("亚克力", "Acrylic"),
+                    t("图片模糊", "Image blur"),
+                    t("纯色", "Solid"),
+                ],
                 bg_selected,
                 10,
                 left,
@@ -456,13 +475,29 @@ impl SettingsUi {
             );
         }
         cy += row_h;
-        {
+        if view_bg == BackgroundMode::ImageBlur {
+            // 图片模糊只需要一个模糊度调节。
+            self.row_slider(
+                r,
+                t("模糊", "Blur"),
+                s.image_blur,
+                27,
+                left,
+                right,
+                cy,
+                row_h,
+                d,
+                a,
+            );
+            cy += row_h;
+        } else {
             self.row_color(r, s, left, right, cy, row_h, d, a);
             cy += row_h;
             let opacity = match view_bg {
                 BackgroundMode::Acrylic => s.acrylic_opacity,
                 BackgroundMode::Glass => s.glass_opacity,
                 BackgroundMode::Solid => s.solid_opacity,
+                BackgroundMode::ImageBlur => 0.0,
             };
             self.row_slider(
                 r,
@@ -1308,6 +1343,7 @@ impl SettingsUi {
         match self.view_bg {
             BackgroundMode::Acrylic => s.acrylic_color,
             BackgroundMode::Glass => s.glass_color,
+            BackgroundMode::ImageBlur => s.solid_color,
             BackgroundMode::Solid => s.solid_color,
         }
     }
@@ -1316,6 +1352,7 @@ impl SettingsUi {
         match self.view_bg {
             BackgroundMode::Acrylic => s.acrylic_color = color,
             BackgroundMode::Glass => s.glass_color = color,
+            BackgroundMode::ImageBlur => {}
             BackgroundMode::Solid => s.solid_color = color,
         }
     }
@@ -1326,11 +1363,13 @@ impl SettingsUi {
             23 => match self.view_bg {
                 BackgroundMode::Acrylic => s.acrylic_opacity = v,
                 BackgroundMode::Glass => s.glass_opacity = v,
+                BackgroundMode::ImageBlur => {}
                 BackgroundMode::Solid => s.solid_opacity = v,
             },
             24 => s.acrylic_noise = v,
             25 => s.acrylic_blur = v,
             26 => s.glass_blur = v,
+            27 => s.image_blur = v,
             _ => {}
         }
     }
@@ -1514,12 +1553,19 @@ impl SettingsUi {
         match self.items[i].kind {
             Kind::Segment { slot, opt } => {
                 if slot == 14 {
-                    // [毛玻璃, 纯色]：没有亚克力可选时保留 acrylic 语义，
+                    // [毛玻璃, 图片模糊, 纯色]：没有亚克力可选时保留 acrylic 语义，
                     // 以后升级到支持亚克力的系统能自动恢复。
-                    if opt == 1 {
-                        s.background = BackgroundMode::Solid;
-                    } else if s.background == BackgroundMode::Solid {
-                        s.background = BackgroundMode::Acrylic;
+                    match opt {
+                        1 => s.background = BackgroundMode::ImageBlur,
+                        2 => s.background = BackgroundMode::Solid,
+                        _ => {
+                            if matches!(
+                                s.background,
+                                BackgroundMode::Solid | BackgroundMode::ImageBlur
+                            ) {
+                                s.background = BackgroundMode::Acrylic;
+                            }
+                        }
                     }
                 } else {
                     set_segment(s, slot, opt);
@@ -1711,11 +1757,16 @@ fn set_segment(s: &mut Settings, slot: usize, opt: usize) {
             s.background = [
                 BackgroundMode::Acrylic,
                 BackgroundMode::Glass,
+                BackgroundMode::ImageBlur,
                 BackgroundMode::Solid,
             ][opt];
         }
         10 => {
-            s.background = [BackgroundMode::Acrylic, BackgroundMode::Solid][opt];
+            s.background = [
+                BackgroundMode::Acrylic,
+                BackgroundMode::ImageBlur,
+                BackgroundMode::Solid,
+            ][opt];
         }
         _ => {}
     }

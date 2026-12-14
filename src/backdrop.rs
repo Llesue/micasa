@@ -22,6 +22,68 @@ pub struct Snapshot {
     pub pixels: Vec<u8>,
 }
 
+/// 用当前图像的已解码像素生成低分辨率模糊底图（图片模糊背景）。
+/// `blur` 0..1：0 不额外模糊，1 为两次半径 12 的盒式模糊；固定压暗避免抢主图。
+pub fn image_blur_snapshot(pixels: &[u8], w: u32, h: u32, blur: f32) -> Option<Snapshot> {
+    if w == 0 || h == 0 || pixels.len() < (w as usize * h as usize * 4) {
+        return None;
+    }
+    // 固定 192 px 长边，显示时再放大；比直接缩到几十像素更平滑，不会出色块。
+    let max = 192u32;
+    let scale = (max as f64 / w.max(h) as f64).min(1.0);
+    let bw = ((w as f64 * scale).round() as u32).max(1);
+    let bh = ((h as f64 * scale).round() as u32).max(1);
+    let mut buf = vec![0u8; (bw * bh * 4) as usize];
+    for y in 0..bh {
+        let y0 = y as u64 * h as u64 / bh as u64;
+        let y1 = ((y as u64 + 1) * h as u64 / bh as u64).max(y0 + 1);
+        for x in 0..bw {
+            let x0 = x as u64 * w as u64 / bw as u64;
+            let x1 = ((x as u64 + 1) * w as u64 / bw as u64).max(x0 + 1);
+            let mut acc = [0u64; 3];
+            let mut count = 0u64;
+            // 每个目标像素取 4×4 个源采样点做平均，避免最近邻锯齿。
+            for j in 0..4u64 {
+                let sy = y0 + (y1 - y0) * j / 4;
+                for i in 0..4u64 {
+                    let sx = x0 + (x1 - x0) * i / 4;
+                    let si = ((sy * w as u64 + sx) * 4) as usize;
+                    let a = pixels[si + 3] as u32;
+                    let bg = (255 - a) / 255;
+                    acc[0] += (pixels[si + 2] as u32 + 20 * bg).min(255) as u64;
+                    acc[1] += (pixels[si + 1] as u32 + 20 * bg).min(255) as u64;
+                    acc[2] += (pixels[si] as u32 + 22 * bg).min(255) as u64;
+                    count += 1;
+                }
+            }
+            let count = count.max(1);
+            let r = (acc[0] / count) as u8;
+            let g = (acc[1] / count) as u8;
+            let b = (acc[2] / count) as u8;
+            let o = ((y * bw + x) * 4) as usize;
+            buf[o] = b;
+            buf[o + 1] = g;
+            buf[o + 2] = r;
+            buf[o + 3] = 255;
+        }
+    }
+    let radius = (blur.clamp(0.0, 1.0) * 12.0).round() as i32;
+    if radius > 0 {
+        box_blur(&mut buf, bw as usize, bh as usize, radius);
+        box_blur(&mut buf, bw as usize, bh as usize, radius);
+    }
+    for px in buf.as_chunks_mut::<4>().0 {
+        px[0] = (px[0] as u32 * 55 / 100) as u8;
+        px[1] = (px[1] as u32 * 55 / 100) as u8;
+        px[2] = (px[2] as u32 * 55 / 100) as u8;
+    }
+    Some(Snapshot {
+        width: bw,
+        height: bh,
+        pixels: buf,
+    })
+}
+
 struct Raw {
     width: usize,
     height: usize,
