@@ -1165,6 +1165,9 @@ impl App {
     }
 
     fn toggle_glass_debug(&mut self) {
+        if !crate::window::acrylic_supported() {
+            return;
+        }
         self.show_glass = !self.show_glass;
         log::line(&format!("glass option debug={}", self.show_glass));
         self.invalidate();
@@ -1175,6 +1178,9 @@ impl App {
         let Some(hwnd) = self.settings_hwnd else {
             return;
         };
+        let view_bg = self.effective_background();
+        let acrylic_ok = crate::window::acrylic_supported();
+        let acrylic_live_blur = self.renderer.wuc_active();
         let Some(renderer) = self.settings_renderer.as_mut() else {
             return;
         };
@@ -1187,6 +1193,9 @@ impl App {
             renderer,
             &self.settings,
             self.show_glass,
+            acrylic_ok,
+            view_bg,
+            acrylic_live_blur,
             self.codec_support,
             dpi,
             cw as f32,
@@ -2969,14 +2978,20 @@ impl App {
             }
             BackgroundMode::Acrylic => {}
         }
-        // WUC 自绘实时模糊不受失焦影响；上面按系统深浅色叠亮度层、染色层和噪点，
-        // 高对比度/省电模式/关闭透明效果时退回纯色。
-        if self.renderer.wuc_active() {
+        // WUC 自绘实时模糊，以及 Win10/WCA（或退回旧 DWM）系统亚克力：
+        // 上层叠染色层和噪点；高对比度/省电模式/关闭透明效果时退回纯色。
+        if self.renderer.wuc_active() || self.system_bg {
             let look = self.acrylic_look;
             let (r, g, b) = self.settings.acrylic_color.rgb();
             if look.use_fallback {
                 self.renderer
                     .fill(rect(0.0, 0.0, fw, fh), Color::rgb(r, g, b));
+                return;
+            }
+            if !self.renderer.wuc_active() && !self.active {
+                // 系统亚克力失焦：DWM 会把实时材质换成灰色 fallback，用不透明深色盖住。
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgb(6, 6, 8));
                 return;
             }
             let a = self.settings.acrylic_opacity.clamp(0.0, 1.0);
@@ -2988,12 +3003,6 @@ impl App {
             if noise > 0.001 {
                 self.renderer.fill_noise(rect(0.0, 0.0, fw, fh), noise);
             }
-            return;
-        }
-        // 亚克力失焦：DWM 会把实时材质换成灰色 fallback，用不透明深色盖住。
-        if !self.active {
-            self.renderer
-                .fill(rect(0.0, 0.0, fw, fh), Color::rgb(6, 6, 8));
         }
     }
 

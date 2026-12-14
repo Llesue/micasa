@@ -149,6 +149,10 @@ pub struct SettingsUi {
     info_hover: Option<usize>,
     info_pinned: bool,
     info_panel: D2D_RECT_F,
+    /// 实际渲染/编辑的背景模式（Win10 无亚克力时 Acrylic 会落到 Glass）。
+    view_bg: BackgroundMode,
+    /// 亚克力模糊强度是否可调（只有 Win11 22H2+ 的 WUC 实时模糊支持）。
+    acrylic_live_blur: bool,
 }
 
 impl SettingsUi {
@@ -185,6 +189,8 @@ impl SettingsUi {
             info_hover: None,
             info_pinned: false,
             info_panel: rect(0.0, 0.0, 0.0, 0.0),
+            view_bg: BackgroundMode::Acrylic,
+            acrylic_live_blur: false,
         }
     }
 
@@ -219,12 +225,27 @@ impl SettingsUi {
         r: &mut Renderer,
         s: &Settings,
         show_glass: bool,
+        acrylic_ok: bool,
+        view_bg: BackgroundMode,
+        acrylic_live_blur: bool,
         support: ExtensionSupport,
         d: f32,
         cw: f32,
         ch: f32,
     ) {
-        self.draw_inner(r, s, show_glass, support, d, cw, ch, true);
+        self.draw_inner(
+            r,
+            s,
+            show_glass,
+            acrylic_ok,
+            view_bg,
+            acrylic_live_blur,
+            support,
+            d,
+            cw,
+            ch,
+            true,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -233,6 +254,9 @@ impl SettingsUi {
         r: &mut Renderer,
         s: &Settings,
         show_glass: bool,
+        acrylic_ok: bool,
+        view_bg: BackgroundMode,
+        acrylic_live_blur: bool,
         support: ExtensionSupport,
         d: f32,
         cw: f32,
@@ -242,6 +266,8 @@ impl SettingsUi {
         if !self.active || self.alpha <= 0.001 {
             return;
         }
+        self.view_bg = view_bg;
+        self.acrylic_live_blur = acrylic_live_blur;
         let a = self.alpha;
         let pad = 24.0 * d;
         let row_h = 46.0 * d;
@@ -250,8 +276,14 @@ impl SettingsUi {
         let header_h = 54.0 * d;
         let footer_h = 58.0 * d;
         let formats_rows = FORMAT_GROUPS.len().div_ceil(3) as f32;
-        let bg_rows = match s.background {
-            BackgroundMode::Acrylic => 4.0,
+        let bg_rows = match view_bg {
+            BackgroundMode::Acrylic => {
+                if acrylic_live_blur {
+                    4.0
+                } else {
+                    3.0
+                }
+            }
             BackgroundMode::Glass => 3.0,
             BackgroundMode::Solid => 2.0,
         };
@@ -368,45 +400,66 @@ impl SettingsUi {
             1, left, right, cy, row_h, d, a,
         );
         cy += row_h;
-        let acrylic_ok = crate::window::acrylic_supported();
-        let bg_disabled: &[usize] = if acrylic_ok { &[] } else { &[0] };
-        if show_glass || s.background == BackgroundMode::Glass {
-            let bg_selected = match s.background {
-                BackgroundMode::Acrylic if acrylic_ok => 0,
-                BackgroundMode::Acrylic => 1,
+        if !acrylic_ok {
+            // 系统没有可用的亚克力：直接展示实际使用的 [毛玻璃, 纯色]。
+            let bg_selected = if view_bg == BackgroundMode::Solid { 1 } else { 0 };
+            self.row_segment(
+                r,
+                t("背景", "Background"),
+                &[t("毛玻璃", "Glass"), t("纯色", "Solid")],
+                bg_selected,
+                14,
+                left,
+                right,
+                cy,
+                row_h,
+                d,
+                a,
+            );
+        } else if show_glass || view_bg == BackgroundMode::Glass {
+            let bg_selected = match view_bg {
+                BackgroundMode::Acrylic => 0,
                 BackgroundMode::Glass => 1,
                 BackgroundMode::Solid => 2,
             };
-            self.row_segment_disabled(
-                r, t("背景", "Background"),
+            self.row_segment(
+                r,
+                t("背景", "Background"),
                 &[
                     t("亚克力", "Acrylic"),
                     t("毛玻璃", "Glass"),
                     t("纯色", "Solid"),
                 ],
                 bg_selected,
-                9, left, right, cy, row_h, d, a,
-                bg_disabled,
+                9,
+                left,
+                right,
+                cy,
+                row_h,
+                d,
+                a,
             );
         } else {
-            let bg_selected = if s.background == BackgroundMode::Solid {
-                1
-            } else {
-                0
-            };
-            self.row_segment_disabled(
-                r, t("背景", "Background"),
+            let bg_selected = if view_bg == BackgroundMode::Solid { 1 } else { 0 };
+            self.row_segment(
+                r,
+                t("背景", "Background"),
                 &[t("亚克力", "Acrylic"), t("纯色", "Solid")],
                 bg_selected,
-                10, left, right, cy, row_h, d, a,
-                bg_disabled,
+                10,
+                left,
+                right,
+                cy,
+                row_h,
+                d,
+                a,
             );
         }
         cy += row_h;
         {
             self.row_color(r, s, left, right, cy, row_h, d, a);
             cy += row_h;
-            let opacity = match s.background {
+            let opacity = match view_bg {
                 BackgroundMode::Acrylic => s.acrylic_opacity,
                 BackgroundMode::Glass => s.glass_opacity,
                 BackgroundMode::Solid => s.solid_opacity,
@@ -424,7 +477,7 @@ impl SettingsUi {
                 a,
             );
             cy += row_h;
-            if s.background == BackgroundMode::Acrylic {
+            if view_bg == BackgroundMode::Acrylic {
                 self.row_slider(
                     r,
                     t("噪点", "Noise"),
@@ -438,20 +491,22 @@ impl SettingsUi {
                     a,
                 );
                 cy += row_h;
-                self.row_slider(
-                    r,
-                    t("模糊", "Blur"),
-                    s.acrylic_blur,
-                    25,
-                    left,
-                    right,
-                    cy,
-                    row_h,
-                    d,
-                    a,
-                );
-                cy += row_h;
-            } else if s.background == BackgroundMode::Glass {
+                if acrylic_live_blur {
+                    self.row_slider(
+                        r,
+                        t("模糊", "Blur"),
+                        s.acrylic_blur,
+                        25,
+                        left,
+                        right,
+                        cy,
+                        row_h,
+                        d,
+                        a,
+                    );
+                    cy += row_h;
+                }
+            } else if view_bg == BackgroundMode::Glass {
                 self.row_slider(
                     r,
                     t("模糊", "Blur"),
@@ -1014,7 +1069,7 @@ impl SettingsUi {
         let sw = 22.0 * d;
         let custom_w = 60.0 * d;
         let mut x = right - (preset_count * (sw + gap) + custom_w + gap);
-        let current = bg_color(s);
+        let current = self.bg_color(s);
         for opt in 0..6usize {
             let color = solid_for_opt(opt);
             let selected = current == color;
@@ -1249,6 +1304,37 @@ impl SettingsUi {
         .ok();
     }
 
+    fn bg_color(&self, s: &Settings) -> SolidColor {
+        match self.view_bg {
+            BackgroundMode::Acrylic => s.acrylic_color,
+            BackgroundMode::Glass => s.glass_color,
+            BackgroundMode::Solid => s.solid_color,
+        }
+    }
+
+    fn set_bg_color(&self, s: &mut Settings, color: SolidColor) {
+        match self.view_bg {
+            BackgroundMode::Acrylic => s.acrylic_color = color,
+            BackgroundMode::Glass => s.glass_color = color,
+            BackgroundMode::Solid => s.solid_color = color,
+        }
+    }
+
+    fn set_slider_value(&self, s: &mut Settings, slot: usize, value: f32) {
+        let v = value.clamp(0.0, 1.0);
+        match slot {
+            23 => match self.view_bg {
+                BackgroundMode::Acrylic => s.acrylic_opacity = v,
+                BackgroundMode::Glass => s.glass_opacity = v,
+                BackgroundMode::Solid => s.solid_opacity = v,
+            },
+            24 => s.acrylic_noise = v,
+            25 => s.acrylic_blur = v,
+            26 => s.glass_blur = v,
+            _ => {}
+        }
+    }
+
     fn hover_rect(&self, rect: D2D_RECT_F) -> bool {
         self.mouse
             .map(|(x, y)| contains(rect, x, y))
@@ -1263,7 +1349,7 @@ impl SettingsUi {
         if let Some(slot) = self.slider_drag {
             if let Some((_, track)) = self.slider_tracks.iter().find(|(s, _)| *s == slot) {
                 let value = ((x - track.left) / (track.right - track.left).max(1.0)).clamp(0.0, 1.0);
-                set_slider_value(s, slot, value);
+                self.set_slider_value(s, slot, value);
                 self.dirty = true;
             }
             return true;
@@ -1285,7 +1371,7 @@ impl SettingsUi {
                 }
             }
             let (r, g, b) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
-            set_bg_color(s, SolidColor::Custom(r, g, b));
+            self.set_bg_color(s, SolidColor::Custom(r, g, b));
             self.dirty = true;
             return true;
         }
@@ -1336,7 +1422,7 @@ impl SettingsUi {
             return false;
         }
         if let Some(prev) = self.color_prev.take() {
-            set_bg_color(s, prev);
+            self.set_bg_color(s, prev);
         }
         self.color_open = false;
         self.color_drag = None;
@@ -1369,7 +1455,7 @@ impl SettingsUi {
                 self.picker_v =
                     (1.0 - (y - self.sv_rect.top) / (self.sv_rect.bottom - self.sv_rect.top).max(1.0)).clamp(0.0, 1.0);
                 let (r, g, b) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
-                set_bg_color(s, SolidColor::Custom(r, g, b));
+                self.set_bg_color(s, SolidColor::Custom(r, g, b));
                 self.dirty = true;
                 return Action::Changed;
             }
@@ -1378,7 +1464,7 @@ impl SettingsUi {
                 self.picker_h =
                     ((y - self.hue_rect.top) / (self.hue_rect.bottom - self.hue_rect.top).max(1.0)).clamp(0.0, 1.0);
                 let (r, g, b) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
-                set_bg_color(s, SolidColor::Custom(r, g, b));
+                self.set_bg_color(s, SolidColor::Custom(r, g, b));
                 self.dirty = true;
                 return Action::Changed;
             }
@@ -1427,8 +1513,18 @@ impl SettingsUi {
         };
         match self.items[i].kind {
             Kind::Segment { slot, opt } => {
-                set_segment(s, slot, opt);
-                if slot == 9 || slot == 10 {
+                if slot == 14 {
+                    // [毛玻璃, 纯色]：没有亚克力可选时保留 acrylic 语义，
+                    // 以后升级到支持亚克力的系统能自动恢复。
+                    if opt == 1 {
+                        s.background = BackgroundMode::Solid;
+                    } else if s.background == BackgroundMode::Solid {
+                        s.background = BackgroundMode::Acrylic;
+                    }
+                } else {
+                    set_segment(s, slot, opt);
+                }
+                if slot == 9 || slot == 10 || slot == 14 {
                     self.color_open = false;
                 }
                 self.dirty = true;
@@ -1437,7 +1533,7 @@ impl SettingsUi {
             Kind::Slider { slot } => {
                 if let Some((_, track)) = self.slider_tracks.iter().find(|(s, _)| *s == slot) {
                     let value = ((x - track.left) / (track.right - track.left).max(1.0)).clamp(0.0, 1.0);
-                    set_slider_value(s, slot, value);
+                    self.set_slider_value(s, slot, value);
                     self.slider_drag = Some(slot);
                     self.dirty = true;
                 }
@@ -1445,7 +1541,7 @@ impl SettingsUi {
             }
             Kind::ColorPreset { opt } => {
                 if opt == 6 {
-                    let current = bg_color(s);
+                    let current = self.bg_color(s);
                     let (r, g, b) = match current {
                         SolidColor::Custom(r, g, b) => (r, g, b),
                         other => other.rgb(),
@@ -1458,10 +1554,10 @@ impl SettingsUi {
                         self.color_prev = Some(current);
                     }
                     self.color_open = true;
-                    set_bg_color(s, SolidColor::Custom(r, g, b));
+                    self.set_bg_color(s, SolidColor::Custom(r, g, b));
                     crate::log::line(&format!("color modal open rgb={r},{g},{b}"));
                 } else {
-                    set_bg_color(s, solid_for_opt(opt));
+                    self.set_bg_color(s, solid_for_opt(opt));
                     self.color_open = false;
                 }
                 self.dirty = true;
@@ -1581,37 +1677,6 @@ fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
         ((r - g) / d + 4.0) / 6.0
     };
     (h, if max <= 0.0001 { 0.0 } else { d / max }, max)
-}
-
-fn bg_color(s: &Settings) -> SolidColor {
-    match s.background {
-        BackgroundMode::Acrylic => s.acrylic_color,
-        BackgroundMode::Glass => s.glass_color,
-        BackgroundMode::Solid => s.solid_color,
-    }
-}
-
-fn set_bg_color(s: &mut Settings, color: SolidColor) {
-    match s.background {
-        BackgroundMode::Acrylic => s.acrylic_color = color,
-        BackgroundMode::Glass => s.glass_color = color,
-        BackgroundMode::Solid => s.solid_color = color,
-    }
-}
-
-fn set_slider_value(s: &mut Settings, slot: usize, value: f32) {
-    let v = value.clamp(0.0, 1.0);
-    match slot {
-        23 => match s.background {
-            BackgroundMode::Acrylic => s.acrylic_opacity = v,
-            BackgroundMode::Glass => s.glass_opacity = v,
-            BackgroundMode::Solid => s.solid_opacity = v,
-        },
-        24 => s.acrylic_noise = v,
-        25 => s.acrylic_blur = v,
-        26 => s.glass_blur = v,
-        _ => {}
-    }
 }
 
 fn contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {

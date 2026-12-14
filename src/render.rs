@@ -181,8 +181,9 @@ impl Renderer {
             crate::log::line("swapchain ok");
 
             // Win11 22H2+ 默认走 WUC 实时 backdrop；可用 MICASA_WUC=0 强制回退旧 DWM 路径做对比。
+            // Win10 的经典 WCA 亚克力不经过 WUC presenter。
             let wuc_enabled = allow_wuc
-                && crate::window::acrylic_supported()
+                && crate::window::wuc_supported()
                 && std::env::var("MICASA_WUC").map(|v| v != "0").unwrap_or(true);
             let wuc = if wuc_enabled {
                 match crate::wuc::WucPresenter::new(hwnd, &swap, width, height) {
