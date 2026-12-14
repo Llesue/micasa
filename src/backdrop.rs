@@ -23,7 +23,7 @@ pub struct Snapshot {
 }
 
 /// 用当前图像的已解码像素生成低分辨率模糊底图（图片模糊背景）。
-/// `blur` 0..1：0 不额外模糊，1 为两次半径 12 的盒式模糊；固定压暗避免抢主图。
+/// `blur` 0..1：映射到旧的 15%..100% 强度（两次盒式模糊，半径 2..12）；固定压暗避免抢主图。
 pub fn image_blur_snapshot(pixels: &[u8], w: u32, h: u32, blur: f32) -> Option<Snapshot> {
     if w == 0 || h == 0 || pixels.len() < (w as usize * h as usize * 4) {
         return None;
@@ -67,7 +67,9 @@ pub fn image_blur_snapshot(pixels: &[u8], w: u32, h: u32, blur: f32) -> Option<S
             buf[o + 3] = 255;
         }
     }
-    let radius = (blur.clamp(0.0, 1.0) * 12.0).round() as i32;
+    // 滑块最低档（0%）对应旧的 15% 模糊强度，最高档保持旧 100%。
+    let effective = 0.15 + 0.85 * blur.clamp(0.0, 1.0);
+    let radius = (effective * 12.0).round() as i32;
     if radius > 0 {
         box_blur(&mut buf, bw as usize, bh as usize, radius);
         box_blur(&mut buf, bw as usize, bh as usize, radius);
