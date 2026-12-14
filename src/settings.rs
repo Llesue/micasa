@@ -174,8 +174,11 @@ pub struct Settings {
     pub background: BackgroundMode,
     pub acrylic_color: SolidColor,
     pub acrylic_opacity: f32,
+    pub acrylic_noise: f32,
+    pub acrylic_blur: f32,
     pub glass_color: SolidColor,
     pub glass_opacity: f32,
+    pub glass_blur: f32,
     pub solid_color: SolidColor,
     pub solid_opacity: f32,
     pub cache_auto: bool,
@@ -203,8 +206,11 @@ impl Default for Settings {
             background: BackgroundMode::Acrylic,
             acrylic_color: SolidColor::Black,
             acrylic_opacity: 0.8,
+            acrylic_noise: 0.5,
+            acrylic_blur: 0.5,
             glass_color: SolidColor::Black,
             glass_opacity: 0.8,
+            glass_blur: 0.5,
             solid_color: SolidColor::Black,
             solid_opacity: 0.8,
             cache_auto: true,
@@ -399,6 +405,12 @@ impl Settings {
                 "acrylic_opacity" => {
                     s.acrylic_opacity = value.parse::<f32>().unwrap_or(0.8).clamp(0.0, 1.0);
                 }
+                "acrylic_noise" => {
+                    s.acrylic_noise = value.parse::<f32>().unwrap_or(0.5).clamp(0.0, 1.0);
+                }
+                "acrylic_blur" => {
+                    s.acrylic_blur = value.parse::<f32>().unwrap_or(0.5).clamp(0.0, 1.0);
+                }
                 "glass_color" => {
                     if let Some(c) = SolidColor::parse(value) {
                         s.glass_color = c;
@@ -406,6 +418,9 @@ impl Settings {
                 }
                 "glass_opacity" => {
                     s.glass_opacity = value.parse::<f32>().unwrap_or(0.8).clamp(0.0, 1.0);
+                }
+                "glass_blur" => {
+                    s.glass_blur = value.parse::<f32>().unwrap_or(0.5).clamp(0.0, 1.0);
                 }
                 "solid_color" => {
                     if let Some(c) = SolidColor::parse(value) {
@@ -510,6 +525,11 @@ impl Settings {
             crate::log::line("settings migrate: background v15");
             migrated = true;
         }
+        if version < 16 {
+            // v16：亚克力噪点/模糊强度、毛玻璃模糊强度；新配置默认 50%。
+            crate::log::line("settings migrate: background v16");
+            migrated = true;
+        }
         if window_saved
             && window.right > window.left + 100
             && window.bottom > window.top + 80
@@ -529,7 +549,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=15\n");
+        let mut out = String::from("# micasa settings\nversion=16\n");
         out.push_str(&format!("lang={}\n", match self.lang {
             crate::i18n::Lang::Zh => "zh",
             crate::i18n::Lang::En => "en",
@@ -599,8 +619,11 @@ impl Settings {
         }));
         out.push_str(&format!("acrylic_color={}\n", self.acrylic_color.save_str()));
         out.push_str(&format!("acrylic_opacity={:.4}\n", self.acrylic_opacity));
+        out.push_str(&format!("acrylic_noise={:.4}\n", self.acrylic_noise));
+        out.push_str(&format!("acrylic_blur={:.4}\n", self.acrylic_blur));
         out.push_str(&format!("glass_color={}\n", self.glass_color.save_str()));
         out.push_str(&format!("glass_opacity={:.4}\n", self.glass_opacity));
+        out.push_str(&format!("glass_blur={:.4}\n", self.glass_blur));
         out.push_str(&format!("solid_color={}\n", self.solid_color.save_str()));
         out.push_str(&format!("solid_opacity={:.4}\n", self.solid_opacity));
         out.push_str(&format!("cache_auto={}\n", if self.cache_auto { 1 } else { 0 }));

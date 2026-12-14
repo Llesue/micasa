@@ -116,13 +116,36 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
     }
 }
 
+fn make_effect_brush(
+    compositor: &Compositor,
+    backdrop: &CompositionBackdropBrush,
+    std_dev: f32,
+) -> Result<CompositionEffectBrush> {
+    let source_param = CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?;
+    let source: IGraphicsEffectSource = source_param.cast()?;
+    let effect = GaussianBlurEffect {
+        source: SendSource(source),
+        std_dev,
+    };
+    let graphic: IGraphicsEffect = effect.into();
+    let factory = compositor.CreateEffectFactory(&graphic)?;
+    if let Ok(status) = factory.LoadStatus() {
+        crate::log::line(&format!("wuc effect factory status={:?}", status));
+    }
+    let brush = factory.CreateBrush()?;
+    let bbrush: CompositionBrush = backdrop.cast()?;
+    brush.SetSourceParameter(&HSTRING::from("backdrop"), &bbrush)?;
+    Ok(brush)
+}
+
 pub struct WucPresenter {
     _target: DesktopWindowTarget,
     _root: ContainerVisual,
     backdrop: SpriteVisual,
     _content: SpriteVisual,
     _backdrop_brush: CompositionBackdropBrush,
-    _effect_brush: CompositionEffectBrush,
+    effect_brush: CompositionEffectBrush,
+    blur: f32,
     _surface_brush: CompositionSurfaceBrush,
     _surface: ICompositionSurface,
     _compositor: Compositor,
@@ -149,24 +172,10 @@ impl WucPresenter {
         crate::log::line("wuc target ok");
 
         let backdrop_brush = wlog!(compositor.CreateBackdropBrush(), "CreateBackdropBrush");
-        let source_param = wlog!(
-            CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop")),
-            "EffectSourceParameter"
+        let effect_brush = wlog!(
+            make_effect_brush(&compositor, &backdrop_brush, 24.0),
+            "make_effect_brush"
         );
-        let source: IGraphicsEffectSource =
-            wlog!(source_param.cast(), "cast IGraphicsEffectSource");
-        let effect = GaussianBlurEffect {
-            source: SendSource(source),
-            std_dev: 24.0,
-        };
-        let graphic: IGraphicsEffect = effect.into();
-        let factory = wlog!(compositor.CreateEffectFactory(&graphic), "CreateEffectFactory");
-        if let Ok(status) = factory.LoadStatus() {
-            crate::log::line(&format!("wuc effect factory status={:?}", status));
-        }
-        let effect_brush = factory.CreateBrush()?;
-        let bbrush: CompositionBrush = backdrop_brush.cast()?;
-        effect_brush.SetSourceParameter(&HSTRING::from("backdrop"), &bbrush)?;
         let effect_brush_base: CompositionBrush = effect_brush.cast()?;
         crate::log::line("wuc effect ok");
 
@@ -203,7 +212,8 @@ impl WucPresenter {
             backdrop,
             _content: content,
             _backdrop_brush: backdrop_brush,
-            _effect_brush: effect_brush,
+            effect_brush,
+            blur: 24.0,
             _surface_brush: surface_brush,
             _surface: surface,
             _compositor: compositor,
@@ -227,6 +237,33 @@ impl WucPresenter {
     pub fn set_backdrop_enabled(&self, enabled: bool) {
         if let Ok(v) = self.backdrop.cast::<Visual>() {
             let _ = v.SetIsVisible(enabled);
+        }
+    }
+
+    pub fn set_blur(&mut self, std_dev: f32) {
+        let std_dev = std_dev.clamp(0.01, 64.0);
+        if (self.blur - std_dev).abs() < 0.05 {
+            return;
+        }
+        match make_effect_brush(&self._compositor, &self._backdrop_brush, std_dev) {
+            Ok(brush) => {
+                let base: CompositionBrush = match brush.cast() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        crate::log::line(&format!("wuc blur cast FAIL {e}"));
+                        return;
+                    }
+                };
+                if let Err(e) = self.backdrop.SetBrush(&base) {
+                    crate::log::line(&format!("wuc blur set FAIL {e}"));
+                    return;
+                }
+                self.effect_brush = brush;
+                self.blur = std_dev;
+            }
+            Err(e) => {
+                crate::log::line(&format!("wuc blur FAIL {e}"));
+            }
         }
     }
 }

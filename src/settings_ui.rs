@@ -234,7 +234,11 @@ impl SettingsUi {
         let header_h = 54.0 * d;
         let footer_h = 58.0 * d;
         let formats_rows = FORMAT_GROUPS.len().div_ceil(3) as f32;
-        let bg_rows = 2.0;
+        let bg_rows = match s.background {
+            BackgroundMode::Acrylic => 4.0,
+            BackgroundMode::Glass => 3.0,
+            BackgroundMode::Solid => 2.0,
+        };
         let content_h = 10.0 * d
             + sec_h
             + (3.0 + bg_rows) * row_h
@@ -383,6 +387,48 @@ impl SettingsUi {
                 a,
             );
             cy += row_h;
+            if s.background == BackgroundMode::Acrylic {
+                self.row_slider(
+                    r,
+                    t("噪点", "Noise"),
+                    s.acrylic_noise,
+                    24,
+                    left,
+                    right,
+                    cy,
+                    row_h,
+                    d,
+                    a,
+                );
+                cy += row_h;
+                self.row_slider(
+                    r,
+                    t("模糊", "Blur"),
+                    s.acrylic_blur,
+                    25,
+                    left,
+                    right,
+                    cy,
+                    row_h,
+                    d,
+                    a,
+                );
+                cy += row_h;
+            } else if s.background == BackgroundMode::Glass {
+                self.row_slider(
+                    r,
+                    t("模糊", "Blur"),
+                    s.glass_blur,
+                    26,
+                    left,
+                    right,
+                    cy,
+                    row_h,
+                    d,
+                    a,
+                );
+                cy += row_h;
+            }
         }
         cy += gap;
 
@@ -1503,12 +1549,16 @@ fn set_bg_color(s: &mut Settings, color: SolidColor) {
 
 fn set_slider_value(s: &mut Settings, slot: usize, value: f32) {
     let v = value.clamp(0.0, 1.0);
-    if slot == 23 {
-        match s.background {
+    match slot {
+        23 => match s.background {
             BackgroundMode::Acrylic => s.acrylic_opacity = v,
             BackgroundMode::Glass => s.glass_opacity = v,
             BackgroundMode::Solid => s.solid_opacity = v,
-        }
+        },
+        24 => s.acrylic_noise = v,
+        25 => s.acrylic_blur = v,
+        26 => s.glass_blur = v,
+        _ => {}
     }
 }
 

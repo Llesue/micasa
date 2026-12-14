@@ -260,6 +260,12 @@ impl Renderer {
         }
     }
 
+    pub fn set_wuc_blur(&mut self, std_dev: f32) {
+        if let Presenter::Wuc(p) = &mut self.presenter {
+            p.set_blur(std_dev);
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         if width == 0 || height == 0 || (width == self.width && height == self.height) {
             return Ok(());

@@ -460,6 +460,8 @@ struct App {
     system_bg: bool,
     acrylic_look: crate::window::AcrylicLook,
     next_theme_check: Instant,
+    applied_background: BackgroundMode,
+    applied_glass_blur: f32,
     prev: Option<Loaded>,
     transition: f32,
     transition_dur: f32,
@@ -633,6 +635,8 @@ pub fn run(path: PathBuf) -> Result<()> {
     let (folder, index, needs_scan) = initial_folder(&path, &settings);
     let ui_path = path.clone();
     let start_in_window_env = env_window && settings.start_fullscreen;
+    let init_background = settings.background;
+    let init_glass_blur = settings.glass_blur;
 
     let app = App {
         hwnd,
@@ -711,6 +715,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         system_bg: false,
         acrylic_look: crate::window::acrylic_look(),
         next_theme_check: Instant::now() + Duration::from_secs(2),
+        applied_background: init_background,
+        applied_glass_blur: init_glass_blur,
         prev: None,
         transition: 1.0,
         transition_dur: 0.18,
@@ -822,12 +828,14 @@ pub fn run(path: PathBuf) -> Result<()> {
             app.system_bg = system_bg;
             let show_wuc = background == BackgroundMode::Acrylic && !app.acrylic_look.use_fallback;
             app.renderer.set_wuc_backdrop(show_wuc);
+            let std_dev = (app.settings.acrylic_blur.clamp(0.0, 1.0) * 48.0).max(0.01);
+            app.renderer.set_wuc_blur(std_dev);
             app.dpi = crate::window::dpi(hwnd);
             let (cw, ch) = app.client();
             log::line(&format!("startup client {cw}x{ch} dpi={}", app.dpi));
             // 窗口还没显示，此时抓屏不会抓到自己。
             let rc = crate::window::client_rect_screen(hwnd);
-            let snap = crate::backdrop::capture(rc);
+            let snap = crate::backdrop::capture(rc, app.settings.glass_blur);
             if let Some(snap) = snap {
                 if let Ok(bmp) = app.renderer.upload(snap.width, snap.height, &snap.pixels) {
                     app.glass_bg = Some(bmp);
@@ -1012,7 +1020,7 @@ impl App {
     }
 
     fn refresh_glass_bg(&mut self) -> bool {
-        let Some(snap) = crate::window::capture_without_self(self.hwnd) else {
+        let Some(snap) = crate::window::capture_without_self(self.hwnd, self.settings.glass_blur) else {
             log::line("glass refresh: capture failed");
             return false;
         };
@@ -2702,8 +2710,9 @@ impl App {
                 self.renderer
                     .fill(rect(0.0, 0.0, fw, fh), Color::rgba(r, g, b, a));
             }
-            if look.noise_alpha > 0.001 {
-                self.renderer.fill_noise(rect(0.0, 0.0, fw, fh), look.noise_alpha);
+            let noise = self.settings.acrylic_noise.clamp(0.0, 1.0) * 0.12;
+            if noise > 0.001 {
+                self.renderer.fill_noise(rect(0.0, 0.0, fw, fh), noise);
             }
             return;
         }
@@ -3685,15 +3694,27 @@ impl App {
             wuc_active,
         );
         self.sync_wuc_backdrop();
+        if self.renderer.wuc_active() {
+            let std_dev = (self.settings.acrylic_blur.clamp(0.0, 1.0) * 48.0).max(0.01);
+            self.renderer.set_wuc_blur(std_dev);
+        }
+        let mode_changed = self.applied_background != self.settings.background;
+        let blur_changed =
+            (self.settings.glass_blur - self.applied_glass_blur).abs() > 0.0005;
         if self.background_is_glass() {
-            // 切入毛玻璃时立即抓一张当前窗口背后的桌面，避免拿旧位置的快照。
-            if self.refresh_glass_bg() {
-                log::line("glass bg refreshed by settings");
+            if mode_changed || self.glass_bg.is_none() {
+                // 切入毛玻璃时立即抓一张当前窗口背后的桌面，避免拿旧位置的快照。
+                if self.refresh_glass_bg() {
+                    log::line("glass bg refreshed by settings");
+                }
+                self.glass_fade = 0.0;
+                self.glass_fade_start = None;
+                self.glass_drop_pending = false;
+                self.glass_refresh_at = None;
+            } else if blur_changed && self.glass_refresh_at.is_none() {
+                // 拖动模糊滑块时 35ms 合并刷新，避免每次鼠标移动都抓屏卡住。
+                self.glass_refresh_at = Some(Instant::now() + Duration::from_millis(35));
             }
-            self.glass_fade = 0.0;
-            self.glass_fade_start = None;
-            self.glass_drop_pending = false;
-            self.glass_refresh_at = None;
         } else {
             self.glass_dragging = false;
             self.glass_drop_pending = false;
@@ -3701,6 +3722,8 @@ impl App {
             self.glass_fade_start = None;
             self.glass_refresh_after_cover = false;
         }
+        self.applied_background = self.settings.background;
+        self.applied_glass_blur = self.settings.glass_blur;
         self.image_anim = self.settings.image_anim.enabled(self.animations);
         if self.settings.nav_bar {
             self.film.center_pending = true;

@@ -16,7 +16,8 @@ pub struct Snapshot {
 }
 
 /// 抓取指定屏幕区域，返回降采样 + 模糊后的 BGRA 图像。
-pub fn capture(rect: RECT) -> Option<Snapshot> {
+/// `blur` 为 0..1：0 不模糊（保留 8px 像素块），0.5 为两次半径 3 盒式模糊，1 为两次半径 6。
+pub fn capture(rect: RECT, blur: f32) -> Option<Snapshot> {
     let width = (rect.right - rect.left).max(1);
     let height = (rect.bottom - rect.top).max(1);
 
@@ -52,7 +53,8 @@ pub fn capture(rect: RECT) -> Option<Snapshot> {
         // DIB 的内存在 DeleteObject 之前一直有效，必须先拷贝/处理再释放
         let reduced = if ok && !bits.is_null() {
             let src = std::slice::from_raw_parts(bits as *const u8, (width * height * 4) as usize);
-            Some(downscale(src, width as usize, height as usize, 8))
+            let radius = (blur.clamp(0.0, 1.0) * 6.0).round() as i32;
+            Some(downscale(src, width as usize, height as usize, 8, radius))
         } else {
             None
         };
@@ -66,7 +68,7 @@ pub fn capture(rect: RECT) -> Option<Snapshot> {
     }
 }
 
-fn downscale(src: &[u8], w: usize, h: usize, factor: usize) -> Snapshot {
+fn downscale(src: &[u8], w: usize, h: usize, factor: usize, radius: i32) -> Snapshot {
     let ow = (w / factor).max(1);
     let oh = (h / factor).max(1);
     let mut out = vec![0u8; ow * oh * 4];
@@ -103,8 +105,10 @@ fn downscale(src: &[u8], w: usize, h: usize, factor: usize) -> Snapshot {
         }
     }
 
-    box_blur(&mut out, ow, oh, 3);
-    box_blur(&mut out, ow, oh, 3);
+    if radius > 0 {
+        box_blur(&mut out, ow, oh, radius);
+        box_blur(&mut out, ow, oh, radius);
+    }
 
     Snapshot { width: ow as u32, height: oh as u32, pixels: out }
 }

@@ -422,7 +422,6 @@ pub fn acrylic_supported() -> bool {
 #[derive(Clone, Copy, PartialEq)]
 pub struct AcrylicLook {
     pub light: bool,
-    pub noise_alpha: f32,
     pub use_fallback: bool,
 }
 
@@ -474,7 +473,6 @@ pub fn acrylic_look() -> AcrylicLook {
     let use_fallback = transparency_off || high_contrast || battery_saver;
     AcrylicLook {
         light,
-        noise_alpha: if light { 0.05 } else { 0.07 },
         use_fallback,
     }
 }
@@ -540,7 +538,7 @@ pub fn client_rect_screen(hwnd: HWND) -> RECT {
 
 /// 抓当前窗口背后的桌面：临时把窗口排除在捕获之外，抓完立刻恢复。
 /// WDA_EXCLUDEFROMCAPTURE 需要 Win10 2004+；不支持时返回 None，不抓自己。
-pub fn capture_without_self(hwnd: HWND) -> Option<crate::backdrop::Snapshot> {
+pub fn capture_without_self(hwnd: HWND, blur: f32) -> Option<crate::backdrop::Snapshot> {
     unsafe {
         if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {
             crate::log::line("capture_without_self: WDA unavailable");
@@ -551,7 +549,7 @@ pub fn capture_without_self(hwnd: HWND) -> Option<crate::backdrop::Snapshot> {
     flush_composition();
     flush_composition();
     let rect = client_rect_screen(hwnd);
-    let snap = crate::backdrop::capture(rect);
+    let snap = crate::backdrop::capture(rect, blur);
     unsafe {
         let _ = SetWindowDisplayAffinity(hwnd, WINDOW_DISPLAY_AFFINITY(0));
     }
