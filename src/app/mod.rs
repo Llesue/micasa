@@ -411,6 +411,7 @@ struct App {
     glass_fade_to: f32,
     glass_fade_start: Option<Instant>,
     glass_dragging: bool,
+    glass_drop_pending: bool,
     glass_refresh_at: Option<Instant>,
     glass_refresh_after_cover: bool,
     in_toggle: bool,
@@ -662,6 +663,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         glass_fade_to: 0.0,
         glass_fade_start: None,
         glass_dragging: false,
+        glass_drop_pending: false,
         glass_refresh_at: None,
         glass_refresh_after_cover: false,
         in_toggle: false,
@@ -985,6 +987,9 @@ impl App {
             self.glass_fade = target;
             return;
         }
+        if (self.glass_fade_to - target).abs() < 0.001 && self.glass_fade_start.is_some() {
+            return;
+        }
         self.glass_fade_from = self.glass_fade;
         self.glass_fade_to = target;
         self.glass_fade_start = Some(Instant::now());
@@ -1035,9 +1040,17 @@ impl App {
             return;
         }
         self.glass_dragging = true;
+        self.glass_drop_pending = false;
         self.glass_refresh_at = None;
         self.glass_fade_to(1.0);
         log::line("glass drag start");
+    }
+
+    fn finish_glass_drop(&mut self) {
+        self.glass_drop_pending = false;
+        let ok = self.refresh_glass_bg();
+        log::line(&format!("glass drag end refresh={ok}"));
+        self.glass_fade_to(0.0);
     }
 
     fn end_window_drag(&mut self) {
@@ -1047,11 +1060,16 @@ impl App {
         self.glass_dragging = false;
         self.glass_refresh_at = None;
         if !self.background_is_glass() {
+            self.glass_drop_pending = false;
             return;
         }
-        let ok = self.refresh_glass_bg();
-        log::line(&format!("glass drag end refresh={ok}"));
-        self.glass_fade_to(0.0);
+        if self.glass_fade >= 0.999 && self.glass_fade_start.is_none() {
+            self.finish_glass_drop();
+        } else {
+            // 快速拖放时先完成变黑，再替换背景，避免新旧背景在半透明状态下硬切闪烁。
+            self.glass_drop_pending = true;
+            self.glass_fade_to(1.0);
+        }
     }
 
     fn set_active(&mut self, active: bool) {
@@ -1963,6 +1981,7 @@ impl App {
             self.glass_fade_from = 1.0;
             self.glass_fade_to = 1.0;
             self.glass_fade_start = None;
+            self.glass_drop_pending = false;
             self.glass_refresh_at = None;
             self.glass_refresh_after_cover = true;
         }
@@ -2672,25 +2691,16 @@ impl App {
         // 高对比度/省电模式/关闭透明效果时退回纯色。
         if self.renderer.wuc_active() {
             let look = self.acrylic_look;
+            let (r, g, b) = self.settings.acrylic_color.rgb();
             if look.use_fallback {
-                let (r, g, b) = look.fallback;
                 self.renderer
                     .fill(rect(0.0, 0.0, fw, fh), Color::rgb(r, g, b));
                 return;
             }
-            if look.luminosity_alpha > 0.001 {
-                let (r, g, b) = look.luminosity;
-                self.renderer.fill(
-                    rect(0.0, 0.0, fw, fh),
-                    Color::rgba(r, g, b, look.luminosity_alpha),
-                );
-            }
-            if look.tint_alpha > 0.001 {
-                let (r, g, b) = look.tint;
-                self.renderer.fill(
-                    rect(0.0, 0.0, fw, fh),
-                    Color::rgba(r, g, b, look.tint_alpha),
-                );
+            let a = self.settings.acrylic_opacity.clamp(0.0, 1.0);
+            if a > 0.001 {
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgba(r, g, b, a));
             }
             if look.noise_alpha > 0.001 {
                 self.renderer.fill_noise(rect(0.0, 0.0, fw, fh), look.noise_alpha);
@@ -3682,9 +3692,11 @@ impl App {
             }
             self.glass_fade = 0.0;
             self.glass_fade_start = None;
+            self.glass_drop_pending = false;
             self.glass_refresh_at = None;
         } else {
             self.glass_dragging = false;
+            self.glass_drop_pending = false;
             self.glass_refresh_at = None;
             self.glass_fade_start = None;
             self.glass_refresh_after_cover = false;
@@ -4470,6 +4482,12 @@ impl App {
             self.refresh_acrylic_look();
         }
         self.tick_glass_fade(now);
+        if self.glass_drop_pending
+            && self.glass_fade_start.is_none()
+            && self.glass_fade >= 0.999
+        {
+            self.finish_glass_drop();
+        }
         if self.glass_refresh_after_cover
             && self.cover_pending.is_none()
             && !self.in_toggle

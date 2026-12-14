@@ -172,6 +172,8 @@ pub struct Settings {
     pub window_memory: Option<WindowMemory>,
     pub open_zoom: OpenZoom,
     pub background: BackgroundMode,
+    pub acrylic_color: SolidColor,
+    pub acrylic_opacity: f32,
     pub glass_color: SolidColor,
     pub glass_opacity: f32,
     pub solid_color: SolidColor,
@@ -199,6 +201,8 @@ impl Default for Settings {
             window_memory: None,
             open_zoom: OpenZoom::Smart,
             background: BackgroundMode::Acrylic,
+            acrylic_color: SolidColor::Black,
+            acrylic_opacity: 0.8,
             glass_color: SolidColor::Black,
             glass_opacity: 0.8,
             solid_color: SolidColor::Black,
@@ -387,6 +391,14 @@ impl Settings {
                         _ => BackgroundMode::Acrylic,
                     };
                 }
+                "acrylic_color" => {
+                    if let Some(c) = SolidColor::parse(value) {
+                        s.acrylic_color = c;
+                    }
+                }
+                "acrylic_opacity" => {
+                    s.acrylic_opacity = value.parse::<f32>().unwrap_or(0.8).clamp(0.0, 1.0);
+                }
                 "glass_color" => {
                     if let Some(c) = SolidColor::parse(value) {
                         s.glass_color = c;
@@ -491,6 +503,13 @@ impl Settings {
             crate::log::line("settings migrate: background v14");
             migrated = true;
         }
+        if version < 15 {
+            // v15：亚克力也支持颜色/不透明度；旧配置统一用默认黑色 80%。
+            s.acrylic_color = SolidColor::Black;
+            s.acrylic_opacity = 0.8;
+            crate::log::line("settings migrate: background v15");
+            migrated = true;
+        }
         if window_saved
             && window.right > window.left + 100
             && window.bottom > window.top + 80
@@ -510,7 +529,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# micasa settings\nversion=14\n");
+        let mut out = String::from("# micasa settings\nversion=15\n");
         out.push_str(&format!("lang={}\n", match self.lang {
             crate::i18n::Lang::Zh => "zh",
             crate::i18n::Lang::En => "en",
@@ -578,6 +597,8 @@ impl Settings {
             BackgroundMode::Glass => "glass",
             BackgroundMode::Solid => "solid",
         }));
+        out.push_str(&format!("acrylic_color={}\n", self.acrylic_color.save_str()));
+        out.push_str(&format!("acrylic_opacity={:.4}\n", self.acrylic_opacity));
         out.push_str(&format!("glass_color={}\n", self.glass_color.save_str()));
         out.push_str(&format!("glass_opacity={:.4}\n", self.glass_opacity));
         out.push_str(&format!("solid_color={}\n", self.solid_color.save_str()));

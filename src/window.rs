@@ -422,12 +422,7 @@ pub fn acrylic_supported() -> bool {
 #[derive(Clone, Copy, PartialEq)]
 pub struct AcrylicLook {
     pub light: bool,
-    pub tint: (u8, u8, u8),
-    pub tint_alpha: f32,
-    pub luminosity: (u8, u8, u8),
-    pub luminosity_alpha: f32,
     pub noise_alpha: f32,
-    pub fallback: (u8, u8, u8),
     pub use_fallback: bool,
 }
 
@@ -477,28 +472,10 @@ pub fn acrylic_look() -> AcrylicLook {
         GetSystemPowerStatus(&mut status).is_ok() && status.SystemStatusFlag != 0
     };
     let use_fallback = transparency_off || high_contrast || battery_saver;
-    if light {
-        AcrylicLook {
-            light,
-            tint: (252, 252, 252),
-            tint_alpha: 0.45,
-            luminosity: (255, 255, 255),
-            luminosity_alpha: 0.45,
-            noise_alpha: 0.05,
-            fallback: (252, 252, 252),
-            use_fallback,
-        }
-    } else {
-        AcrylicLook {
-            light,
-            tint: (44, 44, 44),
-            tint_alpha: 0.45,
-            luminosity: (0, 0, 0),
-            luminosity_alpha: 0.45,
-            noise_alpha: 0.07,
-            fallback: (44, 44, 44),
-            use_fallback,
-        }
+    AcrylicLook {
+        light,
+        noise_alpha: if light { 0.05 } else { 0.07 },
+        use_fallback,
     }
 }
 

@@ -234,10 +234,7 @@ impl SettingsUi {
         let header_h = 54.0 * d;
         let footer_h = 58.0 * d;
         let formats_rows = FORMAT_GROUPS.len().div_ceil(3) as f32;
-        let bg_rows = match s.background {
-            BackgroundMode::Glass | BackgroundMode::Solid => 2.0,
-            BackgroundMode::Acrylic => 0.0,
-        };
+        let bg_rows = 2.0;
         let content_h = 10.0 * d
             + sec_h
             + (3.0 + bg_rows) * row_h
@@ -365,13 +362,13 @@ impl SettingsUi {
             bg_disabled,
         );
         cy += row_h;
-        if matches!(s.background, BackgroundMode::Glass | BackgroundMode::Solid) {
+        {
             self.row_color(r, s, left, right, cy, row_h, d, a);
             cy += row_h;
-            let opacity = if s.background == BackgroundMode::Glass {
-                s.glass_opacity
-            } else {
-                s.solid_opacity
+            let opacity = match s.background {
+                BackgroundMode::Acrylic => s.acrylic_opacity,
+                BackgroundMode::Glass => s.glass_opacity,
+                BackgroundMode::Solid => s.solid_opacity,
             };
             self.row_slider(
                 r,
@@ -1489,18 +1486,18 @@ fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
 }
 
 fn bg_color(s: &Settings) -> SolidColor {
-    if s.background == BackgroundMode::Glass {
-        s.glass_color
-    } else {
-        s.solid_color
+    match s.background {
+        BackgroundMode::Acrylic => s.acrylic_color,
+        BackgroundMode::Glass => s.glass_color,
+        BackgroundMode::Solid => s.solid_color,
     }
 }
 
 fn set_bg_color(s: &mut Settings, color: SolidColor) {
     match s.background {
+        BackgroundMode::Acrylic => s.acrylic_color = color,
         BackgroundMode::Glass => s.glass_color = color,
         BackgroundMode::Solid => s.solid_color = color,
-        BackgroundMode::Acrylic => {}
     }
 }
 
@@ -1508,9 +1505,9 @@ fn set_slider_value(s: &mut Settings, slot: usize, value: f32) {
     let v = value.clamp(0.0, 1.0);
     if slot == 23 {
         match s.background {
+            BackgroundMode::Acrylic => s.acrylic_opacity = v,
             BackgroundMode::Glass => s.glass_opacity = v,
             BackgroundMode::Solid => s.solid_opacity = v,
-            BackgroundMode::Acrylic => {}
         }
     }
 }
