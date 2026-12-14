@@ -1072,8 +1072,16 @@ impl SettingsUi {
         )
         .ok();
         self.slider_tracks.push((slot, track));
+        // 命中区覆盖圆点和整行高度：圆点直径 12 DIP，只按 6 DIP 的轨道判定
+        // 会让点在圆点上下半部或轨道附近时完全没反应。
+        let hit = rect(
+            track.left - 12.0 * d,
+            cy - 16.0 * d,
+            (track.right - track.left) + 24.0 * d,
+            32.0 * d,
+        );
         self.items.push(Item {
-            rect: track,
+            rect: hit,
             kind: Kind::Slider { slot },
         });
     }

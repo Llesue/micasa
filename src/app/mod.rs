@@ -5509,8 +5509,25 @@ impl App {
         y >= 0.0 && y < TITLE_H * d && x > 8.0 * d && x < cw - 8.0 * d
     }
 
+    /// 清理上一次按键遗留的瞬态。焦点切到新弹出的设置窗口时鼠标抬起会发给
+    /// 设置窗口，主窗口收不到 WM_LBUTTONUP，残留的 swallow/title_drag/capture
+    /// 会吞掉下一次点击。新的按下总是从干净状态开始。
+    fn reset_pointer_state(&mut self) {
+        let had_capture = self.title_drag.take().is_some() || self.drag.take().is_some();
+        if had_capture {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        self.pending_click = None;
+        self.pressed_button = None;
+        self.modal_click_swallow = false;
+        self.pending_native_move = None;
+    }
+
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
+        self.reset_pointer_state();
         if self.loupe_active && self.loupe_pinned && !self.pano_active {
             // Shift 还按着：连续点击重新钉到新位置；松开 Shift 后的下一次点击才收起。
             if self.loupe_shift_held {
@@ -6379,6 +6396,7 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 app.stop_nav_hold();
                 app.loupe_shift_held = false;
                 app.set_loupe_active(false);
+                app.reset_pointer_state();
             });
             None
         }
