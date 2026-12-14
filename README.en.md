@@ -79,7 +79,7 @@ Micasa is not trying to cover every professional format. It focuses on: **one ex
 - **Printing:** Ctrl+P or the print button in the capsule, single image/current page, system print dialog, A4/Letter/PDF, aspect-fit and centred.
 - **Circular magnifier:** hold `Shift` to show only the crosshair; click to pin it and show a 100% magnified view beside it. The circle marks the sampled area. Clicking again while Shift is held re-pins it; after releasing Shift, the next click or drag dismisses it. Fixed magnification; the wheel does not change it.
 - **Background modes:** Acrylic / Glass / Solid; Acrylic by default. Window and fullscreen share the same mode.
-  - **Acrylic:** on Windows 11 22H2+ uses a Windows.UI.Composition backdrop blur for live desktop blurring; it keeps blurring and updating live when unfocused instead of falling back to grey or black. Disabled on Windows 10, which falls back to Glass automatically.
+  - **Acrylic:** on Windows 11 22H2+ uses a Windows.UI.Composition backdrop blur for live desktop blurring, with system light/dark luminosity, tint and noise layers; it keeps blurring and updating live when unfocused instead of falling back to grey or black. Falls back to a solid colour under high contrast, battery saver, or when system transparency is disabled. Disabled on Windows 10, which falls back to Glass automatically.
   - **Glass:** fully self-drawn screenshot blur; dragging or resizing fades the background to black over 200 ms, and dropping captures the desktop behind the window and fades back in over 200 ms. Capture uses `WDA_EXCLUDEFROMCAPTURE` to exclude the window itself, so it neither captures itself nor flashes a hidden window. Supports a colour and colour-layer opacity; defaults to black at 80%.
   - **Solid:** black by default, with dark presets (black / charcoal / navy / forest / purple / brown) plus a custom HSV picker; opacity defaults to 80%, and translucency shows the desktop directly.
 
@@ -273,7 +273,7 @@ fit:  about 90–100 MB (base only, no full-image re-decode)
 ### Rendering details
 
 - Per-monitor DPI V2; multi-monitor fullscreen; window position/size/maximized state restored when leaving fullscreen. With “Remember window” enabled it also persists across launches.
-- Background: Acrylic (Win11 22H2+, live Windows.UI.Composition backdrop blur that stays active when unfocused) / Glass (screenshot downscaled to 1/8, box-blurred and stretched; drag fades to black then drop recaptures the desktop behind the window via `WDA_EXCLUDEFROMCAPTURE`; colour + colour-layer opacity default black 80%) / Solid (dark presets or custom + opacity default 80%).
+- Background: Acrylic (Win11 22H2+, live Windows.UI.Composition backdrop blur with system light/dark luminosity, tint and noise, active when unfocused, solid fallback under high contrast/battery saver/transparency off) / Glass (screenshot downscaled to 1/8, box-blurred and stretched; drag fades to black then drop recaptures the desktop behind the window via `WDA_EXCLUDEFROMCAPTURE`; colour + colour-layer opacity default black 80%) / Solid (dark presets or custom + opacity default 80%).
 - Transparent images: checkerboard drawn by a GPU bitmap brush.
 - Closing the window calls `TerminateProcess` directly to avoid hangs in D3D/DComp/DLL detach.
 

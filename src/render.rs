@@ -117,6 +117,7 @@ pub struct Renderer {
     height: u32,
     checker_light: Option<ID2D1BitmapBrush1>,
     checker_dark: Option<ID2D1BitmapBrush1>,
+    noise_brush: Option<ID2D1BitmapBrush1>,
     invert_effect: Option<ID2D1Effect>,
     pano: Option<PanoState>,
     layer: Option<ID2D1Layer>,
@@ -236,6 +237,7 @@ impl Renderer {
                 height,
                 checker_light: None,
                 checker_dark: None,
+                noise_brush: None,
                 invert_effect,
                 pano: None,
                 layer: None,
@@ -523,6 +525,49 @@ impl Renderer {
         unsafe {
             brush.SetOpacity(opacity);
             self.d2d.FillRectangle(&dst, &brush);
+        }
+    }
+
+    /// 亚克力表面的细颗粒噪点：一次性生成 96px 可平铺纹理，源屏幕坐标固定。
+    pub fn fill_noise(&mut self, dst: D2D_RECT_F, opacity: f32) {
+        if opacity <= 0.001 {
+            return;
+        }
+        if self.noise_brush.is_none() {
+            let n = 96usize;
+            let mut px = vec![0u8; n * n * 4];
+            let mut seed: u32 = 0x9E37_79B9;
+            for i in 0..n * n {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let a = (seed & 0xFF) as u8;
+                let v = if (seed & 0x100) != 0 { a } else { 0 };
+                let o = i * 4;
+                px[o] = v;
+                px[o + 1] = v;
+                px[o + 2] = v;
+                px[o + 3] = a;
+            }
+            if let Ok(bmp) = self.upload(n as u32, n as u32, &px) {
+                let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                    extendModeX: D2D1_EXTEND_MODE_WRAP,
+                    extendModeY: D2D1_EXTEND_MODE_WRAP,
+                    interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                };
+                if let Ok(brush) = unsafe {
+                    self.d2d
+                        .CreateBitmapBrush(&bmp.0, Some(&props), None)
+                } {
+                    self.noise_brush = Some(brush);
+                }
+            }
+        }
+        if let Some(brush) = self.noise_brush.clone() {
+            unsafe {
+                brush.SetOpacity(opacity);
+                self.d2d.FillRectangle(&dst, &brush);
+            }
         }
     }
 

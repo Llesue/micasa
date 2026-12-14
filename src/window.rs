@@ -24,6 +24,13 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+};
+use windows::Win32::UI::Accessibility::{
+    HIGHCONTRASTW, HCF_HIGHCONTRASTON,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -34,6 +41,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    SPI_GETHIGHCONTRAST,
     GetClientRect, GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW,
     SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, GetSystemMetrics,
     GetWindowPlacement, HICON, LoadImageW, SendMessageTimeoutW, SetWindowPos, SetWindowPlacement,
@@ -408,6 +416,90 @@ pub fn acrylic_supported() -> bool {
         let status = RtlGetVersion(&mut info);
         status == 0 && info.dwMajorVersion >= 10 && info.dwBuildNumber >= 22621
     })
+}
+
+/// 亚克力外观：跟随系统深浅色取染色/亮度层参数，以及高对比度/省电/关闭透明效果时的纯色兜底。
+#[derive(Clone, Copy, PartialEq)]
+pub struct AcrylicLook {
+    pub light: bool,
+    pub tint: (u8, u8, u8),
+    pub tint_alpha: f32,
+    pub luminosity: (u8, u8, u8),
+    pub luminosity_alpha: f32,
+    pub noise_alpha: f32,
+    pub fallback: (u8, u8, u8),
+    pub use_fallback: bool,
+}
+
+fn reg_dword(subkey: &str, value: &str) -> Option<u32> {
+    let sub: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let val: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut data = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(val.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if err.0 == 0 {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+pub fn acrylic_look() -> AcrylicLook {
+    const PERSONALIZE: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    let light = reg_dword(PERSONALIZE, "AppsUseLightTheme").map(|v| v != 0).unwrap_or(false);
+    let transparency_off = reg_dword(PERSONALIZE, "EnableTransparency") == Some(0);
+    let high_contrast = unsafe {
+        let mut hc = HIGHCONTRASTW {
+            cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+            ..Default::default()
+        };
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            std::mem::size_of::<HIGHCONTRASTW>() as u32,
+            Some(&mut hc as *mut HIGHCONTRASTW as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
+    };
+    let battery_saver = unsafe {
+        let mut status = SYSTEM_POWER_STATUS::default();
+        GetSystemPowerStatus(&mut status).is_ok() && status.SystemStatusFlag != 0
+    };
+    let use_fallback = transparency_off || high_contrast || battery_saver;
+    if light {
+        AcrylicLook {
+            light,
+            tint: (252, 252, 252),
+            tint_alpha: 0.45,
+            luminosity: (255, 255, 255),
+            luminosity_alpha: 0.45,
+            noise_alpha: 0.05,
+            fallback: (252, 252, 252),
+            use_fallback,
+        }
+    } else {
+        AcrylicLook {
+            light,
+            tint: (44, 44, 44),
+            tint_alpha: 0.45,
+            luminosity: (0, 0, 0),
+            luminosity_alpha: 0.45,
+            noise_alpha: 0.07,
+            fallback: (44, 44, 44),
+            use_fallback,
+        }
+    }
 }
 
 /// 应用窗口背景材质。返回 true 表示 DWM 亚克力材质正在生效。

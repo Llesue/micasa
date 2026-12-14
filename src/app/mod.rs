@@ -27,7 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT,
     WM_ACTIVATE, WM_CLOSE, WM_COPYDATA, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE,
     WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_TIMER,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE,
+    WM_TIMER,
 };
 
 use crate::decode::{CropRect, Decoder, Event, Frame, WM_FRAME_READY};
@@ -456,6 +457,8 @@ struct App {
     error: Option<String>,
     pressed_button: Option<u8>,
     system_bg: bool,
+    acrylic_look: crate::window::AcrylicLook,
+    next_theme_check: Instant,
     prev: Option<Loaded>,
     transition: f32,
     transition_dur: f32,
@@ -704,6 +707,8 @@ pub fn run(path: PathBuf) -> Result<()> {
         error: None,
         pressed_button: None,
         system_bg: false,
+        acrylic_look: crate::window::acrylic_look(),
+        next_theme_check: Instant::now() + Duration::from_secs(2),
         prev: None,
         transition: 1.0,
         transition_dur: 0.18,
@@ -813,8 +818,8 @@ pub fn run(path: PathBuf) -> Result<()> {
     APP.with(|slot| {
         if let Some(app) = slot.borrow_mut().as_mut() {
             app.system_bg = system_bg;
-            app.renderer
-                .set_wuc_backdrop(background == BackgroundMode::Acrylic);
+            let show_wuc = background == BackgroundMode::Acrylic && !app.acrylic_look.use_fallback;
+            app.renderer.set_wuc_backdrop(show_wuc);
             app.dpi = crate::window::dpi(hwnd);
             let (cw, ch) = app.client();
             log::line(&format!("startup client {cw}x{ch} dpi={}", app.dpi));
@@ -1064,6 +1069,25 @@ impl App {
             crate::window::flush_composition();
         }
         self.invalidate();
+    }
+
+    fn sync_wuc_backdrop(&mut self) {
+        let show = self.settings.background == BackgroundMode::Acrylic
+            && !self.acrylic_look.use_fallback;
+        self.renderer.set_wuc_backdrop(show);
+    }
+
+    fn refresh_acrylic_look(&mut self) {
+        let look = crate::window::acrylic_look();
+        if look != self.acrylic_look {
+            self.acrylic_look = look;
+            self.sync_wuc_backdrop();
+            log::line(&format!(
+                "acrylic look light={} fallback={}",
+                look.light, look.use_fallback
+            ));
+            self.invalidate();
+        }
     }
 
     fn toggle_panorama(&mut self) {
@@ -2644,8 +2668,33 @@ impl App {
             }
             BackgroundMode::Acrylic => {}
         }
-        // WUC 自绘实时模糊不受失焦影响，保持透明把背景交给底层 backdrop visual。
+        // WUC 自绘实时模糊不受失焦影响；上面按系统深浅色叠亮度层、染色层和噪点，
+        // 高对比度/省电模式/关闭透明效果时退回纯色。
         if self.renderer.wuc_active() {
+            let look = self.acrylic_look;
+            if look.use_fallback {
+                let (r, g, b) = look.fallback;
+                self.renderer
+                    .fill(rect(0.0, 0.0, fw, fh), Color::rgb(r, g, b));
+                return;
+            }
+            if look.luminosity_alpha > 0.001 {
+                let (r, g, b) = look.luminosity;
+                self.renderer.fill(
+                    rect(0.0, 0.0, fw, fh),
+                    Color::rgba(r, g, b, look.luminosity_alpha),
+                );
+            }
+            if look.tint_alpha > 0.001 {
+                let (r, g, b) = look.tint;
+                self.renderer.fill(
+                    rect(0.0, 0.0, fw, fh),
+                    Color::rgba(r, g, b, look.tint_alpha),
+                );
+            }
+            if look.noise_alpha > 0.001 {
+                self.renderer.fill_noise(rect(0.0, 0.0, fw, fh), look.noise_alpha);
+            }
             return;
         }
         // 亚克力失焦：DWM 会把实时材质换成灰色 fallback，用不透明深色盖住。
@@ -3625,8 +3674,7 @@ impl App {
             self.settings.background,
             wuc_active,
         );
-        self.renderer
-            .set_wuc_backdrop(self.settings.background == BackgroundMode::Acrylic);
+        self.sync_wuc_backdrop();
         if self.background_is_glass() {
             // 切入毛玻璃时立即抓一张当前窗口背后的桌面，避免拿旧位置的快照。
             if self.refresh_glass_bg() {
@@ -4417,6 +4465,10 @@ impl App {
         }
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
+        if now >= self.next_theme_check {
+            self.next_theme_check = now + Duration::from_secs(2);
+            self.refresh_acrylic_look();
+        }
         self.tick_glass_fade(now);
         if self.glass_refresh_after_cover
             && self.cover_pending.is_none()
@@ -5709,6 +5761,10 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) != 0;
             with_app(|app| app.set_active(active));
+            Some(LRESULT(0))
+        }
+        WM_SETTINGCHANGE => {
+            with_app(|app| app.refresh_acrylic_look());
             Some(LRESULT(0))
         }
         WM_TIMER if wparam.0 == TIMER_TICK => {
