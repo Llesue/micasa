@@ -128,6 +128,15 @@ pub struct Bitmap(pub windows::Win32::Graphics::Direct2D::ID2D1Bitmap1);
 
 impl Renderer {
     pub fn new(hwnd: HWND, width: u32, height: u32) -> Result<Self> {
+        Self::new_impl(hwnd, width, height, true)
+    }
+
+    /// 不启用 WUC 的轻量渲染器，用于独立的设置窗口（避免重复创建 DispatcherQueue / backdrop）。
+    pub fn new_legacy(hwnd: HWND, width: u32, height: u32) -> Result<Self> {
+        Self::new_impl(hwnd, width, height, false)
+    }
+
+    fn new_impl(hwnd: HWND, width: u32, height: u32, allow_wuc: bool) -> Result<Self> {
         unsafe {
             let mut device = None;
             let mut context = None;
@@ -172,7 +181,8 @@ impl Renderer {
             crate::log::line("swapchain ok");
 
             // Win11 22H2+ 默认走 WUC 实时 backdrop；可用 MICASA_WUC=0 强制回退旧 DWM 路径做对比。
-            let wuc_enabled = crate::window::acrylic_supported()
+            let wuc_enabled = allow_wuc
+                && crate::window::acrylic_supported()
                 && std::env::var("MICASA_WUC").map(|v| v != "0").unwrap_or(true);
             let wuc = if wuc_enabled {
                 match crate::wuc::WucPresenter::new(hwnd, &swap, width, height) {

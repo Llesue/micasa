@@ -42,18 +42,17 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
     SPI_GETHIGHCONTRAST,
-    GetClientRect, GetMessageW, LoadCursorW, MessageBoxW, RegisterClassW,
-    SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, GetSystemMetrics,
+    GetClientRect, GetMessageW, GetWindowRect, LoadCursorW, MessageBoxW, RegisterClassW,
+    SendMessageW, SetForegroundWindow, GetSystemMetrics,
     GetWindowPlacement, HICON, LoadImageW, SendMessageTimeoutW, SetWindowPos, SetWindowPlacement,
     ShowWindow, SystemParametersInfoW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR,
     LR_DEFAULTSIZE, LR_SHARED, SMTO_ABORTIFHUNG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WINDOWPLACEMENT, WINDOW_DISPLAY_AFFINITY,
-    WM_SETICON, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
-    MB_ICONERROR, MB_OK, MSG, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_COPYDATA, WM_DESTROY,
-    WM_ERASEBKGND, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WNDCLASSW,
-    WINDOW_STYLE, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_POPUP,
-    WS_THICKFRAME, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    TranslateMessage, WINDOWPLACEMENT, WM_SETICON, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HTCLIENT,
+    HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK, MSG, SPI_GETCLIENTAREAANIMATION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE,
+    WM_COPYDATA, WM_DESTROY, WM_ERASEBKGND, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
+    WNDCLASSW, WINDOW_STYLE, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_POPUP, WS_THICKFRAME, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
 };
 
 static CLASS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
@@ -418,6 +417,15 @@ pub fn acrylic_supported() -> bool {
     })
 }
 
+/// 窗口外框物理像素矩形。
+pub fn window_rect(hwnd: HWND) -> RECT {
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut rc);
+    }
+    rc
+}
+
 /// 亚克力外观：跟随系统深浅色取染色/亮度层参数，以及高对比度/省电/关闭透明效果时的纯色兜底。
 #[derive(Clone, Copy, PartialEq)]
 pub struct AcrylicLook {
@@ -536,28 +544,62 @@ pub fn client_rect_screen(hwnd: HWND) -> RECT {
     }
 }
 
-/// 抓当前窗口背后的桌面：临时把窗口排除在捕获之外，抓完立刻恢复。
-/// WDA_EXCLUDEFROMCAPTURE 需要 Win10 2004+；不支持时返回 None，不抓自己。
-pub fn capture_without_self(hwnd: HWND, blur: f32) -> Option<crate::backdrop::Snapshot> {
-    unsafe {
-        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {
-            crate::log::line("capture_without_self: WDA unavailable");
-            return None;
-        }
+
+static SETTINGS_CLASS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+unsafe extern "system" fn settings_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        // 去掉 WS_THICKFRAME 的非客户区，但保留 DWM 投影和圆角
+        return LRESULT(0);
     }
-    // 等 DWM 用“不含本窗口”的状态合成一帧再抓。
-    flush_composition();
-    flush_composition();
-    let rect = client_rect_screen(hwnd);
-    let snap = crate::backdrop::capture(rect, blur);
-    unsafe {
-        let _ = SetWindowDisplayAffinity(hwnd, WINDOW_DISPLAY_AFFINITY(0));
+    match crate::app::dispatch_settings(hwnd, msg, wparam, lparam) {
+        Some(result) => result,
+        None => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
-    flush_composition();
-    if snap.is_none() {
-        crate::log::line("capture_without_self: BitBlt failed");
-    }
-    snap
+}
+
+fn ensure_settings_class() {
+    SETTINGS_CLASS.get_or_init(|| unsafe {
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(settings_wndproc),
+            hInstance: hinstance(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            lpszClassName: w!("MicasaSettings"),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+    });
+}
+
+/// 独立的设置窗口：普通弹出窗口，拥有者设为主窗口，可拖到看图器窗口之外。
+pub fn create_settings_window(owner: HWND, rect: RECT) -> Result<HWND> {
+    ensure_settings_class();
+    let style = WINDOW_STYLE(WS_POPUP.0 | WS_THICKFRAME.0);
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("MicasaSettings"),
+            w!("micasa settings"),
+            style,
+            rect.left,
+            rect.top,
+            (rect.right - rect.left).max(1),
+            (rect.bottom - rect.top).max(1),
+            Some(owner),
+            None,
+            Some(hinstance()),
+            None,
+        )
+    }?;
+    set_chrome(hwnd, false);
+    Ok(hwnd)
 }
 
 pub fn message_box(text: &str) {

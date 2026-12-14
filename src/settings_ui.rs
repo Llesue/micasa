@@ -111,7 +111,6 @@ pub struct SettingsUi {
     pub open: bool,
     active: bool,
     alpha: f32,
-    target: f32,
     mouse: Option<(f32, f32)>,
     scroll: f32,
     panel: D2D_RECT_F,
@@ -148,7 +147,6 @@ impl SettingsUi {
             open: false,
             active: false,
             alpha: 0.0,
-            target: 0.0,
             mouse: None,
             scroll: 0.0,
             panel: rect(0.0, 0.0, 0.0, 0.0),
@@ -183,7 +181,7 @@ impl SettingsUi {
     pub fn show(&mut self) {
         self.open = true;
         self.active = true;
-        self.target = 1.0;
+        self.alpha = 1.0;
         self.scroll = 0.0;
         self.mouse = None;
         self.slider_drag = None;
@@ -197,32 +195,37 @@ impl SettingsUi {
 
     pub fn hide(&mut self) {
         self.open = false;
-        self.target = 0.0;
+        self.active = false;
+        self.alpha = 0.0;
+        self.slider_drag = None;
+        self.color_drag = None;
+        self.color_open = false;
+        self.color_prev = None;
     }
 
-    pub fn is_active(&self) -> bool {
-        self.active
+    pub fn draw_window(
+        &mut self,
+        r: &mut Renderer,
+        s: &Settings,
+        show_glass: bool,
+        d: f32,
+        cw: f32,
+        ch: f32,
+    ) {
+        self.draw_inner(r, s, show_glass, d, cw, ch, true);
     }
 
-    /// 返回是否需要重绘
-    pub fn tick(&mut self, dt: f32) -> bool {
-        if !self.active {
-            return false;
-        }
-        if (self.alpha - self.target).abs() > 0.001 {
-            let k = 1.0 - (-dt * 18.0).exp();
-            self.alpha += (self.target - self.alpha) * k;
-            if self.target < 0.01 && self.alpha < 0.02 {
-                self.alpha = 0.0;
-                self.active = false;
-                return true;
-            }
-            return true;
-        }
-        false
-    }
-
-    pub fn draw(&mut self, r: &mut Renderer, s: &Settings, d: f32, cw: f32, ch: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inner(
+        &mut self,
+        r: &mut Renderer,
+        s: &Settings,
+        show_glass: bool,
+        d: f32,
+        cw: f32,
+        ch: f32,
+        standalone: bool,
+    ) {
         if !self.active || self.alpha <= 0.001 {
             return;
         }
@@ -250,12 +253,15 @@ impl SettingsUi {
             + formats_rows * 30.0 * d
             + 10.0 * d;
 
-        let w = (560.0 * d).min(cw - 40.0 * d);
-        let max_h = (ch - 56.0 * d).max(260.0 * d);
         let want_h = header_h + content_h + footer_h;
-        let h = want_h.min(max_h);
-        let x = (cw - w) * 0.5;
-        let y = (ch - h) * 0.5;
+        let (w, h, x, y) = if standalone {
+            (cw, ch, 0.0, 0.0)
+        } else {
+            let w = (560.0 * d).min(cw - 40.0 * d);
+            let max_h = (ch - 56.0 * d).max(260.0 * d);
+            let h = want_h.min(max_h);
+            (w, h, (cw - w) * 0.5, (ch - h) * 0.5)
+        };
         self.panel = rect(x, y, w, h);
         self.content_h = content_h;
         self.view_h = h - header_h - footer_h;
@@ -268,10 +274,13 @@ impl SettingsUi {
         self.info_rects.clear();
         self.info_buttons.clear();
 
-        // 压暗背景
-        r.fill(rect(0.0, 0.0, cw, ch), Color::rgba(0, 0, 0, 0.55 * a));
-        r.fill_round(self.panel, 14.0 * d, Color::rgba(20, 20, 23, 0.97 * a));
-        r.stroke_round(self.panel, 14.0 * d, fade(FAINT, a), 1.0);
+        if standalone {
+            r.fill(self.panel, Color::rgba(20, 20, 23, a));
+        } else {
+            r.fill(rect(0.0, 0.0, cw, ch), Color::rgba(0, 0, 0, 0.55 * a));
+            r.fill_round(self.panel, 14.0 * d, Color::rgba(20, 20, 23, 0.97 * a));
+            r.stroke_round(self.panel, 14.0 * d, fade(FAINT, a), 1.0);
+        }
 
         r.text(
             t("设置", "Settings"),
@@ -347,24 +356,39 @@ impl SettingsUi {
         );
         cy += row_h;
         let acrylic_ok = crate::window::acrylic_supported();
-        let bg_selected = match s.background {
-            BackgroundMode::Acrylic if acrylic_ok => 0,
-            BackgroundMode::Acrylic => 1,
-            BackgroundMode::Glass => 1,
-            BackgroundMode::Solid => 2,
-        };
         let bg_disabled: &[usize] = if acrylic_ok { &[] } else { &[0] };
-        self.row_segment_disabled(
-            r, t("背景", "Background"),
-            &[
-                t("亚克力", "Acrylic"),
-                t("毛玻璃", "Glass"),
-                t("纯色", "Solid"),
-            ],
-            bg_selected,
-            9, left, right, cy, row_h, d, a,
-            bg_disabled,
-        );
+        if show_glass || s.background == BackgroundMode::Glass {
+            let bg_selected = match s.background {
+                BackgroundMode::Acrylic if acrylic_ok => 0,
+                BackgroundMode::Acrylic => 1,
+                BackgroundMode::Glass => 1,
+                BackgroundMode::Solid => 2,
+            };
+            self.row_segment_disabled(
+                r, t("背景", "Background"),
+                &[
+                    t("亚克力", "Acrylic"),
+                    t("毛玻璃", "Glass"),
+                    t("纯色", "Solid"),
+                ],
+                bg_selected,
+                9, left, right, cy, row_h, d, a,
+                bg_disabled,
+            );
+        } else {
+            let bg_selected = if s.background == BackgroundMode::Solid {
+                1
+            } else {
+                0
+            };
+            self.row_segment_disabled(
+                r, t("背景", "Background"),
+                &[t("亚克力", "Acrylic"), t("纯色", "Solid")],
+                bg_selected,
+                10, left, right, cy, row_h, d, a,
+                bg_disabled,
+            );
+        }
         cy += row_h;
         {
             self.row_color(r, s, left, right, cy, row_h, d, a);
@@ -1378,7 +1402,7 @@ impl SettingsUi {
         match self.items[i].kind {
             Kind::Segment { slot, opt } => {
                 set_segment(s, slot, opt);
-                if slot == 9 {
+                if slot == 9 || slot == 10 {
                     self.color_open = false;
                 }
                 self.dirty = true;
@@ -1596,6 +1620,9 @@ fn set_segment(s: &mut Settings, slot: usize, opt: usize) {
                 BackgroundMode::Glass,
                 BackgroundMode::Solid,
             ][opt];
+        }
+        10 => {
+            s.background = [BackgroundMode::Acrylic, BackgroundMode::Solid][opt];
         }
         _ => {}
     }

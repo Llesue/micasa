@@ -26,9 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNORMAL, WINDOWPLACEMENT,
     WM_ACTIVATE, WM_CLOSE, WM_COPYDATA, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE,
-    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE,
-    WM_TIMER,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
 };
 
 use crate::decode::{CropRect, Decoder, Event, Frame, WM_FRAME_READY};
@@ -405,6 +405,7 @@ struct App {
     nav_present_pending: bool,
 
     renderer: Renderer,
+    desk: Option<crate::backdrop::Desk>,
     glass_bg: Option<Bitmap>,
     glass_fade: f32,
     glass_fade_from: f32,
@@ -499,6 +500,9 @@ struct App {
     image_anim: bool,
     settings: Settings,
     settings_ui: SettingsUi,
+    settings_hwnd: Option<HWND>,
+    settings_renderer: Option<Renderer>,
+    show_glass: bool,
     modal_click_swallow: bool,
     thumb_worker: ThumbWorker,
     thumbs: HashMap<PathBuf, ThumbState>,
@@ -661,6 +665,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         appear_dur: 0.22,
         nav_present_pending: false,
         renderer,
+        desk: None,
         glass_bg: None,
         glass_fade: 0.0,
         glass_fade_from: 0.0,
@@ -754,6 +759,9 @@ pub fn run(path: PathBuf) -> Result<()> {
         image_anim,
         settings,
         settings_ui: SettingsUi::new(),
+        settings_hwnd: None,
+        settings_renderer: None,
+        show_glass: false,
         modal_click_swallow: false,
         thumb_worker,
         thumbs: HashMap::new(),
@@ -835,12 +843,14 @@ pub fn run(path: PathBuf) -> Result<()> {
             log::line(&format!("startup client {cw}x{ch} dpi={}", app.dpi));
             // 窗口还没显示，此时抓屏不会抓到自己。
             let rc = crate::window::client_rect_screen(hwnd);
-            let snap = crate::backdrop::capture(rc, app.settings.glass_blur);
-            if let Some(snap) = snap {
-                if let Ok(bmp) = app.renderer.upload(snap.width, snap.height, &snap.pixels) {
-                    app.glass_bg = Some(bmp);
-                    log::line(&format!("glass bg ok {}x{}", snap.width, snap.height));
+            if let Some(desk) = crate::backdrop::Desk::capture_screen() {
+                if let Some(snap) = desk.snapshot_for(rc, app.settings.glass_blur) {
+                    if let Ok(bmp) = app.renderer.upload(snap.width, snap.height, &snap.pixels) {
+                        app.glass_bg = Some(bmp);
+                        log::line(&format!("glass bg ok {}x{}", snap.width, snap.height));
+                    }
                 }
+                app.desk = Some(desk);
             } else {
                 log::line("glass bg none");
             }
@@ -1020,8 +1030,20 @@ impl App {
     }
 
     fn refresh_glass_bg(&mut self) -> bool {
-        let Some(snap) = crate::window::capture_without_self(self.hwnd, self.settings.glass_blur) else {
-            log::line("glass refresh: capture failed");
+        let rect = crate::window::client_rect_screen(self.hwnd);
+        let mut exclude = rect;
+        let pad = (16.0 * self.dpi) as i32;
+        exclude.left -= pad;
+        exclude.top -= pad;
+        exclude.right += pad;
+        exclude.bottom += pad;
+        let Some(desk) = self.desk.as_mut() else {
+            log::line("glass refresh: no desk snapshot");
+            return false;
+        };
+        desk.refresh(exclude);
+        let Some(snap) = desk.snapshot_for(rect, self.settings.glass_blur) else {
+            log::line("glass refresh: crop failed");
             return false;
         };
         match self.renderer.upload(snap.width, snap.height, &snap.pixels) {
@@ -1077,6 +1099,173 @@ impl App {
             // 快速拖放时先完成变黑，再替换背景，避免新旧背景在半透明状态下硬切闪烁。
             self.glass_drop_pending = true;
             self.glass_fade_to(1.0);
+        }
+    }
+
+    fn invalidate_settings(&self) {
+        if let Some(h) = self.settings_hwnd {
+            unsafe {
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+    }
+
+    fn toggle_glass_debug(&mut self) {
+        self.show_glass = !self.show_glass;
+        log::line(&format!("glass option debug={}", self.show_glass));
+        self.invalidate();
+        self.invalidate_settings();
+    }
+
+    fn draw_settings_window(&mut self) {
+        let Some(hwnd) = self.settings_hwnd else {
+            return;
+        };
+        let Some(renderer) = self.settings_renderer.as_mut() else {
+            return;
+        };
+        let (cw, ch) = renderer.size();
+        let dpi = crate::window::dpi(hwnd);
+        if renderer.begin().is_err() {
+            return;
+        }
+        self.settings_ui.draw_window(
+            renderer,
+            &self.settings,
+            self.show_glass,
+            dpi,
+            cw as f32,
+            ch as f32,
+        );
+        let _ = renderer.end();
+    }
+
+    fn open_settings_window(&mut self) {
+        self.settings_ui.show();
+        if let Some(h) = self.settings_hwnd {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    h,
+                    windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+                );
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(h);
+            }
+            self.invalidate_settings();
+            return;
+        }
+        let dpi = self.dpi;
+        let w = (560.0 * dpi).round() as i32;
+        let work = crate::window::work_area(self.hwnd);
+        let max_h = (work.bottom - work.top - (40.0 * dpi) as i32).max(260);
+        let h = ((600.0 * dpi).round() as i32).min(max_h);
+        let mr = crate::window::window_rect(self.hwnd);
+        let mut left = (mr.left + mr.right) / 2 - w / 2;
+        let mut top = (mr.top + mr.bottom) / 2 - h / 2;
+        left = left.clamp(work.left + 8, (work.right - w - 8).max(work.left));
+        top = top.clamp(work.top + 8, (work.bottom - h - 8).max(work.top));
+        let rect = RECT {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        };
+        let hwnd = match crate::window::create_settings_window(self.hwnd, rect) {
+            Ok(h) => h,
+            Err(e) => {
+                log::line(&format!("settings window FAIL {e}"));
+                self.settings_ui.hide();
+                return;
+            }
+        };
+        let renderer = match Renderer::new_legacy(hwnd, w as u32, h as u32) {
+            Ok(r) => r,
+            Err(e) => {
+                log::line(&format!("settings renderer FAIL {e}"));
+                crate::window::close(hwnd);
+                self.settings_ui.hide();
+                return;
+            }
+        };
+        self.settings_hwnd = Some(hwnd);
+        self.settings_renderer = Some(renderer);
+        self.draw_settings_window();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+            );
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+        }
+        log::line("settings window opened");
+    }
+
+    fn hide_settings_window(&mut self) {
+        self.settings_ui.hide();
+        self.settings_renderer = None;
+        if let Some(h) = self.settings_hwnd.take() {
+            crate::window::close(h);
+        }
+        self.invalidate();
+    }
+
+    fn settings_mouse_move(&mut self, x: f32, y: f32) {
+        if !self.settings_ui.open {
+            return;
+        }
+        let redraw = self.settings_ui.on_move(x, y, &mut self.settings);
+        let dirty = self.settings_ui.take_dirty();
+        if dirty {
+            self.apply_settings_action(SettingsAction::Changed);
+        }
+        if redraw || dirty {
+            self.invalidate_settings();
+        }
+    }
+
+    fn settings_lbutton_down(&mut self, x: f32, y: f32) {
+        if !self.settings_ui.open {
+            return;
+        }
+        let action = self.settings_ui.on_down(x, y, &mut self.settings);
+        self.apply_settings_action(action);
+        self.invalidate_settings();
+    }
+
+    fn settings_lbutton_up(&mut self) {
+        self.settings_ui.on_up();
+    }
+
+    fn settings_wheel(&mut self, screen: (i32, i32), delta: f32) {
+        let Some(h) = self.settings_hwnd else {
+            return;
+        };
+        let mut pt = POINT {
+            x: screen.0,
+            y: screen.1,
+        };
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut pt);
+        }
+        let dpi = crate::window::dpi(h);
+        if self
+            .settings_ui
+            .on_wheel(pt.x as f32, pt.y as f32, delta, dpi)
+        {
+            self.invalidate_settings();
+        }
+    }
+
+    fn settings_key(&mut self, vk: u16) {
+        if vk == 0x71 {
+            self.toggle_glass_debug();
+            return;
+        }
+        if vk == VK_ESCAPE.0 {
+            if self.settings_ui.cancel_color(&mut self.settings) {
+                self.apply_settings_action(SettingsAction::Changed);
+            } else {
+                self.hide_settings_window();
+            }
         }
     }
 
@@ -1298,6 +1487,9 @@ impl App {
         }
         self.stop_nav_hold();
         self.remember_window_now();
+        if self.settings_hwnd.is_some() {
+            self.hide_settings_window();
+        }
         self.closing = Some(Instant::now());
         log::line("close requested");
         unsafe {
@@ -3215,9 +3407,6 @@ impl App {
             }
         }
 
-        let ui_settings = &self.settings;
-        self.settings_ui
-            .draw(&mut self.renderer, ui_settings, self.dpi, cw, ch);
         self.draw_menu(cw, ch);
         self.draw_about(cw, ch);
         self.draw_help(cw, ch);
@@ -3605,7 +3794,7 @@ impl App {
         match hit {
             Some(0) => {
                 self.menu_open = false;
-                self.settings_ui.show();
+                self.open_settings_window();
             }
             Some(1) => self.set_lang(crate::i18n::Lang::Zh),
             Some(2) => self.set_lang(crate::i18n::Lang::En),
@@ -3670,9 +3859,7 @@ impl App {
         match action {
             SettingsAction::None => return,
             SettingsAction::Close => {
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
+                self.hide_settings_window();
                 return;
             }
             SettingsAction::OpenStore(id) => {
@@ -3740,6 +3927,7 @@ impl App {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+        self.invalidate_settings();
     }
 
     fn begin_load(&mut self) {
@@ -4481,6 +4669,9 @@ impl App {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        if self.settings_ui.open && self.settings_hwnd.is_none() {
+            self.open_settings_window();
+        }
         // 切换全屏/窗口的屏幕快照至少保留 3 帧，等新内容真正上屏
         if let Some((h, at)) = self.cover_pending {
             let hold = std::env::var("MICASA_COVER_HOLD")
@@ -4547,7 +4738,7 @@ impl App {
             self.invalidate();
         }
         self.advance_gif(now);
-        if self.settings_ui.is_active() || self.menu_open || self.about_open || self.closing.is_some() {
+        if self.menu_open || self.about_open || self.closing.is_some() {
             self.stop_nav_hold();
         } else {
             self.tick_nav_hold(now);
@@ -4802,12 +4993,6 @@ impl App {
             self.view.zoom = self.zoom_target;
         }
 
-        if self.settings_ui.is_active() && self.settings_ui.tick(dt) {
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
-        }
-
         let film_target = if self.film_visible() && (self.settings.nav_bar || self.film.near) {
             1.0
         } else {
@@ -4838,10 +5023,7 @@ impl App {
             Some(t) => self.last_input.elapsed() > t,
             None => false,
         };
-        let modal = self.settings_ui.is_active()
-            || self.menu_open
-            || self.about_open
-            || self.help_open;
+        let modal = self.menu_open || self.about_open || self.help_open;
         let target = if modal {
             1.0
         } else if self.pinned_hidden || idle {
@@ -4860,7 +5042,6 @@ impl App {
         // 界面全隐时把光标也藏起来
         if self.overlay_alpha < 0.05
             && !self.cursor_hidden
-            && !self.settings_ui.is_active()
             && !self.menu_open
             && !self.about_open
             && !self.help_open
@@ -4915,27 +5096,6 @@ impl App {
                 ShowCursor(true);
             }
             self.cursor_hidden = false;
-        }
-        if self.settings_ui.open {
-            unsafe {
-                if let Ok(h) = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
-                    None,
-                    windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
-                ) {
-                    SetCursor(Some(h));
-                }
-            }
-            let redraw = self.settings_ui.on_move(x, y, &mut self.settings);
-            let dirty = self.settings_ui.take_dirty();
-            if dirty {
-                self.apply_settings_action(SettingsAction::Changed);
-            }
-            if redraw || dirty {
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
-            }
-            return;
         }
         if self.about_open {
             let hand = self
@@ -5228,15 +5388,6 @@ impl App {
             self.invalidate();
             return;
         }
-        if self.settings_ui.open {
-            let action = self.settings_ui.on_down(x, y, &mut self.settings);
-            self.modal_click_swallow = true;
-            self.apply_settings_action(action);
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
-            return;
-        }
         let store_id = self
             .codec_buttons
             .iter()
@@ -5379,14 +5530,7 @@ impl App {
             }
         }
         if self.modal_click_swallow {
-            if self.settings_ui.open {
-                self.settings_ui.on_up();
-            }
             self.modal_click_swallow = false;
-            return;
-        }
-        if self.settings_ui.open {
-            self.settings_ui.on_up();
             return;
         }
         if self.details_open && self.title_drag.is_none() {
@@ -5459,7 +5603,7 @@ impl App {
     }
 
     fn on_double_click(&mut self, x: f32, y: f32) {
-        if self.settings_ui.open || self.help_open {
+        if self.help_open {
             return;
         }
         if self.loupe_active && !self.pano_active {
@@ -5523,17 +5667,6 @@ impl App {
         };
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt);
-        }
-        if self.settings_ui.open {
-            if self
-                .settings_ui
-                .on_wheel(pt.x as f32, pt.y as f32, delta, self.dpi)
-            {
-                unsafe {
-                    let _ = InvalidateRect(Some(self.hwnd), None, false);
-                }
-            }
-            return;
         }
         if self.details_open {
             let (cw, _) = self.client();
@@ -5752,6 +5885,82 @@ struct Layout {
     left_arrow: (f32, f32),
     right_arrow: (f32, f32),
     arrow_r: f32,
+}
+
+/// 独立设置窗口的消息分发。
+pub fn dispatch_settings(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    match msg {
+        WM_CLOSE => {
+            with_app(|app| app.hide_settings_window());
+            Some(LRESULT(0))
+        }
+        WM_ERASEBKGND => Some(LRESULT(1)),
+        WM_PAINT => {
+            with_app(|app| app.draw_settings_window());
+            unsafe {
+                let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
+                let _ = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+                let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+            }
+            Some(LRESULT(0))
+        }
+        WM_NCHITTEST => {
+            let sx = loword(lparam) as i16 as i32;
+            let sy = hiword(lparam) as i16 as i32;
+            let mut pt = POINT { x: sx, y: sy };
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+            }
+            let dpi = crate::window::dpi(hwnd);
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            let cw = (rc.right - rc.left) as f32;
+            let x = pt.x as f32;
+            let y = pt.y as f32;
+            let in_close = x >= cw - 46.0 * dpi && y >= 8.0 * dpi && y <= 42.0 * dpi;
+            if y >= 0.0 && y < 54.0 * dpi && !in_close {
+                return Some(LRESULT(HTCAPTION as isize));
+            }
+            Some(LRESULT(HTCLIENT as isize))
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = mouse_xy(lparam);
+            with_app(|app| app.settings_mouse_move(x, y));
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = mouse_xy(lparam);
+            unsafe {
+                let _ = SetCapture(hwnd);
+            }
+            with_app(|app| app.settings_lbutton_down(x, y));
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP => {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            with_app(|app| app.settings_lbutton_up());
+            Some(LRESULT(0))
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+            let screen = (loword(lparam) as i16 as i32, hiword(lparam) as i16 as i32);
+            with_app(|app| app.settings_wheel(screen, delta));
+            Some(LRESULT(0))
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            with_app(|app| app.settings_key(vk));
+            Some(LRESULT(0))
+        }
+        WM_KEYUP => Some(LRESULT(0)),
+        WM_DPICHANGED => Some(LRESULT(0)),
+        WM_SIZE => Some(LRESULT(0)),
+        _ => None,
+    }
 }
 
 pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
@@ -6116,17 +6325,12 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
 
 fn on_key(app: &mut App, vk: u16, repeat: bool) {
     app.last_input = Instant::now();
-    if app.settings_ui.open {
-        if vk == VK_ESCAPE.0 {
-            if app.settings_ui.cancel_color(&mut app.settings) {
-                app.apply_settings_action(SettingsAction::Changed);
-            } else {
-                app.settings_ui.hide();
-                unsafe {
-                    let _ = InvalidateRect(Some(app.hwnd), None, false);
-                }
-            }
-        }
+    if vk == 0x71 {
+        app.toggle_glass_debug();
+        return;
+    }
+    if vk == VK_ESCAPE.0 && app.settings_ui.open {
+        app.hide_settings_window();
         return;
     }
     if app.about_open {

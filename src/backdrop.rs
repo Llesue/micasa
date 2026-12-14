@@ -1,13 +1,20 @@
-//! 全屏背景：抓一张桌面快照，降到 1/8，做三次盒式模糊，再交给 D2D 放大铺满。
+//! 毛玻璃背景：抓取虚拟桌面降到 1/8 作为底图，再按窗口矩形裁剪并做盒式模糊。
 //!
-//! 之所以用 CPU 而不是 D2D 的 GaussianBlur：1/8 尺寸下只有几十万像素，
-//! CPU 三遍盒式模糊不到 1ms，还省掉一整套 effect 接口。
+//! 抓屏时不使用 SetWindowDisplayAffinity，而是保留底图中窗口所在矩形的旧像素
+//! （启动时窗口尚未显示，之后每次刷新只更新窗口外的区域），这样既不会截到自己，
+//! 也不会让窗口在屏幕上闪一帧。
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
+};
+
+const FACTOR: usize = 8;
 
 pub struct Snapshot {
     pub width: u32,
@@ -15,23 +22,201 @@ pub struct Snapshot {
     pub pixels: Vec<u8>,
 }
 
-/// 抓取指定屏幕区域，返回降采样 + 模糊后的 BGRA 图像。
-/// `blur` 为 0..1：0 不模糊（保留 8px 像素块），0.5 为两次半径 3 盒式模糊，1 为两次半径 6。
-pub fn capture(rect: RECT, blur: f32) -> Option<Snapshot> {
+struct Raw {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+/// 无窗口的整块虚拟桌面低分辨率底图。
+pub struct Desk {
+    x: i32,
+    y: i32,
+    w: usize,
+    h: usize,
+    pixels: Vec<u8>,
+}
+
+impl Desk {
+    pub fn capture_screen() -> Option<Self> {
+        let (vx, vy, vw, vh) = virtual_screen();
+        let rect = RECT {
+            left: vx,
+            top: vy,
+            right: vx + vw,
+            bottom: vy + vh,
+        };
+        let raw = grab(rect)?;
+        Some(Self {
+            x: vx,
+            y: vy,
+            w: raw.width,
+            h: raw.height,
+            pixels: raw.pixels,
+        })
+    }
+
+    /// 重新抓取桌面；`exclude` 范围内的像素保留旧底图，避免抓到自身窗口。
+    pub fn refresh(&mut self, exclude: RECT) {
+        let (vx, vy, vw, vh) = virtual_screen();
+        if vx != self.x
+            || vy != self.y
+            || vw / FACTOR as i32 != self.w as i32
+            || vh / FACTOR as i32 != self.h as i32
+        {
+            // 显示配置变了：先把旧底图按重叠区域贴过去，再补抓新桌面。
+            let Some(old) = Desk::capture_screen() else {
+                return;
+            };
+            let Some(mut merged) = self.remap_to(&old) else {
+                return;
+            };
+            let Some(raw) = grab(RECT {
+                left: vx,
+                top: vy,
+                right: vx + vw,
+                bottom: vy + vh,
+            }) else {
+                return;
+            };
+            for y in 0..merged.h {
+                let sy = merged.y + y as i32 * FACTOR as i32;
+                for x in 0..merged.w {
+                    let sx = merged.x + x as i32 * FACTOR as i32;
+                    let cell = RECT {
+                        left: sx,
+                        top: sy,
+                        right: sx + FACTOR as i32,
+                        bottom: sy + FACTOR as i32,
+                    };
+                    if intersects(cell, exclude) {
+                        continue;
+                    }
+                    if x < raw.width && y < raw.height {
+                        let o = (y * merged.w + x) * 4;
+                        let n = (y * raw.width + x) * 4;
+                        merged.pixels[o..o + 4].copy_from_slice(&raw.pixels[n..n + 4]);
+                    }
+                }
+            }
+            *self = merged;
+            return;
+        }
+        let Some(raw) = grab(RECT {
+            left: vx,
+            top: vy,
+            right: vx + vw,
+            bottom: vy + vh,
+        }) else {
+            return;
+        };
+        if raw.width != self.w || raw.height != self.h {
+            return;
+        }
+        for y in 0..self.h {
+            let sy = self.y + y as i32 * FACTOR as i32;
+            for x in 0..self.w {
+                let sx = self.x + x as i32 * FACTOR as i32;
+                let cell = RECT {
+                    left: sx,
+                    top: sy,
+                    right: sx + FACTOR as i32,
+                    bottom: sy + FACTOR as i32,
+                };
+                if intersects(cell, exclude) {
+                    continue;
+                }
+                let o = (y * self.w + x) * 4;
+                self.pixels[o..o + 4].copy_from_slice(&raw.pixels[o..o + 4]);
+            }
+        }
+    }
+
+    fn remap_to(&self, new: &Desk) -> Option<Desk> {
+        let mut pixels = new.pixels.clone();
+        for y in 0..new.h {
+            let sy = new.y + y as i32 * FACTOR as i32;
+            for x in 0..new.w {
+                let sx = new.x + x as i32 * FACTOR as i32;
+                let osx = (sx - self.x).div_euclid(FACTOR as i32);
+                let osy = (sy - self.y).div_euclid(FACTOR as i32);
+                if osx < 0 || osy < 0 || osx >= self.w as i32 || osy >= self.h as i32 {
+                    continue;
+                }
+                let o = (y * new.w + x) * 4;
+                let n = (osy as usize * self.w + osx as usize) * 4;
+                pixels[o..o + 4].copy_from_slice(&self.pixels[n..n + 4]);
+            }
+        }
+        Some(Desk {
+            x: new.x,
+            y: new.y,
+            w: new.w,
+            h: new.h,
+            pixels,
+        })
+    }
+
+    /// 按屏幕矩形裁剪底图并应用模糊。`blur` 0..1：0 不模糊，0.5 为两次半径 3，1 为两次半径 6。
+    pub fn snapshot_for(&self, rect: RECT, blur: f32) -> Option<Snapshot> {
+        let rw = (rect.right - rect.left).max(1);
+        let rh = (rect.bottom - rect.top).max(1);
+        let ow = ((rw / FACTOR as i32).max(1)) as usize;
+        let oh = ((rh / FACTOR as i32).max(1)) as usize;
+        let mut out = vec![0u8; ow * oh * 4];
+        for oy in 0..oh {
+            let py = rect.top + oy as i32 * FACTOR as i32 + 4;
+            let sy = ((py - self.y).div_euclid(FACTOR as i32))
+                .clamp(0, self.h as i32 - 1) as usize;
+            for ox in 0..ow {
+                let px = rect.left + ox as i32 * FACTOR as i32 + 4;
+                let sx = ((px - self.x).div_euclid(FACTOR as i32))
+                    .clamp(0, self.w as i32 - 1) as usize;
+                let src = (sy * self.w + sx) * 4;
+                let dst = (oy * ow + ox) * 4;
+                out[dst..dst + 4].copy_from_slice(&self.pixels[src..src + 4]);
+            }
+        }
+        let radius = (blur.clamp(0.0, 1.0) * 6.0).round() as i32;
+        if radius > 0 {
+            box_blur(&mut out, ow, oh, radius);
+            box_blur(&mut out, ow, oh, radius);
+        }
+        Some(Snapshot {
+            width: ow as u32,
+            height: oh as u32,
+            pixels: out,
+        })
+    }
+}
+
+fn virtual_screen() -> (i32, i32, i32, i32) {
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(64);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(64);
+        (x, y, w, h)
+    }
+}
+
+fn intersects(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+fn grab(rect: RECT) -> Option<Raw> {
     let width = (rect.right - rect.left).max(1);
     let height = (rect.bottom - rect.top).max(1);
-
     unsafe {
         let screen = GetDC(None);
         if screen.is_invalid() {
             return None;
         }
         let mem = CreateCompatibleDC(Some(screen));
-
         let mut bmi = BITMAPINFO::default();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = width;
-        bmi.bmiHeader.biHeight = -height; // 自上而下
+        bmi.bmiHeader.biHeight = -height;
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB.0;
@@ -48,13 +233,22 @@ pub fn capture(rect: RECT, blur: f32) -> Option<Snapshot> {
         };
 
         let old = SelectObject(mem, dib.into());
-        let ok = BitBlt(mem, 0, 0, width, height, Some(screen), rect.left, rect.top, SRCCOPY).is_ok();
+        let ok = BitBlt(
+            mem,
+            0,
+            0,
+            width,
+            height,
+            Some(screen),
+            rect.left,
+            rect.top,
+            SRCCOPY,
+        )
+        .is_ok();
 
-        // DIB 的内存在 DeleteObject 之前一直有效，必须先拷贝/处理再释放
-        let reduced = if ok && !bits.is_null() {
+        let raw = if ok && !bits.is_null() {
             let src = std::slice::from_raw_parts(bits as *const u8, (width * height * 4) as usize);
-            let radius = (blur.clamp(0.0, 1.0) * 6.0).round() as i32;
-            Some(downscale(src, width as usize, height as usize, 8, radius))
+            Some(downscale(src, width as usize, height as usize, FACTOR))
         } else {
             None
         };
@@ -63,19 +257,17 @@ pub fn capture(rect: RECT, blur: f32) -> Option<Snapshot> {
         let _ = DeleteObject(dib.into());
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
-
-        reduced
+        raw
     }
 }
 
-fn downscale(src: &[u8], w: usize, h: usize, factor: usize, radius: i32) -> Snapshot {
+fn downscale(src: &[u8], w: usize, h: usize, factor: usize) -> Raw {
     let ow = (w / factor).max(1);
     let oh = (h / factor).max(1);
     let mut out = vec![0u8; ow * oh * 4];
-
     for oy in 0..oh {
         for ox in 0..ow {
-            let mut acc = [0u32; 4];
+            let mut acc = [0u32; 3];
             let mut n = 0u32;
             for dy in 0..factor {
                 let y = oy * factor + dy;
@@ -104,19 +296,15 @@ fn downscale(src: &[u8], w: usize, h: usize, factor: usize, radius: i32) -> Snap
             out[o + 3] = 255;
         }
     }
-
-    if radius > 0 {
-        box_blur(&mut out, ow, oh, radius);
-        box_blur(&mut out, ow, oh, radius);
+    Raw {
+        width: ow,
+        height: oh,
+        pixels: out,
     }
-
-    Snapshot { width: ow as u32, height: oh as u32, pixels: out }
 }
 
-pub(crate) fn box_blur(buf: &mut [u8], w: usize, h: usize, radius: i32) {
+fn box_blur(buf: &mut [u8], w: usize, h: usize, radius: i32) {
     let mut tmp = buf.to_vec();
-
-    // 横向
     for y in 0..h {
         for x in 0..w {
             let mut acc = [0u32; 3];
@@ -139,8 +327,6 @@ pub(crate) fn box_blur(buf: &mut [u8], w: usize, h: usize, radius: i32) {
             tmp[o + 3] = 255;
         }
     }
-
-    // 纵向
     for y in 0..h {
         for x in 0..w {
             let mut acc = [0u32; 3];
