@@ -3,6 +3,7 @@
 mod apng;
 mod app;
 mod backdrop;
+mod bufpool;
 mod cache;
 mod decode;
 mod details;
@@ -10,7 +11,9 @@ mod files;
 mod gif;
 mod i18n;
 mod log;
+mod prefetch;
 mod print;
+mod probe;
 mod raw;
 mod render;
 mod rotate;
@@ -18,9 +21,12 @@ mod scan;
 mod settings;
 mod settings_ui;
 mod shellthumb;
+mod simd;
 mod svg;
 mod thumbs;
 mod tilecache;
+mod tile_ring;
+mod threading;
 mod view;
 mod wuc;
 mod window;
@@ -106,6 +112,7 @@ fn main() {
 /// 大图纹理在 detach 阶段可能卡几分钟；TerminateProcess 直接让内核回收。
 pub(crate) fn hard_exit(code: u32) -> ! {
     crate::log::line(&format!("hard exit {code}"));
+    crate::log::flush();
     unsafe {
         let _ = windows::Win32::System::Threading::TerminateProcess(
             windows::Win32::System::Threading::GetCurrentProcess(),

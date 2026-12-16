@@ -1212,14 +1212,15 @@ impl SettingsUi {
         self.sv_rect = sv;
         self.hue_rect = hue;
 
-        if self.picker_bmp.is_none() || (self.picker_hue - self.picker_h).abs() > 0.001 {
-            let n = 256u32;
+        let qh = (self.picker_h.clamp(0.0, 1.0) * 128.0).round() / 128.0;
+        if self.picker_bmp.is_none() || (self.picker_hue - qh).abs() > 0.0001 {
+            let n = 128u32;
             let mut buf = vec![0u8; (n * n * 4) as usize];
             for yy in 0..n {
                 let v = 1.0 - yy as f32 / (n - 1) as f32;
                 for xx in 0..n {
                     let sat = xx as f32 / (n - 1) as f32;
-                    let (rr, gg, bb) = hsv_to_rgb(self.picker_h, sat, v);
+                    let (rr, gg, bb) = hsv_to_rgb(qh, sat, v);
                     let o = ((yy * n + xx) * 4) as usize;
                     buf[o] = bb;
                     buf[o + 1] = gg;
@@ -1229,7 +1230,7 @@ impl SettingsUi {
             }
             if let Ok(bmp) = r.upload(n, n, &buf) {
                 self.picker_bmp = Some(bmp);
-                self.picker_hue = self.picker_h;
+                self.picker_hue = qh;
             }
         }
         r.fill_round(sv, 8.0 * d, fade(Color::rgba(255, 255, 255, 0.05), a));
@@ -1428,11 +1429,15 @@ impl SettingsUi {
         if self.info_pinned {
             return true;
         }
-        let over_icon = self
-            .info_rects
-            .iter()
-            .find(|(_, r)| contains(*r, x, y))
-            .map(|(i, _)| *i);
+        let content_hit = contains(self.content_rect, x, y);
+        let over_icon = if content_hit {
+            self.info_rects
+                .iter()
+                .find(|(_, r)| contains(*r, x, y))
+                .map(|(i, _)| *i)
+        } else {
+            None
+        };
         let over_panel = contains(self.info_panel, x, y);
         // 图标到气泡之间有一小段空隙，用两者并集的扩展矩形连起来，
         // 否则鼠标移向 Store 按钮时提示会先消失。
@@ -1482,10 +1487,15 @@ impl SettingsUi {
         std::mem::take(&mut self.dirty)
     }
 
+    pub fn is_adjusting(&self) -> bool {
+        self.slider_drag.is_some() || self.color_drag.is_some()
+    }
+
     pub fn on_down(&mut self, x: f32, y: f32, s: &mut Settings) -> Action {
         if !self.open {
             return Action::None;
         }
+        let content_hit = contains(self.content_rect, x, y);
         if !contains(self.panel, x, y) {
             if self.color_open {
                 self.cancel_color(s);
@@ -1529,18 +1539,22 @@ impl SettingsUi {
             }
             return Action::None;
         }
-        if let Some((_, id)) = self
-            .info_buttons
-            .iter()
-            .find(|(r, _)| contains(*r, x, y))
-        {
-            return Action::OpenStore(id);
+        if content_hit {
+            if let Some((_, id)) = self
+                .info_buttons
+                .iter()
+                .find(|(r, _)| contains(*r, x, y))
+            {
+                return Action::OpenStore(id);
+            }
         }
-        if let Some((idx, _)) = self.info_rects.iter().find(|(_, r)| contains(*r, x, y)) {
+        if content_hit {
+            if let Some((idx, _)) = self.info_rects.iter().find(|(_, r)| contains(*r, x, y)) {
             // 点 info 图标可把气泡钉住，方便慢慢移到 Store 按钮
-            self.info_hover = Some(*idx);
-            self.info_pinned = true;
-            return Action::None;
+                self.info_hover = Some(*idx);
+                self.info_pinned = true;
+                return Action::None;
+            }
         }
         if self.info_pinned && contains(self.info_panel, x, y) {
             return Action::None;
@@ -1550,7 +1564,21 @@ impl SettingsUi {
         let hit = self
             .items
             .iter()
-            .position(|item| contains(item.rect, x, y) && self.item_visible(item));
+            .position(|item| {
+                if !contains(item.rect, x, y) || !self.item_visible(item) {
+                    return false;
+                }
+                // 内容区控件必须点在可视内容区里，滚动出去的隐藏控件不能拦截点击。
+                let content_kind = matches!(
+                    item.kind,
+                    Kind::Segment { .. }
+                        | Kind::Toggle { .. }
+                        | Kind::Format(_)
+                        | Kind::Slider { .. }
+                        | Kind::ColorPreset { .. }
+                );
+                !content_kind || content_hit
+            });
         crate::log::line(&format!(
             "settings down {x:.0},{y:.0} panel=({:.0},{:.0},{:.0},{:.0}) hit={hit:?}",
             self.panel.left, self.panel.top, self.panel.right, self.panel.bottom

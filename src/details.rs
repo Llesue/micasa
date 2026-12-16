@@ -1,6 +1,7 @@
 //! 详情面板的数据：文件信息 + 相机 EXIF（走 Windows 属性系统）。
 
 use std::path::Path;
+use std::sync::mpsc::{channel, Receiver, Sender};
 
 use crate::i18n::t;
 use windows::core::{PCWSTR, PWSTR};
@@ -14,11 +15,13 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName, GPS_DEFAULT,
 };
 
+#[derive(Clone)]
 pub struct Section {
     pub title: &'static str,
     pub rows: Vec<(String, String)>,
 }
 
+#[derive(Clone)]
 pub struct Details {
     pub sections: Vec<Section>,
     pub gps: Vec<(String, String)>,
@@ -427,4 +430,49 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     ((y + if m <= 2 { 1 } else { 0 }) as i32, m, d)
+}
+
+
+pub type DetailsKey = (std::path::PathBuf, u64, u32, u32);
+
+pub struct DetailsWorker {
+    tx: Sender<(DetailsKey, std::path::PathBuf, u32, u32)>,
+    rx: Receiver<(DetailsKey, Details)>,
+}
+
+impl DetailsWorker {
+    pub fn spawn() -> Self {
+        let (tx, job_rx) = channel::<(DetailsKey, std::path::PathBuf, u32, u32)>();
+        let (evt_tx, rx) = channel::<(DetailsKey, Details)>();
+        std::thread::Builder::new()
+            .name("details".into())
+            .spawn(move || {
+                crate::threading::background_current(true, true);
+                let _ = unsafe {
+                    windows::Win32::System::Com::CoInitializeEx(
+                        None,
+                        windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                    )
+                };
+                while let Ok(mut job) = job_rx.recv() {
+                    // 合并积压请求，只处理最新的一张（配合快速切图/连翻）。
+                    while let Ok(next) = job_rx.try_recv() {
+                        job = next;
+                    }
+                    let (key, path, w, h) = job;
+                    let details = load(&path, (w, h));
+                    let _ = evt_tx.send((key, details));
+                }
+            })
+            .ok();
+        Self { tx, rx }
+    }
+
+    pub fn request(&self, key: DetailsKey, path: std::path::PathBuf, dims: (u32, u32)) {
+        let _ = self.tx.send((key, path, dims.0, dims.1));
+    }
+
+    pub fn try_recv(&self) -> Option<(DetailsKey, Details)> {
+        self.rx.try_recv().ok()
+    }
 }

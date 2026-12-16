@@ -123,7 +123,11 @@ impl App {
         self.loupe_gen += 1;
         self.loupe_req = Some(want);
         let target = (LOUPE_DIAMETER * self.dpi).round() as u32;
-        self.loupe_decoder.crop(
+        let policy = self.settings.cache_policy();
+        let dec = self.loupe_decoder.get_or_insert_with(|| {
+            Decoder::spawn_with_policy(self.hwnd, policy)
+        });
+        dec.crop(
             self.path.clone(),
             self.loupe_gen,
             CropRect {

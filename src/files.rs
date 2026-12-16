@@ -102,56 +102,51 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 /// 数字段按数值比较："img2" < "img10"
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-
-    let mut ai = a.char_indices().peekable();
-    let mut bi = b.char_indices().peekable();
-
-    loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some((_, ac)), Some((_, bc))) => {
-                if ac.is_ascii_digit() && bc.is_ascii_digit() {
-                    let an = take_number(&mut ai);
-                    let bn = take_number(&mut bi);
-                    let ord = an
-                        .trim_start_matches('0')
-                        .len()
-                        .cmp(&bn.trim_start_matches('0').len())
-                        .then_with(|| an.trim_start_matches('0').cmp(bn.trim_start_matches('0')));
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                } else {
-                    let al = ac.to_ascii_lowercase();
-                    let bl = bc.to_ascii_lowercase();
-                    if al != bl {
-                        return al.cmp(&bl);
-                    }
-                    ai.next();
-                    bi.next();
-                }
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        let ac = ab[i];
+        let bc = bb[j];
+        if ac.is_ascii_digit() && bc.is_ascii_digit() {
+            let si = i;
+            let sj = j;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
             }
-        }
-    }
-}
-
-fn take_number(iter: &mut std::iter::Peekable<std::str::CharIndices<'_>>) -> String {
-    let mut out = String::new();
-    while let Some((_, c)) = iter.peek().copied() {
-        if c.is_ascii_digit() {
-            out.push(c);
-            iter.next();
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let at = &ab[si..i];
+            let bt = &bb[sj..j];
+            let az = at.iter().position(|&c| c != b'0').unwrap_or(at.len());
+            let bz = bt.iter().position(|&c| c != b'0').unwrap_or(bt.len());
+            let ord = (at.len() - az)
+                .cmp(&(bt.len() - bz))
+                .then_with(|| at[az..].cmp(&bt[bz..]));
+            if ord != Ordering::Equal {
+                return ord;
+            }
         } else {
-            break;
+            let al = ac.to_ascii_lowercase();
+            let bl = bc.to_ascii_lowercase();
+            if al != bl {
+                return al.cmp(&bl);
+            }
+            i += 1;
+            j += 1;
         }
     }
-    out
+    (ab.len() - i).cmp(&(bb.len() - j))
 }
 
 /// 读 EXIF Orientation。只支持 JPEG 与 TIFF，其余返回 1。
 pub fn exif_orientation(path: &Path) -> u16 {
+    static CACHE: std::sync::OnceLock<crate::probe::Cache<u16>> = std::sync::OnceLock::new();
+    crate::probe::cached(&CACHE, path, || exif_orientation_uncached(path))
+}
+
+fn exif_orientation_uncached(path: &Path) -> u16 {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(_) => return 1,

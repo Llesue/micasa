@@ -34,12 +34,30 @@ pub struct Raster {
 }
 
 pub fn decode(path: &Path, max_side: u32, wic: &IWICImagingFactory) -> Result<Raster, String> {
-    let raw = std::fs::read(path).map_err(|e| format!("读取失败: {e}"))?;
+    // 限制 SVG/SVGZ 大小与 gzip 输出，防止超大文件/压缩炸弹占满内存。
+    const MAX_SVG_BYTES: u64 = 32 * 1024 * 1024;
+    let meta = std::fs::metadata(path).map_err(|e| format!("读取失败: {e}"))?;
+    if meta.len() > MAX_SVG_BYTES {
+        return Err(format!("SVG 文件过大 ({:.1} MB)", meta.len() as f64 / 1048576.0));
+    }
+    let mut raw = Vec::with_capacity(meta.len().min(MAX_SVG_BYTES) as usize);
+    std::fs::File::open(path)
+        .map_err(|e| format!("读取失败: {e}"))?
+        .take(MAX_SVG_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("读取失败: {e}"))?;
+    if raw.len() as u64 > MAX_SVG_BYTES {
+        return Err("SVG 文件过大".into());
+    }
     let data = if raw.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
         flate2::read::GzDecoder::new(&raw[..])
+            .take(MAX_SVG_BYTES + 1)
             .read_to_end(&mut out)
             .map_err(|e| format!("SVGZ 解压失败: {e}"))?;
+        if out.len() as u64 > MAX_SVG_BYTES {
+            return Err("SVGZ 解压后过大".into());
+        }
         out
     } else {
         raw

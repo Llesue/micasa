@@ -1,67 +1,65 @@
-# Micasa 0.1.5
+# Micasa 0.1.6
 
-对比上一个正式版 0.1.4 的更新。本版重做了背景系统，加入独立设置窗口、置顶与窄窗口适配，并恢复了图片模糊背景。
+对比上一个正式版 0.1.5 的更新。
 
 ## feat
 
-- **背景模式重做**：保留亚克力、毛玻璃、图片模糊、纯色四种背景；窗口和全屏共用同一套效果与调色参数。
-  - **亚克力**：Win11 22H2+ 使用 Windows.UI.Composition 实时桌面模糊并叠加细颗粒噪点，颜色、不透明度、噪点、模糊强度均可调，默认黑色 70%、噪点 20%、模糊 50%；失焦后继续保持实时模糊；高对比度、省电模式或关闭系统透明效果时回退所选颜色的纯色。Win10 1809+ / Win11 21H2 使用经典系统亚克力（模糊强度由系统固定，设置里隐藏模糊滑块；颜色、不透明度和噪点由应用层叠加）。更老的系统或系统接口不可用时自动回退毛玻璃。
-  - **毛玻璃**：全自绘桌面截图模糊，颜色、不透明度、模糊强度可调（默认黑色 70%、模糊 30%）；平时隐藏，按 `F2` 可显示调试选项；亚克力不可用时设置里直接显示「毛玻璃 / 图片模糊 / 纯色」并自动回退毛玻璃，此时 `F2` 不再响应。虚拟桌面底图按 1/8 保存，刷新时避让窗口所在矩形，不截到自身也不闪窗；拖动/缩放时背景 200ms 渐入纯黑，放下刷新后再 200ms 渐出。
-  - **图片模糊**：恢复当前图片模糊背景，只有一条模糊度滑块（默认 50%，最低档相当于旧版 15% 强度），固定压暗；窗口和全屏跟随当前图片，翻页或旋转后重新生成底图。
-  - **纯色**：暗色预设整体提亮一档，支持自定义 HSV 取色；不透明度默认 70%，半透明时直接透出桌面。
-- **独立设置窗口**：设置改为可拖动的小窗口，可以拖到看图器窗口外，不再压暗主窗口；修改立即生效；背景选项和调节项按当前系统实际可用的背景模式呈现。配置升级到 v19，旧配置自动迁移。
-- **总是置顶与临时置顶**：设置新增「总是置顶」开关（默认关闭）。窗口模式胶囊里、打印按钮前新增置顶按钮：未开启时点击临时置顶，已开启时点击临时取消置顶，再点恢复，不写入设置；全屏始终置顶；设置窗口跟随主窗口的置顶状态。
-- **窄窗口适配**：窗口宽度低于 560 DIP 时隐藏胶囊里的详情按钮和详情面板，图片区占满宽度；低于 440 DIP 时隐藏底部缩略图条；拉宽后自动恢复（按 DPI 换算，不按物理像素硬编码）。
-- **扩展提示优化**：已安装且可解码的 WebP / HEIC / AVIF 格式不再显示 info 提示图标（HEIC 需 HEIF + HEVC 均可用）；检测只在打开或聚焦设置时进行，不阻塞打开图片。
-- **界面默认值**：背景预设色提亮一档；默认亚克力颜色/不透明度 70%、噪点 20%、模糊 50%，毛玻璃不透明度 70%、模糊 30%，纯色不透明度 70%。
+- **大图浏览重做**：放大视图改用按 LOD 层级管理的 tile 金字塔缓存，直接按当前显示倍率解码所需 mip 分辨率（50% 用 1/2 层、25% 用 1/4 层，非整数倍率在相邻两级间连续混合），避免 GPU 缩小高分辨率纹理产生噪点或清晰度台阶。GPU 只保存当前视口和前瞻环所需层级，按层 LRU 淘汰，活动集合永不淘汰；GPU 预算默认约 192MB，并通过 DXGI `QueryVideoMemoryInfo` 按显存预算/压力自动缩放。调度按硬优先级：当前可见视口 → 拖动方向外圈前瞻 → 其余外圈；可见 tile 可抢占外圈 worker，待上传队列也按可见性排序。每个瓦片从实际上传时刻独立淡入 160ms，缩放目标变化立即按目标视口预取，双击 fit→100% 柔和淡入高清层；缩回 base 足够清晰时整层隐藏并保留缓存。达到缓存阈值的超大/耗时图片（包括超大 Baseline/CMYK JPEG、Progressive JPEG）由独立后台 builder 一次性全图解码并建磁盘 tile 缓存，带内存门槛、低优先级和切图取消，建好后在线 worker 只读磁盘缓存。
+- **缩放/平移手感**：拖动松手带有轻微保守惯性（约 0.1s 指数衰减，最大滑行约 90 DIP，可随时打断）；滚轮/键盘缩放使用 log 空间平滑，无过冲、锚点稳定，遵循系统关闭动画。
+- **邻居预览预取**：当前图稳定空闲后自动在后台预取前后各一张低清预览（独立 2 张 LRU，约 ≤24MB，无需设置），第一下方向键或普通翻页可先显示占位再升级 base；长按连翻仍跳过预览、第二张起硬切并等待主帧。
+- **流式动画**：GIF / APNG / 动画 WebP 首帧立即上屏播放，后台按序解码后续帧（约 4 帧预读窗口）；超过帧数/字节预算时改用有界帧环，循环回开头自动从文件重流；源文件改为流式读取，不再整份压缩数据常驻内存，SVG/SVGZ 加入 32MB 大小与解压上限。
+- **详情面板与加载状态**：EXIF/文件属性移到后台线程，按 `(路径, generation, 尺寸)` 校验，快速连翻只显示最终停留图的正确详情；直方图仅详情可见时按需计算；详情面板静态内容做离屏缓存。高清 tile 加载与一次性缓存构建期间恢复加载圆圈（可见视口覆盖完成后切对勾，外圈预取不触发）。
+- **背景与功耗**：毛玻璃底图按需启动，刷新/模糊放到后台 worker 并用 generation 丢弃过期结果，完成后交叉淡入；图片模糊背景动画帧限 12fps；WUC 亚克力模糊滑块 40ms 防抖；空闲时主定时器降到 5Hz 并结束 1ms 计时精度，最小化停表，加载/动画/惯性/拖动时恢复高刷；主题检查降到 10s 并响应电源事件。
+- **设置保存与窗口**：滑块/取色器拖动只实时预览，鼠标抬起/动作完成/关闭设置时提交保存一次，异常未抬起有 800ms 兜底；INI 原子写入；设置变更按类别脏检查；设置窗口复用主窗口 D3D11/D2D 设备，正确处理 `WM_SIZE` / `WM_DPICHANGED`。
+- **资源与性能**：大图上传后按预算丢弃 CPU 像素副本，crop 上传后释放 CPU 像素，base 与 tile 构建共享像素；新增可复用大像素缓冲池、旋转缓冲复用；CMYK/ICC 提取与转换器缓存，大图 CMYK 分条并行转换；文件方向/可旋转/渐进式/APNG 探测缓存；GPU 纹理池复用与每帧上传限额；缩略图按数量+96MB 字节循环淘汰并回收纹理；后台扫描/缩略图/详情/预取/tile/磁盘构建统一 EcoQoS 分级与队列合并/有界化；监听低内存通知并收缩缓存，最小化/失焦回收非必要缓存与全景纹理。
 
 ## fix
 
-- 修复从菜单打开独立设置窗口后，主程序关闭按钮等需要点击两次才生效的问题（鼠标抬起发给新窗口导致残留吞点击、标题拖动和鼠标捕获状态）。
-- 修复设置里的滑块命中区过窄，点圆点上下半部或轨道附近容易没反应的问题；命中区扩大到覆盖圆点和整行高度。
-- 修复毛玻璃抓屏可能截到自身或切换抓屏方式时闪一帧的问题。
-- 修复毛玻璃快速拖放时的新旧背景硬切闪动。
-- 修复工具栏自动隐藏时鼠标光标一起消失的问题。
-- 修正置顶按钮图标方向。
+- 设置拖动不再触发文件夹重扫、清空缩略图、重建底片条或强制重居中；`CacheSample` 仅在采样改变时写入设置。
+- 修复设置面板滚动后隐藏的滑块/开关/色块/info 图标仍可能拦截点击的问题，header 与 footer 按钮保持优先。
+- 修复多文件/超长路径拖放时的固定缓冲越界风险，动态查询路径长度并明确打开第一个文件。
+- 修复全景纹理离开全景/切图/最小化后未释放及纹理上限过大的问题。
+- 修复日志每行重新打开并刷盘、实心画刷/渐变资源无上限累积、取色器 HSV 位图每帧重算等问题；日志改为持久缓冲，默认模式过滤高频调试行。
+- 修复自然排序反复分配字符串、目录缓存写入无谓 `fsync`、tile `used` 时间戳高频写入的问题。
+- 修复设置窗口跨 DPI/改变大小时的画布尺寸与点击错位；缩略图裁剪从只删一张改为按预算循环淘汰；后台 worker 队列溢出/积压风险修复。
 
 ## 安装
 
-- **MSI**：`Micasa-0.1.5-x64.msi`，默认安装到 `C:\Program Files\Micasa`。
-- **便携版**：`Micasa-0.1.5-portable-x64.zip`，解压到可写目录；空 `micasa.ini` 启用便携模式。
+- **MSI**：`Micasa-0.1.6-x64.msi`，默认安装到 `C:\Program Files\Micasa`。
+- **便携版**：`Micasa-0.1.6-portable-x64.zip`，解压到可写目录；空 `micasa.ini` 启用便携模式。
 
 Windows 10/11 不允许安装包静默修改默认程序；安装后请在“默认应用”中选择 Micasa。
 
 ---
 
-# Micasa 0.1.5 (English)
+# Micasa 0.1.6 (English)
 
-Changes since the previous stable release, 0.1.4. This release reworks the background system, adds a separate settings window, always-on-top and narrow-window adaptation, and restores the Image blur background.
+Changes since the previous stable release, 0.1.5.
 
 ## feat
 
-- **Reworked background modes:** Acrylic, Glass, Image blur and Solid share the same effects and colour controls in windowed and fullscreen mode.
-  - **Acrylic:** on Windows 11 22H2+ uses a Windows.UI.Composition backdrop blur for live desktop blurring with a fine noise layer; colour, opacity, noise and blur strength are adjustable, defaulting to black at 70%, noise 20%, blur 50%. Blur stays live when unfocused; falls back to an opaque version of the chosen colour under high contrast, battery saver, or when system transparency is disabled. Windows 10 1809+ / Windows 11 21H2 use the classic system acrylic (blur radius is fixed by the system, so the blur slider is hidden; colour, opacity and noise are overlaid by the app). Older systems or unavailable system APIs fall back to Glass automatically.
-  - **Glass:** fully self-drawn desktop screenshot blur with adjustable colour, opacity and blur strength (default black 70%, blur 30%); hidden by default and revealed as a debug option with `F2`. When Acrylic is unavailable, settings show Glass / Image blur / Solid directly and fall back to Glass automatically, and `F2` is ignored. A 1/8-scale virtual-desktop buffer avoids the window rectangle on refresh, so it never captures itself and does not flash; dragging or resizing fades to black over 200 ms, refreshes on drop and fades back in over 200 ms.
-  - **Image blur:** restores the blurred-current-image backdrop with a single blur-strength slider (default 50%; the minimum matches the previous 15% strength) and fixed darkening; windowed and fullscreen follow the current image and rebuild the backdrop after page changes or rotation.
-  - **Solid:** dark presets are one step brighter, with a custom HSV picker; opacity defaults to 70%, and translucency shows the desktop directly.
-- **Separate settings window:** settings now open in a draggable window that can move outside the viewer and no longer dims the main window; changes apply immediately; background options and controls reflect the modes actually available on the current system. Config schema upgraded to v19 with automatic migration.
-- **Always on top and temporary pin:** added an “Always on top” toggle (off by default). A pin button before the print button in the windowed capsule temporarily pins or unpins the window without writing to settings; fullscreen is always on top; the settings window follows the main window's topmost state.
-- **Narrow-window adaptation:** below 560 DIP wide, the details button and panel are hidden and the image uses the full width; below 440 DIP the bottom filmstrip is hidden; both return when widened (scaled by DPI, never hard-coded physical pixels).
-- **Extension hint cleanup:** installed and decodable WebP / HEIC / AVIF formats no longer show the info hint icon (HEIC requires both HEIF and HEVC); detection runs only when settings is opened or focused, without blocking image opening.
-- **UI defaults:** background presets are brighter; defaults are Acrylic colour/opacity 70%, noise 20%, blur 50%; Glass opacity 70%, blur 30%; Solid opacity 70%.
+- **Reworked large-image viewing:** zoomed views now use a per-LOD tile pyramid that decodes directly at the mip resolution needed for the current display scale (1/2 layer at 50%, 1/4 at 25%, continuous blending between adjacent levels otherwise), avoiding GPU minification noise and sharpness steps. The GPU stores only levels needed by the active viewport and lookahead ring, with per-level LRU eviction where active entries are never evicted; the GPU budget defaults to ~192 MB and adapts via DXGI `QueryVideoMemoryInfo`. Scheduling uses strict tiers — visible viewport, forward ring in the drag direction, remaining outer ring — with visible tiles able to preempt ring workers and pending uploads ordered by visibility. Each tile fades in independently over 160 ms from upload; zoom targets prefetch immediately and double-click fit→100% fades the high-res layer as a batch; the tile layer hides while keeping its cache once base is sharp enough. Cache-worthy large images (including huge Baseline/CMYK JPEG and Progressive JPEG) are decoded once by an independent background builder into the disk tile cache with a memory guard, low priority and navigation cancellation; online workers then read only that cache.
+- **Zoom/pan feel:** a short conservative pan inertia after release (~0.1 s exponential decay, max ~90 DIP, interruptible at any time); wheel/keyboard zoom smooths in log space without overshoot, keeps the anchor stable and honours disabled system animations.
+- **Neighbour preview prefetch:** after the current image settles, a low-priority background worker prefetches lightweight previous/next previews (separate 2-entry LRU, about ≤24 MB, no setting). The first arrow key or normal page turn can show the placeholder before base; long-press navigation still skips previews, hard-cuts from the second image and waits for the main frame.
+- **Streaming animations:** GIF / APNG / animated WebP show and play the first frame immediately while later frames are decoded in order in the background (~4-frame read-ahead). Above the frame-count/byte budget, playback switches to a bounded frame ring and re-streams from the source when looping; source files are read as streams instead of keeping whole compressed files in memory, and SVG/SVGZ gain 32 MB input/decompression caps.
+- **Details panel and loading state:** EXIF/file properties load on a background thread with `(path, generation, dimensions)` validation, so rapid navigation only shows correct info for the final image; the histogram is computed on demand only while details is visible; the static details panel is cached off-screen. The loading spinner returns during high-res tile loading and one-shot cache building (settles with a check once the visible viewport is covered; outer-ring prefetch does not trigger it).
+- **Background and power:** Glass desktop capture starts on demand, refresh/blur runs on a background worker with generation-discarded results and cross-fade; Image blur updates at most 12 fps during animations; WUC acrylic blur slider is debounced 40 ms; when idle the main timer drops to 5 Hz and ends 1 ms timer precision, stops on minimize and returns to full rate for loading/animations/inertia/drag; theme polling drops to 10 s and handles power events.
+- **Settings persistence and window:** sliders/colour pickers preview live without writing to disk and commit once on mouse-up/action/close, with an 800 ms fallback and atomic INI writes; setting changes are dirty-checked per category; the settings window shares the main D3D11/D2D device and handles `WM_SIZE` / `WM_DPICHANGED`.
+- **Resources and performance:** large-image CPU copies are dropped by budget after upload, crops release CPU pixels and base/tile building share pixels; reusable large-pixel buffer pool and rotation buffer reuse; CMYK/ICC extraction and converter caches with row-parallel conversion for large CMYK images; orientation/rotate-support/progressive/APNG probe caches; GPU texture pool reuse and per-frame upload limits; thumbnails evict in a loop by count + 96 MB bytes and recycle textures; scan/thumbnail/details/prefetch/tile/disk-build workers use EcoQoS tiers plus coalescing/bounded queues; Windows low-memory notifications trim caches, and minimize/focus loss reclaims non-essential caches and panorama textures.
 
 ## fix
 
-- Fixed the main window close button and other clicks sometimes needing two clicks after opening the separate settings window from the menu (a mouse-up delivered to the new window left stale click-swallow, title-drag and capture state behind).
-- Fixed settings sliders having a hit area only as tall as the thin track, so clicking the upper/lower half of the knob or near the track could miss; the hit area now covers the knob and full row height.
-- Fixed Glass capture potentially capturing itself or flashing a frame when switching capture methods.
-- Fixed a hard cut/flash when quickly dragging and dropping with Glass.
-- Fixed the mouse cursor disappearing together with the auto-hidden toolbar.
-- Fixed the direction of the pin button icon.
+- Dragging settings sliders no longer triggers folder rescans, clears thumbnails, rebuilds the filmstrip or forces recentring; `CacheSample` writes settings only when the sample changes.
+- Fixed hidden scrolled settings controls (sliders/toggles/swatches/info icons) intercepting clicks; header and footer buttons keep priority.
+- Fixed drag-and-drop with multiple files or very long paths: path lengths are queried dynamically and multi-file drops explicitly open the first file.
+- Fixed panorama texture retention after leaving panorama/navigation/minimize and unified texture limits.
+- Fixed per-line log file open/flush, unbounded solid/gradient resource growth and per-frame HSV picker regeneration; logging now uses a persistent buffer and filters noisy debug lines by default.
+- Fixed natural-sort string allocations, unnecessary `fsync` on folder cache writes and high-frequency tile `used` timestamp writes.
+- Fixed settings window canvas sizing/hit testing across DPI changes and sizes; thumbnail trimming now evicts by budget in a loop; background worker queue overflow/backlog risks addressed.
 
 ## Installation
 
-- **MSI:** `Micasa-0.1.5-x64.msi`, installed to `C:\Program Files\Micasa` by default.
-- **Portable:** `Micasa-0.1.5-portable-x64.zip`; extract to a writable folder. An empty `micasa.ini` enables portable mode.
+- **MSI:** `Micasa-0.1.6-x64.msi`, installed to `C:\Program Files\Micasa` by default.
+- **Portable:** `Micasa-0.1.6-portable-x64.zip`; extract to a writable folder. An empty `micasa.ini` enables portable mode.
 
 Windows 10/11 does not allow the installer to change default apps silently; choose Micasa under Default Apps after installation.

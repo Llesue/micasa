@@ -8,8 +8,9 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::GENERIC_WRITE;
@@ -234,9 +235,31 @@ pub fn lookup(path: &Path, orientation: u16) -> Option<Entry> {
     })
 }
 
-/// 命中后刷新 last_used；失败无所谓。
+/// 命中后刷新 last_used；按目录节流写盘，避免平移时高频小文件 I/O。
 pub fn touch(entry: &Entry) {
-    let _ = fs::write(entry.dir.join("used"), now_secs().to_string());
+    use std::sync::{LazyLock, Mutex};
+    static TOUCHED: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    const TOUCH_THROTTLE_SECS: u64 = 10 * 60;
+    let now = now_secs();
+    let mut map = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let last = map.get(&entry.dir).copied().unwrap_or(0);
+    if now.saturating_sub(last) < TOUCH_THROTTLE_SECS {
+        return;
+    }
+    map.insert(entry.dir.clone(), now);
+    if map.len() > 256 {
+        map.retain(|_, t| now.saturating_sub(*t) < TOUCH_THROTTLE_SECS);
+    }
+    drop(map);
+    let _ = fs::write(entry.dir.join("used"), now.to_string());
+}
+
+/// 低内存时释放 tile 内存缓存。
+pub fn trim_memory() {
+    let mut mem = TILE_MEM.lock().unwrap_or_else(|e| e.into_inner());
+    mem.map.clear();
+    mem.order.clear();
+    mem.bytes = 0;
 }
 
 fn write_png(
@@ -372,6 +395,8 @@ pub struct BuildSpec<'a> {
     pub gen: u64,
     pub alpha: bool,
     pub base: Option<(&'a [u8], u32, u32)>,
+    /// 优先构建的视口热区（源文件坐标）。
+    pub hot: Option<CropRect>,
 }
 
 /// 从全分辨率像素切 tile 写盘。`tile_pixels(level,x,y,w,h)` 返回 BGRA。
@@ -394,6 +419,7 @@ where
         gen,
         alpha,
         base,
+        hot,
     } = *spec;
     // 两个 decoder 可能并发首次建同一张图；锁只保护写入，不阻塞读缓存。
     let _build_guard = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -420,9 +446,20 @@ where
     let nx = w.div_ceil(TILE);
     let ny = h.div_ceil(TILE);
     let tile_count = (nx as usize) * (ny as usize);
-    // 每个线程独立 WIC factory/encoder；最多 4 路，避免内存峰值和 IO 争抢。
+    // 优先构建当前视口/邻近热区，其余再补全。
+    let mut order: Vec<usize> = (0..tile_count).collect();
+    if let Some(hr) = hot {
+        let hx = (hr.x as f64 + hr.w as f64 * 0.5) / w.max(1) as f64 * nx as f64;
+        let hy = (hr.y as f64 + hr.h as f64 * 0.5) / h.max(1) as f64 * ny as f64;
+        order.sort_by_key(|&i| {
+            let tx = (i % nx as usize) as f64 + 0.5;
+            let ty = (i / nx as usize) as f64 + 0.5;
+            (((tx - hx).powi(2) + (ty - hy).powi(2)) * 1000.0) as i64
+        });
+    }
+    // 每个线程独立 WIC factory/encoder；最多 2 路，限制后台并发与内存峰值。
     let workers = std::thread::available_parallelism()
-        .map(|n| n.get().min(4))
+        .map(|n| n.get().min(2))
         .unwrap_or(1)
         .min(tile_count.max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -430,6 +467,7 @@ where
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
+                crate::threading::background_current(true, true);
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -451,10 +489,11 @@ where
                         ok_flag.store(false, Ordering::SeqCst);
                         break;
                     }
-                    let i = next.fetch_add(1, Ordering::SeqCst);
-                    if i >= tile_count {
+                    let oi = next.fetch_add(1, Ordering::SeqCst);
+                    if oi >= tile_count {
                         break;
                     }
+                    let i = order[oi];
                     let tx = (i % nx as usize) as u32;
                     let ty = (i / nx as usize) as u32;
                     let x = tx * TILE;
@@ -542,7 +581,7 @@ unsafe fn load_tile(
         )
         .ok()?;
     let stride = tw * 4;
-    let mut buf = vec![0u8; (stride * th) as usize];
+    let mut buf = crate::bufpool::acquire((stride * th) as usize);
     let src: IWICBitmapSource = converter.cast().ok()?;
     src.CopyPixels(std::ptr::null(), stride, &mut buf).ok()?;
     Some(buf)
@@ -700,3 +739,70 @@ pub fn cleanup_thread() {
 }
 
 
+
+
+// ---------------------------------------------------------------------------
+// 后台全图 tile 缓存构建协调：同一路径只允许一个 builder；切图时可取消；
+// 失败/被取消会清理状态，避免 UI 反复触发或 tile worker 并发全解。
+
+struct BuildState {
+    building: HashMap<PathBuf, Arc<AtomicU64>>,
+    failed: HashMap<PathBuf, Instant>,
+    tokens: Vec<(PathBuf, Arc<AtomicU64>)>,
+}
+
+static BUILD_STATE: std::sync::LazyLock<Mutex<BuildState>> = std::sync::LazyLock::new(|| {
+    Mutex::new(BuildState {
+        building: HashMap::new(),
+        failed: HashMap::new(),
+        tokens: Vec::new(),
+    })
+});
+
+pub fn begin_build(path: &Path) -> Option<Arc<AtomicU64>> {
+    let mut st = BUILD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if st.building.contains_key(path) {
+        return None;
+    }
+    if let Some(t) = st.failed.get(path) {
+        if t.elapsed() < Duration::from_secs(60) {
+            return None;
+        }
+    }
+    let token = Arc::new(AtomicU64::new(0));
+    st.building.insert(path.to_path_buf(), token.clone());
+    st.tokens.push((path.to_path_buf(), token.clone()));
+    Some(token)
+}
+
+pub fn finish_build(path: &Path, ok: bool, canceled: bool) {
+    let mut st = BUILD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.building.remove(path);
+    st.tokens.retain(|(p, _)| p != path);
+    if ok {
+        st.failed.remove(path);
+    } else if !canceled {
+        st.failed.insert(path.to_path_buf(), Instant::now());
+    }
+}
+
+pub fn is_building(path: &Path) -> bool {
+    let st = BUILD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.building.contains_key(path)
+}
+
+pub fn recently_failed(path: &Path) -> bool {
+    let st = BUILD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.failed
+        .get(path)
+        .map(|t| t.elapsed() < Duration::from_secs(60))
+        .unwrap_or(false)
+}
+
+/// 切图/离开时取消所有在途 builder（全图解码无法中途打断，但会在解码后/切块间停止）。
+pub fn cancel_builds() {
+    let st = BUILD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, token) in st.tokens.iter() {
+        token.store(1, Ordering::SeqCst);
+    }
+}

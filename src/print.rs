@@ -125,7 +125,7 @@ unsafe fn do_print(hdc: HDC, path: &std::path::Path, page: u32, copies: u32) -> 
     let dx = (hres - dw) / 2;
     let dy = (vres - dh) / 2;
 
-    let mut pixels = frame.pixels;
+    let mut pixels = frame.pixels.as_ref().clone();
     // 预乘 BGRA 合成到白纸上；GDI 打印不处理 alpha。
     for p in pixels.as_chunks_mut::<4>().0 {
         let a = p[3] as u32;

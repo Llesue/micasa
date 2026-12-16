@@ -6,7 +6,7 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::gif::{box_down, Anim};
+use crate::gif::{box_down, Anim, AnimFrame, AnimMeta};
 
 struct Fctl {
     width: u32,
@@ -34,6 +34,11 @@ struct Ihdr {
 
 /// 只扫 PNG 的 chunk 头，确认 acTL 在 IDAT 之前，避免给普通 PNG 多做一次读盘。
 pub fn is_apng(path: &Path) -> bool {
+    static CACHE: std::sync::OnceLock<crate::probe::Cache<bool>> = std::sync::OnceLock::new();
+    crate::probe::cached(&CACHE, path, || is_apng_uncached(path))
+}
+
+fn is_apng_uncached(path: &Path) -> bool {
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
@@ -267,9 +272,7 @@ pub fn decode(path: &Path, max_side: u32) -> Result<Anim, String> {
     if out_frames.is_empty() {
         return Err("APNG 没有可解码的帧".into());
     }
-    let has_alpha = out_frames
-        .iter()
-        .any(|f| f.as_chunks::<4>().0.iter().any(|p| p[3] != 255));
+    let has_alpha = out_frames.iter().any(|f| crate::simd::has_non_opaque_px(f));
     Ok(Anim {
         frames: out_frames,
         delays,
@@ -385,4 +388,415 @@ fn scaled_dims(sw: u32, sh: u32, target: u32) -> (u32, u32) {
         ((sw as f64 * scale).round() as u32).max(1),
         ((sh as f64 * scale).round() as u32).max(1),
     )
+}
+
+// ---------------------------------------------------------------------------
+// 流式 APNG 解码：按顺序读 chunk，逐帧解压/合成，源文件不整体读入内存。
+
+fn read_chunk_header(r: &mut impl Read) -> Result<Option<(u32, [u8; 4])>, String> {
+    let mut first = [0u8; 1];
+    match r.read(&mut first) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(e) => return Err(format!("读取 PNG 失败: {e}")),
+    }
+    let mut rest = [0u8; 7];
+    r.read_exact(&mut rest).map_err(|_| "PNG 数据提前结束".to_string())?;
+    let len = u32::from_be_bytes([first[0], rest[0], rest[1], rest[2]]);
+    let typ = [rest[3], rest[4], rest[5], rest[6]];
+    Ok(Some((len, typ)))
+}
+
+fn read_exact_n(r: &mut impl Read, len: u32) -> Result<Vec<u8>, String> {
+    let mut v = vec![0u8; len as usize];
+    r.read_exact(&mut v).map_err(|_| "PNG 数据提前结束".to_string())?;
+    Ok(v)
+}
+
+fn skip_n(r: &mut impl Read, mut n: u64) -> Result<(), String> {
+    let mut scratch = [0u8; 8192];
+    while n > 0 {
+        let take = n.min(scratch.len() as u64) as usize;
+        r.read_exact(&mut scratch[..take]).map_err(|_| "PNG 数据提前结束".to_string())?;
+        n -= take as u64;
+    }
+    Ok(())
+}
+
+fn skip_body_crc(r: &mut impl Read, len: u32) -> Result<(), String> {
+    skip_n(r, len as u64 + 4)
+}
+
+struct ApngInfo {
+    width: u32,
+    height: u32,
+    ow: u32,
+    oh: u32,
+    loops: u16,
+    delays: Vec<u32>,
+    has_alpha: bool,
+}
+
+#[allow(clippy::while_let_loop)]
+fn scan_apng_info(path: &Path, max_side: u32) -> Result<ApngInfo, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| format!("读取 PNG 失败: {e}"))?;
+    let mut sig = [0u8; 8];
+    f.read_exact(&mut sig).map_err(|_| "PNG 数据提前结束".to_string())?;
+    if sig != [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
+        return Err("不是 PNG".into());
+    }
+    let mut ihdr: Option<Ihdr> = None;
+    let mut actl_frames: Option<u32> = None;
+    let mut delays = Vec::new();
+    let mut loops = 0u16;
+    let mut has_trns = false;
+    let mut saw_actl = false;
+    loop {
+        let Some((len, typ)) = read_chunk_header(&mut f)? else { break };
+        match &typ {
+            b"IHDR" => {
+                if len < 13 { return Err("PNG IHDR 无效".into()); }
+                let b = read_exact_n(&mut f, len)?;
+                skip_n(&mut f, 4)?;
+                if b.len() >= 13 {
+                    ihdr = Some(Ihdr {
+                        width: be32(&b[0..4]),
+                        height: be32(&b[4..8]),
+                        depth: b[8],
+                        color: b[9],
+                        interlace: b[12],
+                    });
+                }
+            }
+            b"acTL" => {
+                if len >= 8 {
+                    let b = read_exact_n(&mut f, len)?;
+                    skip_n(&mut f, 4)?;
+                    actl_frames = Some(be32(&b[0..4]));
+                    let plays = be32(&b[4..8]).min(u16::MAX as u32) as u16;
+                    loops = plays;
+                    saw_actl = true;
+                } else {
+                    skip_body_crc(&mut f, len)?;
+                }
+            }
+            b"tRNS" => {
+                has_trns = true;
+                skip_body_crc(&mut f, len)?;
+            }
+            b"fcTL" => {
+                if len >= 26 {
+                    let b = read_exact_n(&mut f, len)?;
+                    skip_n(&mut f, 4)?;
+                    let delay_num = u16::from_be_bytes([b[20], b[21]]);
+                    let delay_den = u16::from_be_bytes([b[22], b[23]]);
+                    let den = if delay_den == 0 { 100 } else { delay_den as u32 };
+                    let ms = if delay_num == 0 {
+                        100
+                    } else {
+                        (delay_num as u32 * 1000 / den).clamp(20, 1000)
+                    };
+                    delays.push(ms);
+                } else {
+                    skip_body_crc(&mut f, len)?;
+                }
+            }
+            b"IEND" => break,
+            _ => skip_body_crc(&mut f, len)?,
+        }
+    }
+    let Some(h) = ihdr else { return Err("PNG 缺少 IHDR".into()); };
+    if !saw_actl || delays.is_empty() {
+        return Err("不是 APNG".into());
+    }
+    if h.depth != 8 || h.interlace != 0 {
+        return Err("APNG 只支持 8bit 非隔行".into());
+    }
+    if !matches!(h.color, 0 | 2 | 3 | 4 | 6) {
+        return Err("APNG 颜色类型不支持".into());
+    }
+    if h.width == 0 || h.height == 0 || h.width as u64 * h.height as u64 > 16_000_000 {
+        return Err("APNG 尺寸过大".into());
+    }
+    let max_frames = actl_frames.unwrap_or(delays.len() as u32).clamp(1, 4096) as usize;
+    delays.truncate(max_frames.min(delays.len()));
+    let target = max_side.max(64);
+    let (ow, oh) = scaled_dims(h.width, h.height, target);
+    Ok(ApngInfo {
+        width: h.width,
+        height: h.height,
+        ow,
+        oh,
+        loops,
+        delays,
+        has_alpha: matches!(h.color, 4 | 6) || has_trns,
+    })
+}
+
+pub struct ApngDecoder {
+    path: std::path::PathBuf,
+    max_side: u32,
+    meta: AnimMeta,
+    r: std::io::BufReader<std::fs::File>,
+    width: u32,
+    height: u32,
+    color: u8,
+    bpp: usize,
+    palette: Vec<[u8; 4]>,
+    canvas: Vec<u8>,
+    pending: Option<Fctl>,
+    next_ctl: Option<Fctl>,
+    compressed: Vec<u8>,
+    done: bool,
+    started: bool,
+}
+
+impl ApngDecoder {
+    pub fn open(path: &Path, max_side: u32) -> Result<Self, String> {
+        let info = scan_apng_info(path, max_side)?;
+        let f = std::fs::File::open(path).map_err(|e| format!("读取 PNG 失败: {e}"))?;
+        let r = std::io::BufReader::with_capacity(64 * 1024, f);
+        let meta = AnimMeta {
+            delays: info.delays,
+            loops: info.loops,
+            width: info.ow,
+            height: info.oh,
+            disp_w: info.width,
+            disp_h: info.height,
+            has_alpha: info.has_alpha,
+            total: 0,
+        };
+        let mut d = Self {
+            path: path.to_path_buf(),
+            max_side,
+            meta,
+            r,
+            width: 0,
+            height: 0,
+            color: 0,
+            bpp: 0,
+            palette: Vec::new(),
+            canvas: Vec::new(),
+            pending: None,
+            next_ctl: None,
+            compressed: Vec::new(),
+            done: false,
+            started: false,
+        };
+        d.meta.total = d.meta.delays.len() as u32;
+        Ok(d)
+    }
+
+    pub fn meta(&self) -> AnimMeta {
+        self.meta.clone()
+    }
+
+    pub fn reset(&mut self) -> Result<(), String> {
+        *self = Self::open(&self.path, self.max_side)?;
+        Ok(())
+    }
+
+    fn finish(&mut self, ctl: Fctl) -> Result<AnimFrame, String> {
+        let fw = ctl.width;
+        let fh = ctl.height;
+        let fx = ctl.x;
+        let fy = ctl.y;
+        if fw == 0
+            || fh == 0
+            || fx as u64 + fw as u64 > self.width as u64
+            || fy as u64 + fh as u64 > self.height as u64
+        {
+            return Err("APNG 帧越界".into());
+        }
+        let raw = inflate(&self.compressed)?;
+        let pixels = unfilter(&raw, fw, fh, self.bpp)?;
+        let saved = if ctl.dispose == 2 {
+            Some(copy_rect(&self.canvas, self.width, fx, fy, fw, fh))
+        } else {
+            None
+        };
+        for y in 0..fh as usize {
+            for x in 0..fw as usize {
+                let si = (y * fw as usize + x) * self.bpp;
+                let px = pixel(&pixels[si..si + self.bpp], self.color, &self.palette);
+                let a = px[3] as u32;
+                let src = [
+                    ((px[2] as u32 * a + 127) / 255) as u8,
+                    ((px[1] as u32 * a + 127) / 255) as u8,
+                    ((px[0] as u32 * a + 127) / 255) as u8,
+                    a as u8,
+                ];
+                let di = (((fy as usize + y) * self.width as usize) + (fx as usize + x)) * 4;
+                if ctl.blend == 0 {
+                    self.canvas[di..di + 4].copy_from_slice(&src);
+                } else {
+                    let inv = 255 - a;
+                    for k in 0..4 {
+                        self.canvas[di + k] = (src[k] as u32
+                            + self.canvas[di + k] as u32 * inv / 255)
+                            .min(255) as u8;
+                    }
+                }
+            }
+        }
+        let (scaled, ow, oh) = box_down(&self.canvas, self.width, self.height, self.max_side.max(64));
+        let has_alpha = crate::simd::has_non_opaque_px(&scaled);
+        let den = if ctl.delay_den == 0 { 100 } else { ctl.delay_den as u32 };
+        let ms = if ctl.delay_num == 0 {
+            100
+        } else {
+            (ctl.delay_num as u32 * 1000 / den).clamp(20, 1000)
+        };
+        match ctl.dispose {
+            1 => clear_rect(&mut self.canvas, self.width, fx, fy, fw, fh),
+            2 => {
+                if let Some(s) = saved {
+                    restore_rect(&mut self.canvas, self.width, fx, fy, fw, fh, &s);
+                }
+            }
+            _ => {}
+        }
+        Ok(AnimFrame {
+            pixels: scaled,
+            width: ow,
+            height: oh,
+            delay: ms,
+            has_alpha,
+        })
+    }
+
+    pub fn next_frame(&mut self) -> Result<Option<AnimFrame>, String> {
+        if self.done {
+            return Ok(None);
+        }
+        if !self.started {
+            self.started = true;
+            let mut sig = [0u8; 8];
+            self.r
+                .read_exact(&mut sig)
+                .map_err(|_| "PNG 数据提前结束".to_string())?;
+            if sig != [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
+                return Err("不是 PNG".into());
+            }
+        }
+        loop {
+            if let Some(ctl) = self.next_ctl.take() {
+                self.pending = Some(ctl);
+                self.compressed.clear();
+            }
+            let Some((len, typ)) = read_chunk_header(&mut self.r)? else {
+                if let Some(prev) = self.pending.take() {
+                    if !self.compressed.is_empty() {
+                        self.done = true;
+                        return Ok(Some(self.finish(prev)?));
+                    }
+                }
+                self.done = true;
+                return Ok(None);
+            };
+            match &typ {
+                b"IHDR" => {
+                    let b = read_exact_n(&mut self.r, len)?;
+                    skip_n(&mut self.r, 4)?;
+                    if b.len() < 13 {
+                        return Err("PNG IHDR 无效".into());
+                    }
+                    let h = Ihdr {
+                        width: be32(&b[0..4]),
+                        height: be32(&b[4..8]),
+                        depth: b[8],
+                        color: b[9],
+                        interlace: b[12],
+                    };
+                    if h.depth != 8 || h.interlace != 0 {
+                        return Err("APNG 只支持 8bit 非隔行".into());
+                    }
+                    self.width = h.width;
+                    self.height = h.height;
+                    self.color = h.color;
+                    self.bpp = match h.color {
+                        0 => 1,
+                        2 => 3,
+                        3 => 1,
+                        4 => 2,
+                        6 => 4,
+                        _ => return Err("APNG 颜色类型不支持".into()),
+                    };
+                    self.canvas = vec![0u8; (self.width as usize * self.height as usize * 4).max(4)];
+                }
+                b"PLTE" => {
+                    let b = read_exact_n(&mut self.r, len)?;
+                    skip_n(&mut self.r, 4)?;
+                    self.palette.clear();
+                    for c in b.as_chunks::<3>().0 {
+                        self.palette.push([c[0], c[1], c[2], 255]);
+                    }
+                }
+                b"tRNS" => {
+                    let b = read_exact_n(&mut self.r, len)?;
+                    skip_n(&mut self.r, 4)?;
+                    if self.color == 3 {
+                        for (i, a) in b.iter().enumerate() {
+                            if let Some(e) = self.palette.get_mut(i) {
+                                e[3] = *a;
+                            }
+                        }
+                    }
+                }
+                b"fcTL" => {
+                    let b = read_exact_n(&mut self.r, len)?;
+                    skip_n(&mut self.r, 4)?;
+                    if b.len() < 26 {
+                        continue;
+                    }
+                    let ctl = Fctl {
+                        width: be32(&b[4..8]),
+                        height: be32(&b[8..12]),
+                        x: be32(&b[12..16]),
+                        y: be32(&b[16..20]),
+                        delay_num: u16::from_be_bytes([b[20], b[21]]),
+                        delay_den: u16::from_be_bytes([b[22], b[23]]),
+                        dispose: b[24],
+                        blend: b[25],
+                    };
+                    let mut out = None;
+                    if let Some(prev) = self.pending.take() {
+                        if !self.compressed.is_empty() {
+                            out = Some(self.finish(prev)?);
+                        }
+                    }
+                    self.pending = Some(ctl);
+                    self.compressed.clear();
+                    if let Some(f) = out {
+                        return Ok(Some(f));
+                    }
+                }
+                b"IDAT" => {
+                    if self.pending.is_some() {
+                        let b = read_exact_n(&mut self.r, len)?;
+                        skip_n(&mut self.r, 4)?;
+                        self.compressed.extend_from_slice(&b);
+                    } else {
+                        skip_body_crc(&mut self.r, len)?;
+                    }
+                }
+                b"fdAT" if self.pending.is_some() && len > 4 => {
+                    let b = read_exact_n(&mut self.r, len)?;
+                    skip_n(&mut self.r, 4)?;
+                    self.compressed.extend_from_slice(&b[4..]);
+                }
+                b"IEND" => {
+                    skip_body_crc(&mut self.r, len)?;
+                    self.done = true;
+                    if let Some(prev) = self.pending.take() {
+                        if !self.compressed.is_empty() {
+                            return Ok(Some(self.finish(prev)?));
+                        }
+                    }
+                    return Ok(None);
+                }
+                _ => skip_body_crc(&mut self.r, len)?,
+            }
+        }
+    }
 }

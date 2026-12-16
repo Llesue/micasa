@@ -11,7 +11,10 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData, COPYDATASTRUCT,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    CreateMemoryResourceNotification, GlobalAlloc, GlobalLock, GlobalUnlock,
+    LowMemoryResourceNotification, QueryMemoryResourceNotification, GMEM_MOVEABLE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_ADD, VK_CONTROL, VK_DOWN,
     VK_ESCAPE, VK_F1, VK_F11, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RIGHT, VK_SUBTRACT,
@@ -52,6 +55,7 @@ thread_local! {
 #[link(name = "winmm")]
 unsafe extern "system" {
     fn timeBeginPeriod(period: u32) -> u32;
+    fn timeEndPeriod(period: u32) -> u32;
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
@@ -174,13 +178,19 @@ impl Filmstrip {
 }
 
 struct GifPlayback {
-    frames: Vec<Bitmap>,
+    frames: Vec<Option<Bitmap>>,
     delays: Vec<u32>,
     loops: u16,
     loops_done: u16,
     index: usize,
     next: Instant,
     playing: bool,
+    total: usize,
+    ring: bool,
+    cycle: u32,
+    width: u32,
+    height: u32,
+    restart_pending: bool,
 }
 
 struct Loaded {
@@ -191,21 +201,19 @@ struct Loaded {
     is_preview: bool,
     has_alpha: bool,
     hist: Vec<u32>,
-    /// 保留一份 CPU 像素，旋转时直接转，不用重新解码大文件。
-    pixels: Vec<u8>,
+    /// 保留一份 CPU 像素（大图按预算丢弃），旋转时可直接转，否则异步重解。
+    pixels: std::sync::Arc<Vec<u8>>,
 }
 
 struct CropLoaded {
     bitmap: Bitmap,
+    #[allow(dead_code)]
     x: f64,
     y: f64,
     w: f64,
     h: f64,
     /// 裁剪位图长边 / 裁剪图长边，<=1；用于判断是否需要重新裁剪
     zoom: f64,
-    bw: u32,
-    bh: u32,
-    pixels: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -378,6 +386,11 @@ struct Drag {
     cx: f64,
     cy: f64,
     moved: bool,
+    last_x: f32,
+    last_y: f32,
+    last_t: Instant,
+    vx: f64,
+    vy: f64,
 }
 
 struct App {
@@ -392,6 +405,7 @@ struct App {
     view: View,
     frame: Option<Loaded>,
     crop: Option<CropLoaded>,
+    tile_ring: crate::tile_ring::TileRing,
     crop_pending: bool,
     crop_failed: bool,
     crop_key: Option<(u32, u32, u32, u32, u32)>,
@@ -409,6 +423,11 @@ struct App {
     renderer: Renderer,
     desk: Option<crate::backdrop::Desk>,
     glass_bg: Option<Bitmap>,
+    glass_prev: Option<Bitmap>,
+    glass_xfade: f32,
+    glass_worker: Option<crate::backdrop::GlassWorker>,
+    glass_gen: u64,
+    glass_reveal_after_refresh: bool,
     img_blur: Option<Bitmap>,
     img_blur_dims: (u32, u32),
     glass_fade: f32,
@@ -422,12 +441,13 @@ struct App {
     in_toggle: bool,
     active: bool,
     decoder: Decoder,
-    loupe_decoder: Decoder,
-    pano_decoder: Decoder,
-    scanner: Scanner,
+    loupe_decoder: Option<Decoder>,
+    pano_decoder: Option<Decoder>,
+    scanner: Option<Scanner>,
     gen: u64,
     scan_gen: u64,
     scan_pending: bool,
+    scan_deferred: bool,
     page: u32,
     pages: u32,
     requested_side: u32,
@@ -468,6 +488,33 @@ struct App {
     applied_background: BackgroundMode,
     applied_glass_blur: f32,
     applied_image_blur: f32,
+    applied_formats: u32,
+    applied_acrylic_blur: f32,
+    applied_nav_bar: bool,
+    settings_changed_live: bool,
+    pan_vel_x: f64,
+    pan_vel_y: f64,
+    last_img_blur: Instant,
+    prefetch: Option<crate::prefetch::PrefetchWorker>,
+    prefetch_armed: Option<(PathBuf, u64, usize)>,
+    memory_low: bool,
+    mem_notify: Option<HANDLE>,
+    last_mem_check: Instant,
+    wuc_blur_pending: Option<f32>,
+    wuc_blur_at: Option<Instant>,
+    settings_live_since: Instant,
+    inactive_reclaimed: bool,
+    timer_ms: std::cell::Cell<u32>,
+    timer_period: std::cell::Cell<bool>,
+    tick_fast_ms: std::cell::Cell<u32>,
+    bench_switch_at: Option<Instant>,
+    bench_preview_logged: bool,
+    bench_base_logged: bool,
+    bench_mem_at: Instant,
+    bench_peak_ws: u64,
+    bench_peak_tile: usize,
+    pointer_moves: u64,
+    pointer_frames: u64,
     topmost_override: Option<bool>,
     last_always_on_top: bool,
     prev: Option<Loaded>,
@@ -511,7 +558,7 @@ struct App {
     show_glass: bool,
     codec_support: crate::decode::ExtensionSupport,
     modal_click_swallow: bool,
-    thumb_worker: ThumbWorker,
+    thumb_worker: Option<ThumbWorker>,
     thumbs: HashMap<PathBuf, ThumbState>,
     strip_gen: u64,
     film: Filmstrip,
@@ -522,8 +569,15 @@ struct App {
     details_gps_hit: Option<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F>,
     details: Option<Details>,
     details_key: Option<(PathBuf, u64)>,
+    details_worker: crate::details::DetailsWorker,
+    details_req_key: Option<crate::details::DetailsKey>,
+    details_retry_at: Option<Instant>,
     details_show_gps: bool,
     hist_bmp: Option<Bitmap>,
+    details_cache: Option<Bitmap>,
+    details_cache_key: u64,
+    prefetched_frame_gen: Option<u64>,
+    tile_load_active: bool,
     gif: Option<GifPlayback>,
     codec_prompt: Option<&'static CodecPrompt>,
     codec_buttons: Vec<(
@@ -636,10 +690,6 @@ pub fn run(path: PathBuf) -> Result<()> {
         DragAcceptFiles(hwnd, true);
     }
     let decoder = Decoder::spawn_with_policy(hwnd, settings.cache_policy());
-    let loupe_decoder = Decoder::spawn_with_policy(hwnd, settings.cache_policy());
-    let pano_decoder = Decoder::spawn(hwnd);
-    let thumb_worker = ThumbWorker::spawn(hwnd);
-    let scanner = Scanner::spawn(hwnd);
     let details_default = settings.details_default;
     let animations = crate::window::animations_enabled();
     let image_anim = settings.image_anim.enabled(animations);
@@ -649,7 +699,11 @@ pub fn run(path: PathBuf) -> Result<()> {
     let init_background = settings.background;
     let init_glass_blur = settings.glass_blur;
     let init_image_blur = settings.image_blur;
+    let init_formats = settings.formats_mask();
+    let init_acrylic_blur = settings.acrylic_blur;
+    let init_nav_bar = settings.nav_bar;
     let init_always_on_top = settings.always_on_top;
+    let init_cache_policy = settings.cache_policy();
 
     let app = App {
         hwnd,
@@ -661,6 +715,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         view: View::default(),
         frame: None,
         crop: None,
+        tile_ring: crate::tile_ring::TileRing::new(hwnd, init_cache_policy),
         crop_pending: false,
         crop_failed: false,
         crop_key: None,
@@ -676,6 +731,11 @@ pub fn run(path: PathBuf) -> Result<()> {
         renderer,
         desk: None,
         glass_bg: None,
+        glass_prev: None,
+        glass_xfade: 1.0,
+        glass_worker: None,
+        glass_gen: 0,
+        glass_reveal_after_refresh: false,
         img_blur: None,
         img_blur_dims: (0, 0),
         glass_fade: 0.0,
@@ -689,12 +749,13 @@ pub fn run(path: PathBuf) -> Result<()> {
         in_toggle: false,
         active: true,
         decoder,
-        loupe_decoder,
-        pano_decoder,
-        scanner,
+        loupe_decoder: None,
+        pano_decoder: None,
+        scanner: None,
         gen: 0,
         scan_gen: 0,
         scan_pending: needs_scan,
+        scan_deferred: false,
         page: 0,
         pages: 1,
         requested_side: 0,
@@ -730,10 +791,37 @@ pub fn run(path: PathBuf) -> Result<()> {
         pressed_button: None,
         system_bg: false,
         acrylic_look: crate::window::acrylic_look(),
-        next_theme_check: Instant::now() + Duration::from_secs(2),
+        next_theme_check: Instant::now() + Duration::from_secs(10),
         applied_background: init_background,
         applied_glass_blur: init_glass_blur,
         applied_image_blur: init_image_blur,
+        applied_formats: init_formats,
+        applied_acrylic_blur: init_acrylic_blur,
+        applied_nav_bar: init_nav_bar,
+        settings_changed_live: false,
+        pan_vel_x: 0.0,
+        pan_vel_y: 0.0,
+        last_img_blur: Instant::now() - Duration::from_secs(1),
+        prefetch: None,
+        prefetch_armed: None,
+        memory_low: false,
+        mem_notify: unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification).ok() },
+        last_mem_check: Instant::now() - Duration::from_secs(1),
+        wuc_blur_pending: None,
+        wuc_blur_at: None,
+        settings_live_since: Instant::now(),
+        inactive_reclaimed: false,
+        timer_ms: std::cell::Cell::new(0),
+        timer_period: std::cell::Cell::new(false),
+        tick_fast_ms: std::cell::Cell::new(8),
+        bench_switch_at: None,
+        bench_preview_logged: false,
+        bench_base_logged: false,
+        bench_mem_at: Instant::now(),
+        bench_peak_ws: 0,
+        bench_peak_tile: 0,
+        pointer_moves: 0,
+        pointer_frames: 0,
         topmost_override: None,
         last_always_on_top: init_always_on_top,
         prev: None,
@@ -777,7 +865,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         show_glass: false,
         codec_support: crate::decode::ExtensionSupport::default(),
         modal_click_swallow: false,
-        thumb_worker,
+        thumb_worker: None,
         thumbs: HashMap::new(),
         strip_gen: 0,
         film: Filmstrip::new(),
@@ -788,8 +876,15 @@ pub fn run(path: PathBuf) -> Result<()> {
         details_gps_hit: None,
         details: None,
         details_key: None,
+        details_worker: crate::details::DetailsWorker::spawn(),
+        details_req_key: None,
+        details_retry_at: None,
         details_show_gps: false,
         hist_bmp: None,
+        details_cache: None,
+        details_cache_key: 0,
+        prefetched_frame_gen: None,
+        tile_load_active: false,
         gif: None,
         codec_prompt: None,
         codec_buttons: Vec::new(),
@@ -856,18 +951,22 @@ pub fn run(path: PathBuf) -> Result<()> {
             app.dpi = crate::window::dpi(hwnd);
             let (cw, ch) = app.client();
             log::line(&format!("startup client {cw}x{ch} dpi={}", app.dpi));
-            // 窗口还没显示，此时抓屏不会抓到自己。
-            let rc = crate::window::client_rect_screen(hwnd);
-            if let Some(desk) = crate::backdrop::Desk::capture_screen() {
-                if let Some(snap) = desk.snapshot_for(rc, app.settings.glass_blur) {
-                    if let Ok(bmp) = app.renderer.upload(snap.width, snap.height, &snap.pixels) {
-                        app.glass_bg = Some(bmp);
-                        log::line(&format!("glass bg ok {}x{}", snap.width, snap.height));
+            // 只有实际会显示毛玻璃（含亚克力不可用回退）时才抓整屏底图；默认亚克力/图片模糊/纯色跳过。
+            if app.effective_background() == BackgroundMode::Glass {
+                let rc = crate::window::client_rect_screen(hwnd);
+                if let Some(desk) = crate::backdrop::Desk::capture_screen() {
+                    if let Some(snap) = desk.snapshot_for(rc, app.settings.glass_blur) {
+                        if let Ok(bmp) = app.renderer.upload(snap.width, snap.height, &snap.pixels) {
+                            app.glass_bg = Some(bmp);
+                            app.glass_prev = None;
+                            app.glass_xfade = 1.0;
+                            log::line(&format!("glass bg ok {}x{}", snap.width, snap.height));
+                        }
                     }
+                    app.desk = Some(desk);
+                } else {
+                    log::line("glass bg none");
                 }
-                app.desk = Some(desk);
-            } else {
-                log::line("glass bg none");
             }
         }
     });
@@ -881,9 +980,6 @@ pub fn run(path: PathBuf) -> Result<()> {
     log::line("first frame presented");
     crate::window::show(hwnd);
     log::line(&format!("window shown at {:?}", t_run.elapsed()));
-    unsafe {
-        timeBeginPeriod(1);
-    }
     let hz = unsafe {
         let dc = windows::Win32::Graphics::Gdi::GetDC(None);
         let hz = windows::Win32::Graphics::Gdi::GetDeviceCaps(
@@ -895,9 +991,12 @@ pub fn run(path: PathBuf) -> Result<()> {
     };
     log::line(&format!("refresh {hz}Hz"));
     let tick_ms = (1000 / hz).max(4);
-    unsafe {
-        SetTimer(Some(hwnd), TIMER_TICK, tick_ms, None);
-    }
+    APP.with(|slot| {
+        if let Some(app) = slot.borrow().as_ref() {
+            app.tick_fast_ms.set(tick_ms);
+            app.ensure_fast_tick();
+        }
+    });
 
     APP.with(|slot| {
         if let Some(app) = slot.borrow_mut().as_mut() {
@@ -1058,7 +1157,10 @@ impl App {
         self.invalidate();
     }
 
-    fn refresh_glass_bg(&mut self) -> bool {
+    fn request_glass_refresh(&mut self) -> bool {
+        if !self.background_is_glass() {
+            return false;
+        }
         let rect = crate::window::client_rect_screen(self.hwnd);
         let mut exclude = rect;
         let pad = (16.0 * self.dpi) as i32;
@@ -1066,24 +1168,69 @@ impl App {
         exclude.top -= pad;
         exclude.right += pad;
         exclude.bottom += pad;
-        let Some(desk) = self.desk.as_mut() else {
-            log::line("glass refresh: no desk snapshot");
-            return false;
-        };
-        desk.refresh(exclude);
-        let Some(snap) = desk.snapshot_for(rect, self.settings.glass_blur) else {
-            log::line("glass refresh: crop failed");
-            return false;
-        };
-        match self.renderer.upload(snap.width, snap.height, &snap.pixels) {
-            Ok(bmp) => {
-                self.glass_bg = Some(bmp);
-                log::line(&format!("glass bg updated {}x{}", snap.width, snap.height));
-                true
+        self.glass_gen = self.glass_gen.wrapping_add(1);
+        let gen = self.glass_gen;
+        let blur = self.settings.glass_blur;
+        let hwnd_raw = self.hwnd.0 as isize;
+        let initial_desk = self.desk.take();
+        let worker = self
+            .glass_worker
+            .get_or_insert_with(|| crate::backdrop::GlassWorker::spawn(hwnd_raw, initial_desk));
+        worker.request(gen, exclude, rect, blur);
+        true
+    }
+
+    fn poll_glass_worker(&mut self) {
+        let mut results = Vec::new();
+        if let Some(w) = self.glass_worker.as_ref() {
+            while let Some(r) = w.try_recv() {
+                results.push(r);
             }
-            Err(e) => {
-                log::line(&format!("glass bg upload failed: {e}"));
-                false
+        }
+        for res in results {
+            if res.gen != self.glass_gen || !self.background_is_glass() {
+                continue;
+            }
+            let mut updated = false;
+            if let Some(snap) = res.snapshot {
+                match self.renderer.upload(snap.width, snap.height, &snap.pixels) {
+                    Ok(bmp) => {
+                        let reveal = self.glass_reveal_after_refresh;
+                        self.glass_reveal_after_refresh = false;
+                        if reveal || self.glass_fade > 0.5 {
+                            // 当前处于压黑阶段（拖放/切全屏/切背景）：直接替换，随后淡入。
+                            self.glass_bg = Some(bmp);
+                            self.glass_prev = None;
+                            self.glass_xfade = 1.0;
+                            if reveal {
+                                self.glass_fade_to(0.0);
+                            }
+                        } else if self.glass_bg.is_some() {
+                            // 刷新期间继续显示旧底图；新图到达后 0.22s 交叉淡入。
+                            self.glass_prev = self.glass_bg.replace(bmp);
+                            self.glass_xfade = 0.0;
+                        } else {
+                            self.glass_bg = Some(bmp);
+                            self.glass_prev = None;
+                            self.glass_xfade = 1.0;
+                        }
+                        log::line(&format!(
+                            "glass bg updated {}x{} gen={}",
+                            snap.width, snap.height, res.gen
+                        ));
+                        updated = true;
+                    }
+                    Err(e) => log::line(&format!("glass bg upload failed: {e}")),
+                }
+            } else {
+                log::line("glass refresh: no snapshot");
+                if self.glass_reveal_after_refresh {
+                    self.glass_reveal_after_refresh = false;
+                    self.glass_fade_to(0.0);
+                }
+            }
+            if updated {
+                self.invalidate();
             }
         }
     }
@@ -1092,6 +1239,12 @@ impl App {
         if self.effective_background() != BackgroundMode::ImageBlur {
             return;
         }
+        // 动画帧不高于 ~12fps 更新背景模糊，避免每帧重算/上传。
+        let now = Instant::now();
+        if now.duration_since(self.last_img_blur) < Duration::from_millis(80) {
+            return;
+        }
+        self.last_img_blur = now;
         let blur = self.settings.image_blur;
         let snap = self.frame.as_ref().and_then(|frame| {
             crate::backdrop::image_blur_snapshot(&frame.pixels, frame.width, frame.height, blur)
@@ -1127,9 +1280,8 @@ impl App {
 
     fn finish_glass_drop(&mut self) {
         self.glass_drop_pending = false;
-        let ok = self.refresh_glass_bg();
-        log::line(&format!("glass drag end refresh={ok}"));
-        self.glass_fade_to(0.0);
+        self.glass_reveal_after_refresh = true;
+        self.request_glass_refresh();
     }
 
     fn end_window_drag(&mut self) {
@@ -1283,14 +1435,17 @@ impl App {
                 return;
             }
         };
-        let renderer = match Renderer::new_legacy(hwnd, w as u32, h as u32) {
+        let renderer = match Renderer::new_legacy_shared(hwnd, w as u32, h as u32, &self.renderer) {
             Ok(r) => r,
-            Err(e) => {
-                log::line(&format!("settings renderer FAIL {e}"));
-                crate::window::close(hwnd);
-                self.settings_ui.hide();
-                return;
-            }
+            Err(_) => match Renderer::new_legacy(hwnd, w as u32, h as u32) {
+                Ok(r) => r,
+                Err(e) => {
+                    log::line(&format!("settings renderer FAIL {e}"));
+                    crate::window::close(hwnd);
+                    self.settings_ui.hide();
+                    return;
+                }
+            },
         };
         self.settings_hwnd = Some(hwnd);
         self.settings_renderer = Some(renderer);
@@ -1308,6 +1463,9 @@ impl App {
     }
 
     fn hide_settings_window(&mut self) {
+        if self.settings_changed_live {
+            self.apply_settings_commit(SettingsAction::Changed);
+        }
         self.settings_ui.hide();
         self.settings_renderer = None;
         if let Some(h) = self.settings_hwnd.take() {
@@ -1323,7 +1481,8 @@ impl App {
         let redraw = self.settings_ui.on_move(x, y, &mut self.settings);
         let dirty = self.settings_ui.take_dirty();
         if dirty {
-            self.apply_settings_action(SettingsAction::Changed);
+            self.settings_changed_live = true;
+            self.apply_settings_live();
         }
         if redraw || dirty {
             self.invalidate_settings();
@@ -1335,12 +1494,20 @@ impl App {
             return;
         }
         let action = self.settings_ui.on_down(x, y, &mut self.settings);
-        self.apply_settings_action(action);
+        if action != SettingsAction::None && self.settings_ui.is_adjusting() {
+            self.settings_changed_live = true;
+            self.apply_settings_live();
+        } else {
+            self.apply_settings_commit(action);
+        }
         self.invalidate_settings();
     }
 
     fn settings_lbutton_up(&mut self) {
         self.settings_ui.on_up();
+        if self.settings_changed_live {
+            self.apply_settings_commit(SettingsAction::Changed);
+        }
     }
 
     fn settings_wheel(&mut self, screen: (i32, i32), delta: f32) {
@@ -1370,7 +1537,7 @@ impl App {
         }
         if vk == VK_ESCAPE.0 {
             if self.settings_ui.cancel_color(&mut self.settings) {
-                self.apply_settings_action(SettingsAction::Changed);
+                self.apply_settings_commit(SettingsAction::Changed);
             } else {
                 self.hide_settings_window();
             }
@@ -1382,6 +1549,15 @@ impl App {
             return;
         }
         self.active = active;
+        if active {
+            self.inactive_reclaimed = false;
+            if self.memory_low {
+                self.memory_low = false;
+                if let Some(p) = self.prefetch.as_ref() {
+                    p.set_paused(false);
+                }
+            }
+        }
         log::line(&format!("window active={active}"));
         if self.settings.background == BackgroundMode::Acrylic
             && self.system_bg
@@ -1414,11 +1590,15 @@ impl App {
     }
 
     fn toggle_panorama(&mut self) {
+        self.stop_inertia();
+        self.tile_ring.cancel_work();
+        self.tile_load_active = false;
         if self.pano_active {
             self.pano_active = false;
             self.pano_auto = false;
             self.pano_ready = false;
             self.pano_gen += 1;
+            self.renderer.pano_clear();
             self.invalidate();
             return;
         }
@@ -1439,14 +1619,19 @@ impl App {
         self.loupe_shift_held = false;
         self.loupe_view = None;
         self.pano_next_use_base();
-        self.pano_decoder
-            .request(self.path.clone(), self.pano_gen, 4096, self.page);
+        let dec = self
+            .pano_decoder
+            .get_or_insert_with(|| Decoder::spawn(self.hwnd));
+        dec.request(self.path.clone(), self.pano_gen, 4096, self.page);
         self.last_input = Instant::now();
         self.invalidate();
     }
 
     fn pano_next_use_base(&mut self) {
         let Some(frame) = &self.frame else { return };
+        if frame.pixels.is_empty() {
+            return;
+        }
         if self
             .renderer
             .pano_set_image(frame.width, frame.height, &frame.pixels)
@@ -1475,6 +1660,7 @@ impl App {
         }
     }
 
+    #[allow(dead_code)]
     fn release_crop(&mut self, reason: &str) {
         let was_pending = self.crop_pending;
         if self.crop.take().is_some() {
@@ -1496,6 +1682,370 @@ impl App {
         self.crop_key = None;
     }
 
+    fn poll_tile_ring(&mut self) {
+        if self.tile_ring.poll(&mut self.renderer) {
+            self.invalidate();
+            // tile 淡入由 tick 推进，确保有后续帧。
+            self.last_input = Instant::now();
+        }
+    }
+
+    /// 返回当前 tile/mip 层的显示强度：base 已够清晰或视口接近整图时为 0；
+    /// 刚超过 base 分辨率时平滑淡入，避免整层切换出现清晰度台阶。
+    fn tile_layer_strength(&self) -> f32 {
+        let Some(frame) = self.frame.as_ref() else {
+            return 0.0;
+        };
+        if frame.is_preview
+            || self.pano_active
+            || self.gif.is_some()
+            || self.pages > 1
+            || !self.static_crop_path()
+        {
+            return 0.0;
+        }
+        let (vw, vh) = self.content();
+        let (iw, ih) = self.image_dims;
+        if iw <= 0.0 || ih <= 0.0 || vw <= 0.0 || vh <= 0.0 {
+            return 0.0;
+        }
+        let z = self.view.zoom;
+        if z <= 0.0 {
+            return 0.0;
+        }
+        let screen_w = iw * z;
+        let screen_h = ih * z;
+        let bw = frame.width as f64 * 1.02;
+        let bh = frame.height as f64 * 1.02;
+        if screen_w <= bw && screen_h <= bh {
+            return 0.0;
+        }
+        let fit = View::fit_zoom(iw, ih, vw as f64, vh as f64);
+        if z <= fit * 1.02 {
+            return 0.0;
+        }
+        let vis_w = vw as f64 / z;
+        let vis_h = vh as f64 / z;
+        let vx0 = (self.view.cx - vis_w * 0.5).max(0.0);
+        let vy0 = (self.view.cy - vis_h * 0.5).max(0.0);
+        let vx1 = (self.view.cx + vis_w * 0.5).min(iw);
+        let vy1 = (self.view.cy + vis_h * 0.5).min(ih);
+        if vx1 <= vx0 || vy1 <= vy0 {
+            return 0.0;
+        }
+        if (vx1 - vx0) / iw > 0.75 && (vy1 - vy0) / ih > 0.75 {
+            return 0.0;
+        }
+        let ratio = (screen_w / (frame.width as f64)).max(screen_h / (frame.height as f64));
+        let t = (((ratio - 1.02) / 0.13).clamp(0.0, 1.0)) as f32;
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    fn update_tile_ring(&mut self) {
+        let Some((base_w, base_h, is_preview)) = self
+            .frame
+            .as_ref()
+            .map(|f| (f.width as f64, f.height as f64, f.is_preview))
+        else {
+            self.tile_ring.cancel_work();
+            return;
+        };
+        if is_preview {
+            self.tile_ring.cancel_work();
+            return;
+        }
+        let (vw, vh) = self.content();
+        let (iw, ih) = self.image_dims;
+        if iw <= 0.0 || ih <= 0.0 || vw <= 0.0 || vh <= 0.0 {
+            self.tile_ring.cancel_work();
+            return;
+        }
+        let (z, cx, cy) = if let Some(a) = self.zoom_anim {
+            (a.z1, a.cx1, a.cy1)
+        } else if (self.zoom_target - self.view.zoom).abs() > 0.0005 {
+            let dx = self.zoom_anchor.0 - vw as f64 * 0.5;
+            let dy = self.zoom_anchor.1 - vh as f64 * 0.5;
+            let ix = self.view.cx + dx / self.view.zoom.max(1e-9);
+            let iy = self.view.cy + dy / self.view.zoom.max(1e-9);
+            (
+                self.zoom_target,
+                ix - dx / self.zoom_target.max(1e-9),
+                iy - dy / self.zoom_target.max(1e-9),
+            )
+        } else {
+            (self.view.zoom, self.view.cx, self.view.cy)
+        };
+        if z <= 0.0 {
+            self.tile_ring.cancel_work();
+            return;
+        }
+        let screen_w = iw * z;
+        let screen_h = ih * z;
+        if screen_w <= base_w * 1.02 && screen_h <= base_h * 1.02 {
+            self.tile_ring.cancel_work();
+            return;
+        }
+        let fit = View::fit_zoom(iw, ih, vw as f64, vh as f64);
+        if z <= fit * 1.02 {
+            self.tile_ring.cancel_work();
+            return;
+        }
+        // 惯性滑行中不逐帧发请求，避免解码风暴；等减速后再补齐。
+        if self.drag.is_none() {
+            let speed_screen = (self.pan_vel_x * self.pan_vel_x
+                + self.pan_vel_y * self.pan_vel_y)
+                .sqrt()
+                * self.view.zoom;
+            if speed_screen > 40.0 {
+                return;
+            }
+        }
+        let vis_w = vw as f64 / z;
+        let vis_h = vh as f64 / z;
+        let vx0 = (cx - vis_w * 0.5).max(0.0);
+        let vy0 = (cy - vis_h * 0.5).max(0.0);
+        let vx1 = (cx + vis_w * 0.5).min(iw);
+        let vy1 = (cy + vis_h * 0.5).min(ih);
+        if vx1 <= vx0 || vy1 <= vy0 {
+            self.tile_ring.cancel_work();
+            return;
+        }
+        if (vx1 - vx0) / iw > 0.75 && (vy1 - vy0) / ih > 0.75 {
+            self.tile_ring.cancel_work();
+            return;
+        }
+        // 达到缓存阈值的大图：先一次性后台建磁盘 tile 缓存，建好前不启动 tile worker
+        // 并发全解；在线 tile 请求随后全部命中磁盘缓存，避免每块重复解整图。
+        let pixels = iw.ceil() as u64 * ih.ceil() as u64;
+        let policy = self.settings.cache_policy();
+        if policy.should_cache(crate::decode::cache_class(&self.path), pixels) {
+            if crate::tilecache::is_building(&self.path)
+                || crate::tilecache::recently_failed(&self.path)
+            {
+                self.tile_ring.cancel_work();
+                return;
+            }
+            let orientation = crate::files::exif_orientation(&self.path);
+            if crate::tilecache::lookup(&self.path, orientation).is_none() {
+                crate::decode::spawn_cache_builder(self.hwnd, self.path.clone());
+                self.tile_ring.cancel_work();
+                return;
+            }
+        }
+        let nx = (iw.ceil() as u32).div_ceil(crate::tile_ring::TILE);
+        let ny = (ih.ceil() as u32).div_ceil(crate::tile_ring::TILE);
+        let make_key = |tx: u32, ty: u32| -> Option<crate::tile_ring::TileKey> {
+            if tx >= nx || ty >= ny {
+                return None;
+            }
+            let x = tx * crate::tile_ring::TILE;
+            let y = ty * crate::tile_ring::TILE;
+            let w = (iw.ceil() as u32 - x).min(crate::tile_ring::TILE);
+            let h = (ih.ceil() as u32 - y).min(crate::tile_ring::TILE);
+            if w > 0 && h > 0 {
+                Some(crate::tile_ring::TileKey {
+                    x,
+                    y,
+                    w,
+                    h,
+                    level: 0,
+                })
+            } else {
+                None
+            }
+        };
+
+        // 当前可见视口内的 tile（Tier 0）。
+        let vtx0 = ((vx0.floor() as i64).max(0) / crate::tile_ring::TILE as i64) as u32;
+        let vty0 = ((vy0.floor() as i64).max(0) / crate::tile_ring::TILE as i64) as u32;
+        let vtx1 = ((vx1.ceil() as i64 - 1).max(0) / crate::tile_ring::TILE as i64) as u32;
+        let vty1 = ((vy1.ceil() as i64 - 1).max(0) / crate::tile_ring::TILE as i64) as u32;
+        let mut visible_keys = Vec::new();
+        for ty in vty0..=vty1.min(ny.saturating_sub(1)) {
+            for tx in vtx0..=vtx1.min(nx.saturating_sub(1)) {
+                if let Some(k) = make_key(tx, ty) {
+                    visible_keys.push(k);
+                }
+            }
+        }
+
+        // 拖动/惯性方向：用实际 view 中心移动速度（图像坐标/秒），
+        // 拖动中来自 drag.vx/vy，松手后来自 pan_vel。
+        let view_vel = if let Some(d) = self.drag.as_ref() {
+            (
+                -d.vx / self.view.zoom.max(1e-9),
+                -d.vy / self.view.zoom.max(1e-9),
+            )
+        } else {
+            (self.pan_vel_x, self.pan_vel_y)
+        };
+        let vel_len = (view_vel.0 * view_vel.0 + view_vel.1 * view_vel.1).sqrt();
+        let screen_speed = vel_len * z;
+        let has_dir = screen_speed > 30.0 && vel_len > 1e-6;
+        let dir = if has_dir {
+            (view_vel.0 / vel_len, view_vel.1 / vel_len)
+        } else {
+            (0.0, 0.0)
+        };
+        // 至少前瞻约 0.85 个 tile，保证缓慢拖动也能识别拖动方向前方那一圈。
+        let pred_shift = if has_dir {
+            (vel_len * 0.12).max(crate::tile_ring::TILE as f64 * 0.85)
+        } else {
+            0.0
+        };
+        let pred_cx = (cx + dir.0 * pred_shift).clamp(0.0, iw);
+        let pred_cy = (cy + dir.1 * pred_shift).clamp(0.0, ih);
+        let pred_x0 = (pred_cx - vis_w * 0.5).max(0.0);
+        let pred_y0 = (pred_cy - vis_h * 0.5).max(0.0);
+        let pred_x1 = (pred_cx + vis_w * 0.5).min(iw);
+        let pred_y1 = (pred_cy + vis_h * 0.5).min(ih);
+
+        // 视口外扩环：外圈里预测视口覆盖的算前瞻（Tier 1），其余 Tier 2。
+        let tight = self.tile_ring.tight_memory();
+        let ring_extra = if tight { 0u32 } else { 1u32 };
+        let mut mx0 = ring_extra;
+        let mut mx1 = ring_extra;
+        let mut my0 = ring_extra;
+        let mut my1 = ring_extra;
+        if has_dir {
+            if (dir.0 * z) > 20.0 { mx1 += 1; } else if (dir.0 * z) < -20.0 { mx0 += 1; }
+            if (dir.1 * z) > 20.0 { my1 += 1; } else if (dir.1 * z) < -20.0 { my0 += 1; }
+        }
+        let tx0 = ((vx0.floor() as i64 / crate::tile_ring::TILE as i64) - mx0 as i64).max(0) as u32;
+        let ty0 = ((vy0.floor() as i64 / crate::tile_ring::TILE as i64) - my0 as i64).max(0) as u32;
+        let tx1 = ((vx1.ceil() as i64 - 1).max(0) / crate::tile_ring::TILE as i64 + mx1 as i64) as u32;
+        let ty1 = ((vy1.ceil() as i64 - 1).max(0) / crate::tile_ring::TILE as i64 + my1 as i64) as u32;
+        let mut forward_keys = Vec::new();
+        let mut outer_keys = Vec::new();
+        for ty in ty0..=ty1.min(ny.saturating_sub(1)) {
+            for tx in tx0..=tx1.min(nx.saturating_sub(1)) {
+                let Some(k) = make_key(tx, ty) else { continue };
+                if tx >= vtx0 && tx <= vtx1 && ty >= vty0 && ty <= vty1 {
+                    continue; // 已在 visible_keys
+                }
+                let kx0 = k.x as f64;
+                let ky0 = k.y as f64;
+                let kx1 = kx0 + k.w as f64;
+                let ky1 = ky0 + k.h as f64;
+                let in_pred = has_dir
+                    && kx0 < pred_x1
+                    && kx1 > pred_x0
+                    && ky0 < pred_y1
+                    && ky1 > pred_y0;
+                if in_pred {
+                    forward_keys.push(k);
+                } else {
+                    outer_keys.push(k);
+                }
+            }
+        }
+
+        // 可见层内：拖动时沿移动方向的前缘优先，否则按中心距离；绝不排到外圈后面。
+        visible_keys.sort_by(|a, b| {
+            let score = |k: &crate::tile_ring::TileKey| -> (f64, f64) {
+                let kx = k.x as f64 + k.w as f64 * 0.5;
+                let ky = k.y as f64 + k.h as f64 * 0.5;
+                let dx = kx - cx;
+                let dy = ky - cy;
+                let dist = dx * dx + dy * dy;
+                if has_dir {
+                    (-(dx * dir.0 + dy * dir.1), dist)
+                } else {
+                    (dist, 0.0)
+                }
+            };
+            score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        forward_keys.sort_by(|a, b| {
+            let da = {
+                let kx = a.x as f64 + a.w as f64 * 0.5;
+                let ky = a.y as f64 + a.h as f64 * 0.5;
+                (kx - pred_cx).powi(2) + (ky - pred_cy).powi(2)
+            };
+            let db = {
+                let kx = b.x as f64 + b.w as f64 * 0.5;
+                let ky = b.y as f64 + b.h as f64 * 0.5;
+                (kx - pred_cx).powi(2) + (ky - pred_cy).powi(2)
+            };
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        outer_keys.sort_by(|a, b| {
+            let da = {
+                let kx = a.x as f64 + a.w as f64 * 0.5;
+                let ky = a.y as f64 + a.h as f64 * 0.5;
+                (kx - cx).powi(2) + (ky - cy).powi(2)
+            };
+            let db = {
+                let kx = b.x as f64 + b.w as f64 * 0.5;
+                let ky = b.y as f64 + b.h as f64 * 0.5;
+                (kx - cx).powi(2) + (ky - cy).powi(2)
+            };
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        // 按当前目标缩放计算 LOD；绘制需要 floor/ceil 两级做连续混合。
+        // 先请求较粗一级（解码更快、可先整体平滑覆盖），再请求细一级。
+        let lod = (-z.max(1e-9).log2()).max(0.0) as f32;
+        let l0 = lod.floor() as u32;
+        let frac = (lod - l0 as f32).clamp(0.0, 1.0);
+        let l1 = if frac > 0.02 { l0.saturating_add(1) } else { l0 };
+        let expand = |srcs: &[crate::tile_ring::TileKey]| -> Vec<crate::tile_ring::TileKey> {
+            if srcs.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(srcs.len() * if l1 != l0 { 2 } else { 1 });
+            if l1 != l0 {
+                for k in srcs {
+                    out.push(crate::tile_ring::TileKey {
+                        x: k.x,
+                        y: k.y,
+                        w: k.w,
+                        h: k.h,
+                        level: l1,
+                    });
+                }
+            }
+            for k in srcs {
+                out.push(crate::tile_ring::TileKey {
+                    x: k.x,
+                    y: k.y,
+                    w: k.w,
+                    h: k.h,
+                    level: l0,
+                });
+            }
+            out
+        };
+        let visible_levels = expand(&visible_keys);
+        let forward_levels = expand(&forward_keys);
+        let outer_levels = expand(&outer_keys);
+        let mut keys = Vec::with_capacity(
+            visible_levels.len() + forward_levels.len() + outer_levels.len(),
+        );
+        keys.extend_from_slice(&visible_levels);
+        keys.extend_from_slice(&forward_levels);
+        keys.extend_from_slice(&outer_levels);
+        let missing = self.tile_ring.set_dirty_used(&keys, &visible_levels);
+        if log::bench_enabled() && !missing.is_empty() {
+            let miss_vis = missing.iter().filter(|k| visible_levels.contains(k)).count();
+            let first = missing.first();
+            log::line(&format!(
+                "bench tile_plan lod={:.2} visible_levels={} forward={} outer={} missing={} miss_visible={} first={:?}",
+                lod,
+                visible_levels.len(),
+                forward_levels.len(),
+                outer_levels.len(),
+                missing.len(),
+                miss_vis,
+                first.map(|k| (k.x, k.y, k.level))
+            ));
+        }
+        let path = self.path.clone();
+        let page = self.page;
+        self.tile_ring
+            .request(&path, page, &keys, &visible_levels, missing);
+    }
+
+    #[allow(dead_code)]
     fn update_crop(&mut self) {
         let (base_w, base_h, preview) = match &self.frame {
             Some(f) => (f.width as f64, f.height as f64, f.is_preview),
@@ -1600,6 +2150,8 @@ impl App {
         }
         self.closing = Some(Instant::now());
         log::line("close requested");
+        self.settings.save();
+        log::flush();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_TICK);
         }
@@ -1624,8 +2176,9 @@ impl App {
         self.folder = folder;
         self.index = index;
         self.scan_pending = needs_scan;
+        self.prefetch_armed = None;
         self.strip_gen += 1;
-        self.thumb_worker.set_gen(self.strip_gen);
+        self.thumb_set_gen();
         self.thumbs.clear();
         self.film.scroll = 0.0;
         self.film.target = 0.0;
@@ -1643,15 +2196,41 @@ impl App {
     fn request_scan(&mut self) {
         self.scan_gen += 1;
         self.scan_pending = true;
-        self.scanner
-            .request(self.scan_gen, self.path.clone(), self.settings.clone());
+        // 首帧上屏前不启动扫描线程，避免和首屏解码抢磁盘/CPU。
+        if self.frame.is_none() {
+            self.scan_deferred = true;
+            return;
+        }
+        self.start_scan_now();
+    }
+
+    fn start_scan_now(&mut self) {
+        self.scan_deferred = false;
+        let scanner = self
+            .scanner
+            .get_or_insert_with(|| Scanner::spawn(self.hwnd));
+        scanner.request(self.scan_gen, self.path.clone(), self.settings.clone());
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
+    fn thumb_set_gen(&mut self) {
+        if let Some(tw) = self.thumb_worker.as_ref() {
+            tw.set_gen(self.strip_gen);
+        }
+    }
+
+    fn thumb_request(&mut self, path: PathBuf, target: u32) {
+        let tw = self
+            .thumb_worker
+            .get_or_insert_with(|| ThumbWorker::spawn(self.hwnd));
+        tw.request(self.strip_gen, path, target);
+    }
+
     fn apply_scan(&mut self, res: ScanResult) {
         self.scan_pending = false;
+        self.prefetch_armed = None;
         if res.folder.is_empty() {
             log::line("scan returned empty; keep single-file list");
             return;
@@ -1670,7 +2249,7 @@ impl App {
         self.folder = folder;
         self.index = index;
         self.strip_gen += 1;
-        self.thumb_worker.set_gen(self.strip_gen);
+        self.thumb_set_gen();
         self.thumbs.clear();
         self.film.scroll = 0.0;
         self.film.target = 0.0;
@@ -1686,7 +2265,12 @@ impl App {
     }
 
     fn open_current(&mut self) {
+        crate::tilecache::cancel_builds();
         self.gen += 1;
+        self.pan_vel_x = 0.0;
+        self.pan_vel_y = 0.0;
+        self.prefetch_armed = None;
+        self.tile_ring.reset(&mut self.renderer);
         // 翻页时保留上一帧，避免解码跟不上时整张图消失。
         let scale = self.nav_anim_scale.clamp(0.0, 1.0);
         if let Some(frame) = self.frame.take() {
@@ -1719,6 +2303,9 @@ impl App {
         self.loupe_view = None;
         self.loupe_req = None;
         self.loupe_gen += 1;
+        if self.pano_active || self.pano_ready {
+            self.renderer.pano_clear();
+        }
         self.pano_active = false;
         self.pano_available = false;
         self.pano_auto_attempted = false;
@@ -1728,6 +2315,7 @@ impl App {
         self.load_mark = LoadMark::Pending {
             since: Instant::now(),
         };
+        self.tile_load_active = false;
         self.requested_side = 0;
         self.gif = None;
         self.codec_prompt = None;
@@ -1743,10 +2331,67 @@ impl App {
             self.index
         ));
         let side = self.max_side();
+        if log::bench_enabled() {
+            self.bench_switch_at = Some(Instant::now());
+            self.bench_preview_logged = false;
+            self.bench_base_logged = false;
+        }
         self.decoder.request(self.path.clone(), self.gen, side, 0);
+        // 邻居低清预览命中：
+        // - 常规切图作为首帧占位，随后升级 base；
+        // - 第一下方向键（nav_hold steps==0）且预览分辨率不低于普通 base 时，
+        //   直接作为主帧上屏，降低首帧延迟；长按第二张起仍严格跳过预览。
+        self.prefetched_frame_gen = None;
+        // 长按连翻从第二张起（steps>0）严格跳过预览，保留当前清晰画面；
+        // 第一下方向键允许用已预取的低清预览作为正常过渡占位。
+        let allow = match self.nav_hold {
+            None => true,
+            Some(h) if h.steps == 0 => true,
+            _ => false,
+        };
+        if allow {
+            if let Some(p) = self.prefetch_lookup(&self.path.clone()) {
+                let frame = Frame {
+                    gen: self.gen,
+                    refine: false,
+                    preview: true,
+                    width: p.width,
+                    height: p.height,
+                    disp_w: p.disp_w,
+                    disp_h: p.disp_h,
+                    full_side: p.full_side,
+                    has_alpha: p.has_alpha,
+                    anim: None,
+                    anim_meta: None,
+                    page: 0,
+                    pages: 1,
+                    rotate: p.rotate,
+                    crop: None,
+                    pixels: p.pixels,
+                };
+                self.prefetched_frame_gen = Some(self.gen);
+                self.apply_frame(frame);
+            }
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+    }
+
+    fn prefetch_lookup(&mut self, path: &std::path::Path) -> Option<crate::prefetch::Preview> {
+        let prefetch = self.prefetch.as_ref()?;
+        let hit = prefetch.lookup(path);
+        if hit.is_some() {
+            log::line(&format!("prefetch hit {}", path.display()));
+        }
+        hit
+    }
+
+    fn prefetch_invalidate(&mut self, path: &std::path::Path) {
+        if let Some(p) = self.prefetch.as_ref() {
+            p.invalidate(path);
+        }
+        self.prefetch_armed = None;
     }
 
     fn apply_frame(&mut self, mut frame: Frame) {
@@ -1774,9 +2419,6 @@ impl App {
                         w: c.w as f64,
                         h: c.h as f64,
                         zoom,
-                        bw: frame.width,
-                        bh: frame.height,
-                        pixels: frame.pixels,
                     });
                     self.crop_pending = false;
                     self.crop_failed = false;
@@ -1801,10 +2443,19 @@ impl App {
         self.page = frame.page;
         self.pages = frame.pages.max(1);
         let anim = frame.anim.take();
+        let anim_meta = frame.anim_meta.take();
         // 长按连翻时，预览帧只有 192×90，铺满屏幕就是一团糊；
         // 保留上一张清晰的图，等主图到达再替换。
-        if frame.preview && self.nav_hold.is_some() && self.prev.is_some() {
+        if frame.preview
+            && self.nav_hold.is_some()
+            && self.prev.is_some()
+            && self.prefetched_frame_gen != Some(frame.gen)
+        {
             log::line("skip preview during nav hold");
+            return;
+        }
+        if frame.preview && self.prefetched_frame_gen == Some(frame.gen) && self.frame.is_some() {
+            log::line("skip low-res preview after prefetched base");
             return;
         }
         // 预览帧只是占位，主图/精修帧才算加载完成
@@ -1860,13 +2511,36 @@ impl App {
         if frame.rotate != crate::rotate::Support::Unknown {
             self.rotate_support = frame.rotate;
         }
-        let analysis = sample_pixels(&frame.pixels);
-        let hist = histogram(&analysis);
+        let need_hist = self.details_open && (first || was_preview);
+        let hist = if need_hist {
+            let analysis = sample_pixels(&frame.pixels);
+            histogram(&analysis)
+        } else {
+            Vec::new()
+        };
         match self
             .renderer
             .upload(frame.width, frame.height, &frame.pixels)
         {
             Ok(bitmap) => {
+                if log::bench_enabled() {
+                    if let Some(t0) = self.bench_switch_at {
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        if frame.preview && !self.bench_preview_logged {
+                            self.bench_preview_logged = true;
+                            log::line(&format!("bench preview_ms={ms:.1} {}x{}", frame.width, frame.height));
+                        }
+                        if !frame.preview && !self.bench_base_logged {
+                            self.bench_base_logged = true;
+                            log::line(&format!("bench base_ms={ms:.1} {}x{}", frame.width, frame.height));
+                        }
+                    }
+                }
+                let anim_first_bitmap = if anim_meta.is_some() {
+                    Some(bitmap.clone())
+                } else {
+                    None
+                };
                 let details_target = first || was_preview;
                 let new_hist = if details_target && self.details_open {
                     if hist.is_empty() {
@@ -1878,13 +2552,24 @@ impl App {
                 } else {
                     None
                 };
-                let new_details = if details_target && self.details_open {
-                    Some(crate::details::load(
-                        &self.path,
-                        (disp.0 as u32, disp.1 as u32),
+                // 详情/EXIF 在后台线程加载，避免属性系统慢时卡 UI。
+                let details_pending = if details_target && self.details_open {
+                    Some((
+                        self.path.clone(),
+                        self.gen,
+                        disp.0 as u32,
+                        disp.1 as u32,
                     ))
                 } else {
                     None
+                };
+                // 大图只保留 GPU 纹理；旋转/图片模糊需要时再解。小图保留 CPU 像素方便即时旋转。
+                let keep_cpu = frame.pixels.len() <= 32 * 1024 * 1024
+                    || self.effective_background() == BackgroundMode::ImageBlur;
+                let stored_pixels = if keep_cpu {
+                    frame.pixels
+                } else {
+                    std::sync::Arc::new(Vec::new())
                 };
                 self.frame = Some(Loaded {
                     bitmap,
@@ -1894,7 +2579,7 @@ impl App {
                     is_preview: frame.preview,
                     has_alpha: frame.has_alpha,
                     hist,
-                    pixels: frame.pixels,
+                    pixels: stored_pixels,
                 });
                 self.update_image_blur();
                 self.image_dims = disp;
@@ -1930,17 +2615,36 @@ impl App {
                     self.ui_rotate = self.rotate_support;
                     self.ui_has_frame = true;
                     if self.details_open {
-                        self.details = new_details;
-                        self.details_key = Some((self.path.clone(), self.gen));
                         self.details_scroll = 0.0;
                         self.details_show_gps = false;
                         self.hist_bmp = new_hist;
+                        if let Some((path, gen, w, h)) = details_pending {
+                            if self.nav_hold.is_some() {
+                                self.details = None;
+                                self.details_key = None;
+                                self.details_req_key = None;
+                                self.details_retry_at =
+                                    Some(Instant::now() + Duration::from_millis(120));
+                            } else {
+                                let key = (path.clone(), gen, w, h);
+                                if self.details_key.as_ref() != Some(&(path.clone(), gen)) {
+                                    self.details = None;
+                                    self.details_key = None;
+                                    self.details_req_key = Some(key.clone());
+                                    self.details_worker.request(key, path, (w, h));
+                                }
+                            }
+                        }
                     } else {
                         self.details = None;
                         self.details_key = None;
+                        self.details_req_key = None;
                         self.hist_bmp = None;
                     }
                     self.film.center_pending = true;
+                }
+                if self.scan_deferred && self.frame.is_some() {
+                    self.start_scan_now();
                 }
                 let (vw, vh) = self.content();
                 if first {
@@ -2009,12 +2713,47 @@ impl App {
                     self.settle_load(Instant::now());
                 }
                 self.gif = None;
-                if let Some(a) = anim {
-                    if a.frames.len() == a.delays.len() && !a.frames.is_empty() {
-                        let mut frames = Vec::with_capacity(a.frames.len());
+                if let Some(meta) = anim_meta {
+                    let total = meta.total.max(1) as usize;
+                    let frame_bytes = meta.width as u64 * meta.height as u64 * 4;
+                    let ring = total > 512
+                        || frame_bytes.saturating_mul(total as u64) > 256 * 1024 * 1024;
+                    let mut frames = vec![None; total];
+                    frames[0] = anim_first_bitmap;
+                    let mut delays = meta.delays.clone();
+                    if delays.len() != total {
+                        delays.resize(total, 60);
+                    }
+                    let first_delay = delays[0].max(20);
+                    crate::log::line(&format!(
+                        "anim start streaming frames={} loops={} ring={} {}x{}",
+                        total, meta.loops, ring, meta.width, meta.height
+                    ));
+                    self.gif = Some(GifPlayback {
+                        frames,
+                        delays,
+                        loops: meta.loops,
+                        loops_done: 0,
+                        index: 0,
+                        next: Instant::now() + Duration::from_millis(first_delay as u64),
+                        playing: true,
+                        total,
+                        ring,
+                        cycle: 0,
+                        width: meta.width,
+                        height: meta.height,
+                        restart_pending: false,
+                    });
+                    self.decoder.anim_ack(self.gen, 0, 0);
+                } else if let Some(a) = anim {
+                    let total_bytes = a.frames.len() as u64 * a.width as u64 * a.height as u64 * 4;
+                    if total_bytes > 256 * 1024 * 1024 || a.frames.len() > 512 {
+                        log::line(&format!("anim skipped: too large {} frames {}MB", a.frames.len(), total_bytes / 1048576));
+                    } else if a.frames.len() == a.delays.len() && !a.frames.is_empty() {
+                        let mut frames: Vec<Option<Bitmap>> = Vec::with_capacity(a.frames.len());
                         for px in &a.frames {
                             match self.renderer.upload(a.width, a.height, px) {
-                                Ok(b) => frames.push(b),
+                                Ok(b) => frames.push(Some(b)),
                                 Err(_) => {
                                     frames.clear();
                                     break;
@@ -2023,9 +2762,10 @@ impl App {
                         }
                         if frames.len() == a.frames.len() {
                             let first_delay = a.delays[0].max(20);
+                            let total = frames.len();
                             crate::log::line(&format!(
                                 "anim start frames={} loops={}",
-                                frames.len(),
+                                total,
                                 a.loops
                             ));
                             self.gif = Some(GifPlayback {
@@ -2036,6 +2776,12 @@ impl App {
                                 index: 0,
                                 next: Instant::now() + Duration::from_millis(first_delay as u64),
                                 playing: true,
+                                total,
+                                ring: false,
+                                cycle: 0,
+                                width: a.width,
+                                height: a.height,
+                                restart_pending: false,
                             });
                         }
                     }
@@ -2137,6 +2883,7 @@ impl App {
     }
 
     fn toggle_mode(&mut self) {
+        self.stop_inertia();
         // 主窗口是 WS_EX_NOREDIRECTIONBITMAP + DComp：换尺寸、切 topmost 时
         // 交换链会有一两帧没有内容，窗口透明就等于直接透出桌面。先抓一张
         // 当前屏幕盖在最前面，等新帧稳定上屏后再撤掉。
@@ -2318,6 +3065,7 @@ impl App {
 
     /// 整体插值到目标缩放：起点和终点都算好，避免中途被夹紧拉扯出现方向反转。
     fn animate_to_zoom(&mut self, z1: f64, anchor: Option<(f64, f64)>) {
+        self.stop_inertia();
         let (vw, vh) = self.content();
         let (iw, ih) = self.image_dims;
         if iw <= 0.0 || ih <= 0.0 {
@@ -2370,6 +3118,7 @@ impl App {
     /// 平滑回到图像正中。zoom 和位置走同一条 ease-out 曲线，
     /// 终点是目标比例 + 图像中心，不再先钉鼠标锚点、最后再跳过去。
     fn animate_to_center(&mut self, z1: f64) {
+        self.stop_inertia();
         let (iw, ih) = self.image_dims;
         if iw <= 0.0 || ih <= 0.0 {
             return;
@@ -2403,6 +3152,7 @@ impl App {
     /// 双击回 fit：屏幕空间 Hermite。
     /// 起点速度等于“以双击点为中心缩小”的速度，终点精确落在 fit 中央。
     fn animate_return_to_fit(&mut self, x: f64, y: f64, z1: f64) {
+        self.stop_inertia();
         let (vw, vh) = self.content();
         let (iw, ih) = self.image_dims;
         let z0 = self.view.zoom;
@@ -2498,7 +3248,7 @@ impl App {
         // 等新帧真正上屏后再移动底片条，避免画面没变、选中项先跑。
         // 当前项优先：丢掉旧位置排队中的缩略图请求，已加载的仍保留。
         self.strip_gen += 1;
-        self.thumb_worker.set_gen(self.strip_gen);
+        self.thumb_set_gen();
         self.open_current();
         true
     }
@@ -2531,11 +3281,15 @@ impl App {
     fn release_nav(&mut self, dir: isize) {
         if self.nav_hold.map(|h| h.dir == dir).unwrap_or(false) {
             self.nav_hold = None;
+            self.details_retry_at = Some(Instant::now() + Duration::from_millis(80));
         }
     }
 
     fn stop_nav_hold(&mut self) {
-        self.nav_hold = None;
+        if self.nav_hold.is_some() {
+            self.nav_hold = None;
+            self.details_retry_at = Some(Instant::now() + Duration::from_millis(80));
+        }
     }
 
     fn tick_nav_hold(&mut self, now: Instant) {
@@ -2583,6 +3337,9 @@ impl App {
             return;
         }
         self.gen += 1;
+        self.stop_inertia();
+        self.tile_ring.reset(&mut self.renderer);
+        self.tile_load_active = false;
         self.page = page;
         self.inverted = false;
         self.loupe_active = false;
@@ -2591,6 +3348,9 @@ impl App {
         self.loupe_view = None;
         self.loupe_req = None;
         self.loupe_gen += 1;
+        if self.pano_active || self.pano_ready {
+            self.renderer.pano_clear();
+        }
         self.pano_active = false;
         self.pano_auto_attempted = false;
         self.pano_ready = false;
@@ -2619,6 +3379,7 @@ impl App {
     }
 
     fn zoom_step(&mut self, factor: f64) {
+        self.stop_inertia();
         let (vw, vh) = self.content();
         let fit = View::fit_zoom(self.image_dims.0, self.image_dims.1, vw as f64, vh as f64);
         self.zoom_anim = None;
@@ -2629,37 +3390,146 @@ impl App {
     }
 
     fn advance_gif(&mut self, now: Instant) {
-        let Some(g) = &mut self.gif else { return };
-        if !g.playing || g.frames.is_empty() || g.delays.len() != g.frames.len() {
+        let Some(mut g) = self.gif.take() else { return };
+        if !g.playing || g.total == 0 || g.delays.is_empty() {
+            self.gif = Some(g);
             return;
         }
         let active =
             unsafe { !IsIconic(self.hwnd).as_bool() && GetForegroundWindow() == self.hwnd };
-        let delay = g.delays[g.index.min(g.delays.len() - 1)].max(20);
+        let cur_delay = g.delays.get(g.index).copied().unwrap_or(100).max(20);
         if !active {
-            g.next = now + Duration::from_millis(delay as u64);
+            g.next = now + Duration::from_millis(cur_delay as u64);
+            self.gif = Some(g);
             return;
         }
         if now < g.next {
+            self.gif = Some(g);
             return;
         }
-        let len = g.frames.len();
-        if g.index + 1 >= len {
-            g.loops_done = g.loops_done.saturating_add(1);
-            if g.loops != 0 && g.loops_done >= g.loops {
-                g.playing = false;
-                g.index = len - 1;
+        let len = g.total;
+        let wrapping = g.index + 1 >= len;
+        // 循环次数耗尽：停在最后一帧（与原行为一致）。
+        if wrapping && g.loops != 0 && g.loops_done.saturating_add(1) >= g.loops {
+            g.playing = false;
+            self.gif = Some(g);
+            return;
+        }
+        let next_idx = if wrapping { 0 } else { g.index + 1 };
+        if g.frames.get(next_idx).and_then(|f| f.as_ref()).is_none() {
+            if wrapping && g.ring {
+                // 有界环已淘汰开头帧：请后台从源文件重新流式解一轮，停在最后一帧等待。
+                if !g.restart_pending {
+                    g.cycle = g.cycle.wrapping_add(1);
+                    g.restart_pending = true;
+                    self.decoder.anim_restart(self.gen, g.cycle);
+                }
+                g.next = now + Duration::from_millis(25);
+                self.gif = Some(g);
+                self.ensure_fast_tick();
                 return;
             }
-            g.index = 0;
-        } else {
-            g.index += 1;
+            // 后续帧还在流式解码/上传：停在当前帧等它就绪，不阻塞 UI。
+            g.next = now + Duration::from_millis(12);
+            self.gif = Some(g);
+            self.ensure_fast_tick();
+            return;
         }
-        g.next =
-            now + Duration::from_millis(g.delays[g.index.min(g.delays.len() - 1)].max(20) as u64);
+        if wrapping {
+            g.loops_done = g.loops_done.saturating_add(1);
+        }
+        g.index = next_idx;
+        g.restart_pending = false;
+        let delay = g.delays.get(g.index).copied().unwrap_or(100).max(20);
+        g.next = now + Duration::from_millis(delay as u64);
+        let mut recycle = Vec::new();
+        if g.ring {
+            let total = g.total;
+            let cur = g.index;
+            for (i, slot) in g.frames.iter_mut().enumerate().take(total) {
+                if slot.is_some() {
+                    let fwd = (i + total - cur) % total;
+                    let bwd = (cur + total - i) % total;
+                    if fwd > 4 && bwd > 1 {
+                        if let Some(bmp) = slot.take() {
+                            recycle.push(bmp);
+                        }
+                    }
+                }
+            }
+        }
+        let cycle = g.cycle;
+        let idx = g.index;
+        self.gif = Some(g);
+        let (w, h) = self
+            .gif
+            .as_ref()
+            .map(|g| (g.width, g.height))
+            .unwrap_or((1, 1));
+        for bmp in recycle {
+            self.renderer.recycle_bitmap(w, h, bmp);
+        }
+        self.decoder.anim_ack(self.gen, cycle, idx as u32);
+        self.ensure_fast_tick();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_anim_frame(
+        &mut self,
+        gen: u64,
+        cycle: u32,
+        index: u32,
+        width: u32,
+        height: u32,
+        delay: u32,
+        has_alpha: bool,
+        pixels: Vec<u8>,
+    ) {
+        if gen != self.gen || !self.decoder.is_latest(gen) {
+            crate::bufpool::release(pixels);
+            return;
+        }
+        let Some(g) = self.gif.as_ref() else {
+            crate::bufpool::release(pixels);
+            return;
+        };
+        if cycle != g.cycle || index as usize >= g.total {
+            crate::bufpool::release(pixels);
+            return;
+        }
+        let bmp = match self.renderer.upload(width, height, &pixels) {
+            Ok(b) => b,
+            Err(e) => {
+                crate::log::line(&format!("anim upload failed: {e}"));
+                crate::bufpool::release(pixels);
+                return;
+            }
+        };
+        crate::bufpool::release(pixels);
+        if has_alpha {
+            if let Some(f) = self.frame.as_mut() {
+                f.has_alpha = true;
+            }
+        }
+        let mut old = None;
+        if let Some(g) = self.gif.as_mut() {
+            if cycle == g.cycle && (index as usize) < g.frames.len() {
+                old = g.frames[index as usize].replace(bmp);
+                if delay > 0 && (index as usize) < g.delays.len() {
+                    g.delays[index as usize] = delay;
+                }
+                if index == 0 {
+                    g.restart_pending = false;
+                }
+            }
+        }
+        if let Some(old) = old {
+            self.renderer.recycle_bitmap(width, height, old);
+        }
+        self.invalidate();
     }
 
     fn copy_details(&mut self) {
@@ -2739,6 +3609,13 @@ impl App {
         let fit_old = View::fit_zoom(self.image_dims.0, self.image_dims.1, ovw as f64, ovh as f64);
         let was_fit = (self.view.zoom - fit_old).abs() < 1e-4;
         self.details_open = open;
+        if !open {
+            self.details = None;
+            self.details_key = None;
+            self.details_req_key = None;
+            self.hist_bmp = None;
+            self.details_cache = None;
+        }
         log::line(if open {
             "details open"
         } else {
@@ -2776,16 +3653,53 @@ impl App {
         if !self.details_open || self.frame.is_none() {
             return;
         }
+        // 长按连翻期间不为每张中间图排队 EXIF；等停留后再加载最终图。
+        if self.nav_hold.is_some() {
+            self.details = None;
+            self.details_key = None;
+            self.details_req_key = None;
+            self.details_retry_at = Some(Instant::now() + Duration::from_millis(120));
+            return;
+        }
         let key = (self.path.clone(), self.gen);
         if self.details_key.as_ref() == Some(&key) {
             return;
         }
-        self.details = Some(crate::details::load(
-            &self.path,
-            (self.image_dims.0 as u32, self.image_dims.1 as u32),
-        ));
-        self.details_key = Some(key);
+        let dims = (self.image_dims.0 as u32, self.image_dims.1 as u32);
+        let req_key = (self.path.clone(), self.gen, dims.0, dims.1);
+        if self.details_req_key.as_ref() == Some(&req_key) {
+            return;
+        }
+        self.details = None;
+        self.details_key = None;
         self.hist_bmp = None;
+        self.details_req_key = Some(req_key.clone());
+        self.details_worker
+            .request(req_key, self.path.clone(), dims);
+    }
+
+    fn poll_details_worker(&mut self) {
+        while let Some((key, details)) = self.details_worker.try_recv() {
+            if !self.details_open {
+                continue;
+            }
+            if self.details_req_key.as_ref() != Some(&key) {
+                log::line(&format!("details drop stale gen={} path={}", key.1, key.0.display()));
+                continue;
+            }
+            if key.1 != self.gen
+                || !files::same_path(&key.0, &self.path)
+                || self.ui_dims.0 as u32 != key.2
+                || self.ui_dims.1 as u32 != key.3
+            {
+                log::line(&format!("details drop mismatch gen={} path={}", key.1, key.0.display()));
+                continue;
+            }
+            self.details = Some(details);
+            self.details_key = Some((key.0, key.1));
+            self.details_req_key = None;
+            self.invalidate();
+        }
     }
 
     fn ensure_hist(&mut self) {
@@ -2795,10 +3709,16 @@ impl App {
         let Some(frame) = &self.frame else {
             return;
         };
-        if frame.hist.is_empty() {
+        let hist = if frame.hist.is_empty() {
+            let analysis = sample_pixels(&frame.pixels);
+            histogram(&analysis)
+        } else {
+            frame.hist.clone()
+        };
+        if hist.is_empty() {
             return;
         }
-        let buf = hist_pixels(&frame.hist);
+        let buf = hist_pixels(&hist);
         if let Ok(b) = self.renderer.upload(256, 128, &buf) {
             self.hist_bmp = Some(b);
         }
@@ -2824,17 +3744,111 @@ impl App {
         self.index = idx;
         self.path = self.folder[idx].clone();
         self.strip_gen += 1;
-        self.thumb_worker.set_gen(self.strip_gen);
+        self.thumb_set_gen();
         self.open_current();
     }
 
     fn invalidate(&self) {
+        self.ensure_fast_tick();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
+    fn ensure_fast_tick(&self) {
+        let fast = self.tick_fast_ms.get().max(4);
+        if self.timer_ms.get() != fast {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_TICK, fast, None);
+            }
+            self.timer_ms.set(fast);
+        }
+        if !self.timer_period.get() {
+            unsafe {
+                timeBeginPeriod(1);
+            }
+            self.timer_period.set(true);
+        }
+    }
+
+    fn update_tick_schedule(&mut self, now: Instant) {
+        // 最小化时完全停表；恢复由 WM_SIZE 重新唤醒。
+        if unsafe { IsIconic(self.hwnd).as_bool() } {
+            if self.timer_ms.replace(0) != 0 {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_TICK);
+                }
+            }
+            if self.timer_period.replace(false) {
+                unsafe {
+                    timeEndPeriod(1);
+                }
+            }
+            return;
+        }
+        let fg = unsafe { GetForegroundWindow() == self.hwnd };
+        let gif_active = self
+            .gif
+            .as_ref()
+            .map(|g| g.playing && fg)
+            .unwrap_or(false);
+        let inertia = (self.pan_vel_x * self.pan_vel_x + self.pan_vel_y * self.pan_vel_y).sqrt()
+            * self.view.zoom
+            > 12.0;
+        let active = self.frame.is_none()
+            || self.load_mark != LoadMark::Idle
+            || self.zoom_anim.is_some()
+            || (self.zoom_target - self.view.zoom).abs() > 0.0005
+            || inertia
+            || self.drag.is_some()
+            || self.nav_hold.is_some()
+            || self.appear < 0.999
+            || self.prev.is_some()
+            || self.rot_anim.is_some()
+            || self.cover_pending.is_some()
+            || self.closing.is_some()
+            || self.glass_fade_start.is_some()
+            || self.glass_prev.is_some()
+            || self.glass_refresh_at.is_some()
+            || self.wuc_blur_at.is_some()
+            || self.details_req_key.is_some()
+            || self.details_retry_at.is_some()
+            || self.details_copied.is_some()
+            || self.zoom_hint.is_some()
+            || self.print_status.is_some()
+            || self.tile_ring.has_pending()
+            || self.tile_ring.is_fading()
+            || gif_active
+            || (self.pano_active && (self.pano_auto || (self.pano_fov_target - self.pano_fov).abs() > 0.0005))
+            || (self.film.reveal - if self.film_visible() && (self.settings.nav_bar || self.film.near) { 1.0 } else { 0.0 }).abs() > 0.002
+            || (self.film.scroll - self.film.target).abs() > 0.4
+            || (self.overlay_alpha - if self.menu_open || self.about_open || self.help_open { 1.0 } else if self.pinned_hidden || match self.settings.overlay_idle.duration() { Some(t) => self.last_input.elapsed() > t, None => false } { 0.0 } else { 1.0 }).abs() > 0.01
+            || self.last_input.elapsed() < Duration::from_millis(350);
+        let _ = now;
+        if active {
+            self.ensure_fast_tick();
+        } else {
+            const IDLE_MS: u32 = 200;
+            if self.timer_ms.replace(IDLE_MS) != IDLE_MS {
+                unsafe {
+                    SetTimer(Some(self.hwnd), TIMER_TICK, IDLE_MS, None);
+                }
+            }
+            if self.timer_period.replace(false) {
+                unsafe {
+                    timeEndPeriod(1);
+                }
+            }
+        }
+    }
+
+    fn stop_inertia(&mut self) {
+        self.pan_vel_x = 0.0;
+        self.pan_vel_y = 0.0;
+    }
+
     fn rotate(&mut self, clockwise: bool) {
+        self.tile_load_active = false;
         if self.pano_active {
             return;
         }
@@ -2851,10 +3865,12 @@ impl App {
                 self.last_input = Instant::now();
                 // 只失效当前文件的缩略图，不要清空整个文件夹
                 self.strip_gen += 1;
-                self.thumb_worker.set_gen(self.strip_gen);
+                self.thumb_set_gen();
                 self.thumbs.remove(&path);
+                self.prefetch_invalidate(&path);
                 self.details = None;
                 self.details_key = None;
+                self.details_req_key = None;
                 // 取消在途的 crop/refine；旋转后坐标系已经变了
                 self.gen += 1;
                 self.crop_pending = false;
@@ -2902,6 +3918,7 @@ impl App {
 
     /// 把已解码的 base/crop 位图原地旋转 90°，同时映射视角。返回是否成功。
     fn rotate_pixels(&mut self, clockwise: bool) -> bool {
+        self.tile_ring.reset(&mut self.renderer);
         let (ow, oh) = self.image_dims;
         let (vw, vh) = self.content();
         let was_fit = (self.view.zoom - View::fit_zoom(ow, oh, vw as f64, vh as f64)).abs() < 1e-3;
@@ -2922,34 +3939,12 @@ impl App {
         frame.bitmap = bitmap;
         frame.width = bw;
         frame.height = bh;
-        frame.pixels = buf;
+        frame.pixels = std::sync::Arc::new(buf);
         self.frame = Some(frame);
         self.update_image_blur();
 
-        if let Some(crop) = self.crop.take() {
-            let (buf, cw, ch) =
-                crate::rotate::rotate_pixels(&crop.pixels, crop.bw, crop.bh, clockwise);
-            match self.renderer.upload(cw, ch, &buf) {
-                Ok(bitmap) => {
-                    let (x, y, w, h) = if clockwise {
-                        (oh - (crop.y + crop.h), crop.x, crop.h, crop.w)
-                    } else {
-                        (crop.y, ow - (crop.x + crop.w), crop.h, crop.w)
-                    };
-                    self.crop = Some(CropLoaded {
-                        bitmap,
-                        x,
-                        y,
-                        w,
-                        h,
-                        zoom: cw.max(ch) as f64 / w.max(h).max(1.0),
-                        bw: cw,
-                        bh: ch,
-                        pixels: buf,
-                    });
-                }
-                Err(e) => log::line(&format!("rotate crop upload failed: {e}")),
-            }
+        if self.crop.take().is_some() {
+            // crop 上传后不再保留 CPU 像素；旋转后交给 tile ring 重新补齐。
             self.crop_key = None;
         }
 
@@ -2992,9 +3987,18 @@ impl App {
                     .fill(rect(0.0, 0.0, fw, fh), Color::rgb(6, 6, 8));
                 let vis = 1.0 - self.glass_fade.clamp(0.0, 1.0);
                 if vis > 0.001 {
-                    if let Some(bd) = &self.glass_bg {
+                    if let Some(old) = &self.glass_prev {
                         self.renderer
-                            .image(bd, rect(0.0, 0.0, fw, fh), vis, true);
+                            .image(old, rect(0.0, 0.0, fw, fh), vis, true);
+                    }
+                    if let Some(bd) = &self.glass_bg {
+                        let a = if self.glass_prev.is_some() {
+                            vis * ease_out_cubic(self.glass_xfade)
+                        } else {
+                            vis
+                        };
+                        self.renderer
+                            .image(bd, rect(0.0, 0.0, fw, fh), a, true);
                     }
                     let (r, g, b) = self.settings.glass_color.rgb();
                     let a = self.settings.glass_opacity.clamp(0.0, 1.0) * vis;
@@ -3055,6 +4059,7 @@ impl App {
     fn draw(&mut self) {
         let (cw, ch) = self.client();
         let (vw, vh) = self.content();
+        self.ensure_details_cache(cw, ch);
         let (sw, sh) = self.renderer.size();
         // 背景按交换链尺寸铺满，而不是 client：窗口刚显示时 GetClientRect
         // 可能短暂返回错误高度（实测 48px），漏掉的区域会被 DWM 显示成白色。
@@ -3147,7 +4152,11 @@ impl App {
                     draw_alpha_bg(&mut self.renderer, self.settings.alpha_bg, dst, a);
                 }
                 let bmp = match &self.gif {
-                    Some(g) => g.frames.get(g.index).unwrap_or(&loaded.bitmap),
+                    Some(g) => g
+                        .frames
+                        .get(g.index)
+                        .and_then(|f| f.as_ref())
+                        .unwrap_or(&loaded.bitmap),
                     None => &loaded.bitmap,
                 };
                 let pixelated = self.pixelated();
@@ -3158,6 +4167,31 @@ impl App {
                 } else {
                     self.renderer.image(bmp, dst, a, hq);
                 }
+            }
+            let tile_strength = self.tile_layer_strength();
+            if tile_strength > 0.001 {
+                let img_w = self.image_dims.0.max(1.0);
+                let img_h = self.image_dims.1.max(1.0);
+                let a = if self.prev.is_some() {
+                    self.transition
+                } else {
+                    1.0
+                } * e
+                    * tile_strength;
+                let pixelated = self.pixelated();
+                self.tile_ring.draw(
+                    &mut self.renderer,
+                    ix2 as f32,
+                    iy2 as f32,
+                    iw2 as f32,
+                    ih2 as f32,
+                    img_w as f32,
+                    img_h as f32,
+                    a,
+                    self.inverted,
+                    pixelated,
+                    self.animations,
+                );
             }
             if let Some(c) = &self.crop {
                 let img_w = self.image_dims.0.max(1.0);
@@ -3189,7 +4223,16 @@ impl App {
         }
 
         self.draw_loupe(vw, vh);
-        self.draw_details(cw, ch);
+        if self.details_visible() {
+            let pw = self.details_width_for(cw);
+            let px = cw - pw;
+            if let Some(bmp) = self.details_cache.clone() {
+                self.renderer
+                    .image(&bmp, rect(px, 0.0, pw, ch), 1.0, false);
+            } else {
+                self.draw_details(cw, ch);
+            }
+        }
 
         let layout = self.layout();
         let cap = (
@@ -4008,13 +5051,23 @@ impl App {
     fn set_lang(&mut self, lang: crate::i18n::Lang) {
         self.settings.lang = lang;
         crate::i18n::set(lang);
+        self.renderer.clear_text_cache();
+        if let Some(r) = self.settings_renderer.as_mut() {
+            r.clear_text_cache();
+        }
         self.settings.save();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
-    fn apply_settings_action(&mut self, action: SettingsAction) {
+    fn apply_settings_live(&mut self) {
+        self.settings_changed_live = true;
+        self.settings_live_since = Instant::now();
+        self.apply_settings_changes(false);
+    }
+
+    fn apply_settings_commit(&mut self, action: SettingsAction) {
         match action {
             SettingsAction::None => return,
             SettingsAction::Close => {
@@ -4027,33 +5080,58 @@ impl App {
             }
             SettingsAction::Changed | SettingsAction::Reset => {}
         }
-        self.settings.save();
-        if self.settings.remember_window {
-            self.remember_window_now();
+        self.apply_settings_changes(true);
+    }
+
+    fn apply_settings_changes(&mut self, commit: bool) {
+        if commit {
+            self.settings_changed_live = false;
+            self.settings.save();
         }
-        self.decoder.set_cache_policy(self.settings.cache_policy());
-        self.loupe_decoder.set_cache_policy(self.settings.cache_policy());
-        let wuc_active = self.renderer.wuc_active();
-        if self.settings.always_on_top != self.last_always_on_top {
-            self.last_always_on_top = self.settings.always_on_top;
-            self.topmost_override = None;
-        }
-        self.system_bg = crate::window::set_backdrop(
-            self.hwnd,
-            self.settings.background,
-            wuc_active,
-        );
-        self.apply_topmost();
-        self.sync_wuc_backdrop();
-        if self.renderer.wuc_active() {
-            let std_dev = (self.settings.acrylic_blur.clamp(0.0, 1.0) * 48.0).max(0.01);
-            self.renderer.set_wuc_blur(std_dev);
-        }
+        let formats_changed = self.applied_formats != self.settings.formats_mask();
         let mode_changed = self.applied_background != self.settings.background;
-        let blur_changed =
+        let acrylic_blur_changed =
+            (self.settings.acrylic_blur - self.applied_acrylic_blur).abs() > 0.0005;
+        let glass_blur_changed =
             (self.settings.glass_blur - self.applied_glass_blur).abs() > 0.0005;
         let image_blur_changed =
             (self.settings.image_blur - self.applied_image_blur).abs() > 0.0005;
+        let top_changed = self.settings.always_on_top != self.last_always_on_top;
+        let nav_changed = self.applied_nav_bar != self.settings.nav_bar;
+        let cache_policy = self.settings.cache_policy();
+        self.decoder.set_cache_policy(cache_policy);
+        self.tile_ring.set_cache_policy(cache_policy);
+        if let Some(d) = self.loupe_decoder.as_ref() {
+            d.set_cache_policy(cache_policy);
+        }
+        if top_changed {
+            self.last_always_on_top = self.settings.always_on_top;
+            self.topmost_override = None;
+        }
+        if mode_changed {
+            let wuc_active = self.renderer.wuc_active();
+            self.system_bg = crate::window::set_backdrop(
+                self.hwnd,
+                self.settings.background,
+                wuc_active,
+            );
+            self.sync_wuc_backdrop();
+        }
+        if top_changed {
+            self.apply_topmost();
+        }
+        if acrylic_blur_changed && self.renderer.wuc_active() {
+            let std_dev = (self.settings.acrylic_blur.clamp(0.0, 1.0) * 48.0).max(0.01);
+            if commit {
+                self.wuc_blur_pending = None;
+                self.wuc_blur_at = None;
+                self.renderer.set_wuc_blur(std_dev);
+            } else {
+                // 连续拖动滑块时合并 40ms 再重建 WUC 模糊效果。
+                self.wuc_blur_pending = Some(std_dev);
+                self.wuc_blur_at = Some(Instant::now() + Duration::from_millis(40));
+            }
+        }
         if self.effective_background() == BackgroundMode::ImageBlur
             && (mode_changed || image_blur_changed || self.img_blur.is_none())
         {
@@ -4061,19 +5139,15 @@ impl App {
         }
         if self.background_is_glass() {
             if mode_changed || self.glass_bg.is_none() {
-                // 切入毛玻璃时立即抓一张当前窗口背后的桌面，避免拿旧位置的快照。
-                if self.refresh_glass_bg() {
-                    log::line("glass bg refreshed by settings");
-                }
+                self.request_glass_refresh();
                 self.glass_fade = 0.0;
                 self.glass_fade_start = None;
                 self.glass_drop_pending = false;
                 self.glass_refresh_at = None;
-            } else if blur_changed && self.glass_refresh_at.is_none() {
-                // 拖动模糊滑块时 35ms 合并刷新，避免每次鼠标移动都抓屏卡住。
+            } else if glass_blur_changed && self.glass_refresh_at.is_none() {
                 self.glass_refresh_at = Some(Instant::now() + Duration::from_millis(35));
             }
-        } else {
+        } else if mode_changed {
             self.glass_dragging = false;
             self.glass_drop_pending = false;
             self.glass_refresh_at = None;
@@ -4083,19 +5157,28 @@ impl App {
         self.applied_background = self.settings.background;
         self.applied_glass_blur = self.settings.glass_blur;
         self.applied_image_blur = self.settings.image_blur;
+        self.applied_formats = self.settings.formats_mask();
+        self.applied_acrylic_blur = self.settings.acrylic_blur;
         self.image_anim = self.settings.image_anim.enabled(self.animations);
-        if self.settings.nav_bar {
-            self.film.center_pending = true;
-        } else {
-            self.film.near = false;
+        if nav_changed {
+            self.applied_nav_bar = self.settings.nav_bar;
+            if self.settings.nav_bar {
+                self.film.center_pending = true;
+            } else {
+                self.film.near = false;
+            }
         }
         if self.settings.details_default != self.last_details_default {
             self.last_details_default = self.settings.details_default;
             self.set_details(self.settings.details_default);
         }
-        self.request_scan();
+        if formats_changed {
+            self.request_scan();
+        }
         self.last_input = Instant::now();
-        log::line("settings changed");
+        if !self.settings_changed_live || commit {
+            log::line("settings changed");
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -4133,6 +5216,73 @@ impl App {
             },
             other => other,
         };
+    }
+
+    fn details_cache_key_for(&self, cw: f32, ch: f32) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        cw.to_bits().hash(&mut h);
+        ch.to_bits().hash(&mut h);
+        self.dpi.to_bits().hash(&mut h);
+        self.details_scroll.to_bits().hash(&mut h);
+        self.details_show_gps.hash(&mut h);
+        self.details_copied.is_some().hash(&mut h);
+        crate::i18n::is_en().hash(&mut h);
+        self.ui_path.hash(&mut h);
+        self.ui_dims.0.to_bits().hash(&mut h);
+        self.ui_dims.1.to_bits().hash(&mut h);
+        self.ui_has_frame.hash(&mut h);
+        self.hist_bmp.is_some().hash(&mut h);
+        if let Some(details) = &self.details {
+            details.sections.len().hash(&mut h);
+            for sec in &details.sections {
+                sec.title.hash(&mut h);
+                for (k, v) in &sec.rows {
+                    k.hash(&mut h);
+                    v.hash(&mut h);
+                }
+            }
+            details.gps.len().hash(&mut h);
+            if self.details_show_gps {
+                for (k, v) in &details.gps {
+                    k.hash(&mut h);
+                    v.hash(&mut h);
+                }
+            }
+        } else {
+            0u8.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn ensure_details_cache(&mut self, cw: f32, ch: f32) {
+        if !self.details_visible() {
+            self.details_cache = None;
+            return;
+        }
+        let key = self.details_cache_key_for(cw, ch);
+        if self.details_cache.is_some() && self.details_cache_key == key {
+            return;
+        }
+        let pw = self.details_width_for(cw);
+        if pw < 80.0 {
+            return;
+        }
+        let px = cw - pw;
+        let w = pw.ceil().max(1.0) as u32;
+        let h = ch.ceil().max(1.0) as u32;
+        if !self.renderer.begin_offscreen(w, h, -px) {
+            self.details_cache = None;
+            return;
+        }
+        self.draw_details(cw, ch);
+        match self.renderer.end_offscreen() {
+            Some(bmp) => {
+                self.details_cache = Some(bmp);
+                self.details_cache_key = key;
+            }
+            None => self.details_cache = None,
+        }
     }
 
     /// 加载指示画在胶囊左侧，但不吃 overlay 的透明度：胶囊淡出了它也要在。
@@ -4233,11 +5383,12 @@ impl App {
         let value_x = px + pad + label_w;
         let value_w = (pw - pad * 2.0 - label_w).max(40.0);
         let mut total = 0.0;
-        if let Some(details) = &self.details {
+        let details_owned = self.details.clone();
+        if let Some(details) = &details_owned {
             for sec in &details.sections {
                 total += 26.0 * d;
                 for (_, value) in &sec.rows {
-                    let lines = wrap_detail_value(&self.renderer, value, value_w, 11.0 * d);
+                    let lines = wrap_detail_value(&mut self.renderer, value, value_w, 11.0 * d);
                     total += (lines.len() as f32 * 17.0 * d + 6.0 * d).max(26.0 * d);
                 }
                 total += 6.0 * d;
@@ -4246,7 +5397,7 @@ impl App {
                 total += 26.0 * d;
                 if self.details_show_gps {
                     for (_, value) in &details.gps {
-                        let lines = wrap_detail_value(&self.renderer, value, value_w, 11.0 * d);
+                        let lines = wrap_detail_value(&mut self.renderer, value, value_w, 11.0 * d);
                         total += (lines.len() as f32 * 17.0 * d + 6.0 * d).max(26.0 * d);
                     }
                     total += 24.0 * d;
@@ -4284,7 +5435,7 @@ impl App {
                 );
                 y += 26.0 * d;
                 for (label, value) in &sec.rows {
-                    let lines = wrap_detail_value(&self.renderer, value, value_w, 11.0 * d);
+                    let lines = wrap_detail_value(&mut self.renderer, value, value_w, 11.0 * d);
                     let row_h = (lines.len() as f32 * 17.0 * d + 6.0 * d).max(26.0 * d);
                     self.renderer
                         .text(
@@ -4323,7 +5474,7 @@ impl App {
                 y += 26.0 * d;
                 if self.details_show_gps {
                     for (label, value) in &details.gps {
-                        let lines = wrap_detail_value(&self.renderer, value, value_w, 11.0 * d);
+                        let lines = wrap_detail_value(&mut self.renderer, value, value_w, 11.0 * d);
                         let row_h = (lines.len() as f32 * 17.0 * d + 6.0 * d).max(26.0 * d);
                         self.renderer
                             .text(
@@ -4428,26 +5579,49 @@ impl App {
     }
 
     fn trim_thumbs(&mut self) {
-        if self.thumbs.len() <= 256 {
+        // 按数量和估算显存字节共同限制，保持可见窗口附近；循环淘汰到水位。
+        const MAX_COUNT: usize = 256;
+        const MAX_BYTES: usize = 96 * 1024 * 1024;
+        let thumb_bytes = |st: &ThumbState| match st {
+            ThumbState::Ready { w, h, .. } => (*w as usize) * (*h as usize) * 4,
+            _ => 0,
+        };
+        let mut total: usize = self.thumbs.values().map(thumb_bytes).sum();
+        if self.thumbs.len() <= MAX_COUNT && total <= MAX_BYTES {
             return;
         }
         let lo = self.index.saturating_sub(64);
         let hi = (self.index + 64).min(self.folder.len());
-        let mut drop = None;
-        for (path, state) in &self.thumbs {
-            if matches!(state, ThumbState::Loading) {
-                continue;
+        loop {
+            if self.thumbs.len() <= MAX_COUNT && total <= MAX_BYTES {
+                break;
             }
-            match self.folder.iter().position(|p| p == path) {
-                Some(i) if i >= lo && i < hi => {}
-                _ => {
-                    drop = Some(path.clone());
+            let mut victim = None;
+            for (path, state) in &self.thumbs {
+                if matches!(state, ThumbState::Loading) {
+                    continue;
+                }
+                let in_window = self
+                    .folder
+                    .iter()
+                    .position(|p| p == path)
+                    .map(|i| i >= lo && i < hi)
+                    .unwrap_or(false);
+                if !in_window {
+                    let bmp = match state {
+                        ThumbState::Ready { bmp, w, h } => Some((bmp.clone(), *w, *h)),
+                        _ => None,
+                    };
+                    victim = Some((path.clone(), thumb_bytes(state), bmp));
                     break;
                 }
             }
-        }
-        if let Some(path) = drop {
+            let Some((path, bytes, bmp)) = victim else { break };
             self.thumbs.remove(&path);
+            if let Some((bmp, w, h)) = bmp {
+                self.renderer.recycle_bitmap(w, h, bmp);
+            }
+            total = total.saturating_sub(bytes);
         }
     }
 
@@ -4497,7 +5671,7 @@ impl App {
         self.film.target = t;
         self.film.center_pending = false;
         self.strip_gen += 1;
-        self.thumb_worker.set_gen(self.strip_gen);
+        self.thumb_set_gen();
     }
 
     fn draw_status_pills(&mut self, vw: f32, vh: f32) {
@@ -4681,7 +5855,7 @@ impl App {
             });
             for (_, path) in missing {
                 self.thumbs.insert(path.clone(), ThumbState::Loading);
-                self.thumb_worker.request(self.strip_gen, path, target_px);
+                self.thumb_request(path, target_px);
             }
         }
     }
@@ -4839,8 +6013,213 @@ impl App {
         }
     }
 
+    fn tick_housekeeping(&mut self, now: Instant) {
+        // WUC 亚克力模糊拖动防抖。
+        if let Some(at) = self.wuc_blur_at {
+            if now >= at {
+                self.wuc_blur_at = None;
+                if let Some(v) = self.wuc_blur_pending.take() {
+                    self.renderer.set_wuc_blur(v);
+                }
+            }
+        }
+        // 拖动中若异常退出未抬起，低频兜底落盘，避免丢设置。
+        if self.settings_changed_live
+            && !self.settings_ui.is_adjusting()
+            && now.duration_since(self.settings_live_since) >= Duration::from_millis(800)
+        {
+            self.apply_settings_commit(SettingsAction::Changed);
+        }
+        // 低内存通知：立即收缩缓存并暂停低优先级预取。
+        if now.duration_since(self.last_mem_check) >= Duration::from_millis(500) {
+            self.last_mem_check = now;
+            let mut signaled = false;
+            if let Some(h) = self.mem_notify {
+                let mut b = windows_core::BOOL(0);
+                if unsafe { QueryMemoryResourceNotification(h, &mut b).is_ok() } {
+                    signaled = b.as_bool();
+                }
+            }
+            let low = signaled || crate::prefetch::memory_available() < 384 * 1024 * 1024;
+            if low != self.memory_low {
+                self.memory_low = low;
+                log::line(&format!("memory low={low}"));
+                if low {
+                    self.shrink_caches(true, "low-memory");
+                } else if let Some(p) = self.prefetch.as_ref() {
+                    p.set_paused(false);
+                }
+            }
+        }
+        // 失焦较久后回收非必要缓存；重新激活会恢复按需重建。
+        if !self.active && !self.inactive_reclaimed && self.last_input.elapsed() > Duration::from_secs(30) {
+            self.inactive_reclaimed = true;
+            self.shrink_caches(false, "inactive");
+        }
+        self.tick_prefetch(now);
+        if log::bench_enabled() && now.duration_since(self.bench_mem_at) >= Duration::from_secs(1) {
+            self.bench_mem_at = now;
+            let (ws, peak) = process_memory_info();
+            self.bench_peak_ws = self.bench_peak_ws.max(ws);
+            let tile = self.tile_ring.memory_bytes();
+            self.bench_peak_tile = self.bench_peak_tile.max(tile);
+            let hits = self.tile_ring.hits;
+            let misses = self.tile_ring.misses;
+            let requests = self.tile_ring.requests;
+            let uploads = self.tile_ring.uploads;
+            let ratio = if hits + misses > 0 {
+                hits as f64 / (hits + misses) as f64
+            } else {
+                0.0
+            };
+            let moves_per_frame = if self.pointer_frames > 0 {
+                self.pointer_moves as f64 / self.pointer_frames as f64
+            } else {
+                0.0
+            };
+            log::line(&format!(
+                "bench mem ws={:.1}MB peak={:.1}MB proc_peak={:.1}MB tile={:.1}MB tile_peak={:.1}MB hits={} misses={} hit_ratio={:.2} req={} upload={} evict={} ptr_moves/frame={:.1}",
+                ws as f64 / 1048576.0,
+                peak as f64 / 1048576.0,
+                self.bench_peak_ws as f64 / 1048576.0,
+                tile as f64 / 1048576.0,
+                self.bench_peak_tile as f64 / 1048576.0,
+                hits,
+                misses,
+                ratio,
+                requests,
+                uploads,
+                self.tile_ring.evictions,
+                moves_per_frame
+            ));
+            self.pointer_moves = 0;
+            self.pointer_frames = 0;
+        }
+    }
+
+    fn shrink_caches(&mut self, strong: bool, reason: &str) {
+        log::line(&format!("shrink caches reason={reason} strong={strong}"));
+        if let Some(p) = self.prefetch.as_ref() {
+            if strong {
+                p.set_paused(true);
+            } else {
+                p.clear();
+            }
+        }
+        self.tile_ring.trim_inactive(&mut self.renderer, strong);
+        self.prev = None;
+        self.crop = None;
+        self.loupe_view = None;
+        self.renderer.trim_caches();
+        if self.pano_active {
+            self.renderer.pano_clear();
+            self.pano_ready = false;
+        }
+        if strong {
+            crate::bufpool::trim();
+            self.decoder.trim();
+            if let Some(d) = self.loupe_decoder.as_ref() {
+                d.trim();
+                self.loupe_gen += 1;
+            }
+            if let Some(d) = self.pano_decoder.as_ref() {
+                d.trim();
+            }
+            // 大图 CPU 像素副本让出内存；图片模糊背景模式保留。
+            if self.effective_background() != BackgroundMode::ImageBlur {
+                if let Some(f) = self.frame.as_mut() {
+                    if f.pixels.len() > 16 * 1024 * 1024 {
+                        f.pixels = std::sync::Arc::new(Vec::new());
+                    }
+                }
+            }
+            if self.gif.is_some() {
+                self.gif = None;
+            }
+        }
+        // 缩略图只保留当前可见窗口附近，Loading/Failed 状态保留避免反复排队。
+        self.trim_thumbs();
+        self.invalidate();
+    }
+
+    fn tick_prefetch(&mut self, now: Instant) {
+        if self.memory_low {
+            return;
+        }
+        let stable = self
+            .frame
+            .as_ref()
+            .map(|f| !f.is_preview)
+            .unwrap_or(false)
+            && !self.pano_active
+            && self.gif.is_none()
+            && self.nav_hold.is_none()
+            && self.drag.is_none()
+            && self.zoom_anim.is_none()
+            && (self.zoom_target - self.view.zoom).abs() < 0.004
+            && !self.tile_ring.has_pending()
+            && self.closing.is_none()
+            && self.last_input.elapsed() >= Duration::from_millis(240);
+        if !stable {
+            return;
+        }
+        let key = (self.path.clone(), self.gen, self.index);
+        if self.prefetch_armed.as_ref() == Some(&key) {
+            return;
+        }
+        let len = self.folder.len();
+        if len < 2 || self.index >= len {
+            return;
+        }
+        let wrap = self.settings.wrap;
+        let mut paths = Vec::new();
+        let prev = if self.index > 0 {
+            Some(self.index - 1)
+        } else if wrap {
+            Some(len - 1)
+        } else {
+            None
+        };
+        let next = if self.index + 1 < len {
+            Some(self.index + 1)
+        } else if wrap {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(i) = prev {
+            paths.push(self.folder[i].clone());
+        }
+        if let Some(i) = next {
+            let p = self.folder[i].clone();
+            if !paths.iter().any(|x| x == &p) {
+                paths.push(p);
+            }
+        }
+        if paths.is_empty() {
+            return;
+        }
+        self.prefetch_armed = Some(key);
+        log::line(&format!("prefetch request n={}", paths.len()));
+        let worker = self
+            .prefetch
+            .get_or_insert_with(crate::prefetch::PrefetchWorker::spawn);
+        worker.request(paths);
+        let _ = now;
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
+        self.pointer_frames = self.pointer_frames.saturating_add(1);
+        self.poll_details_worker();
+        if self.tile_ring.has_pending() {
+            self.poll_tile_ring();
+        }
+        // tile 上传后按到达时间逐帧推进 160ms 淡入；没有其他动画时也必须主动重绘。
+        if self.tile_ring.is_fading() {
+            self.invalidate();
+        }
+        self.tick_housekeeping(now);
         if self.settings_ui.open && self.settings_hwnd.is_none() {
             self.open_settings_window();
         }
@@ -4863,8 +6242,17 @@ impl App {
         }
         let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
         self.last_tick = now;
+        self.poll_glass_worker();
+        if self.glass_prev.is_some() {
+            self.glass_xfade = (self.glass_xfade + dt / 0.22).min(1.0);
+            if self.glass_xfade >= 1.0 {
+                self.glass_xfade = 1.0;
+                self.glass_prev = None;
+            }
+            self.invalidate();
+        }
         if now >= self.next_theme_check {
-            self.next_theme_check = now + Duration::from_secs(2);
+            self.next_theme_check = now + Duration::from_secs(10);
             self.refresh_acrylic_look();
         }
         self.tick_glass_fade(now);
@@ -4880,9 +6268,13 @@ impl App {
         {
             self.glass_refresh_after_cover = false;
             if self.background_is_glass() {
-                let ok = self.refresh_glass_bg();
-                log::line(&format!("glass bg refreshed after cover={ok}"));
-                self.glass_fade_to(0.0);
+                self.glass_reveal_after_refresh = true;
+                let ok = self.request_glass_refresh();
+                log::line(&format!("glass bg requested after cover={ok}"));
+                if !ok {
+                    self.glass_reveal_after_refresh = false;
+                    self.glass_fade_to(0.0);
+                }
             }
         }
         if let Some(at) = self.glass_refresh_at {
@@ -4894,10 +6286,8 @@ impl App {
                     && self.cover_pending.is_none()
                     && !self.glass_refresh_after_cover
                 {
-                    let ok = self.refresh_glass_bg();
-                    log::line(&format!("glass bg refreshed after resize={ok}"));
-                    self.glass_fade = 0.0;
-                    self.glass_fade_start = None;
+                    let ok = self.request_glass_refresh();
+                    log::line(&format!("glass bg requested after resize={ok}"));
                     self.invalidate();
                 }
             }
@@ -4915,6 +6305,16 @@ impl App {
         } else {
             self.tick_nav_hold(now);
             self.tick_loupe(now);
+        }
+        if self.nav_hold.is_none() {
+            if let Some(at) = self.details_retry_at {
+                if now >= at {
+                    self.details_retry_at = None;
+                    self.ensure_details();
+                }
+            }
+        } else {
+            self.details_retry_at = Some(now + Duration::from_millis(120));
         }
         if let Some((_, at)) = self.zoom_hint {
             if at.elapsed().as_secs_f32() >= 1.0 {
@@ -5093,6 +6493,30 @@ impl App {
             }
         }
 
+        // 平移轻微惯性：短时间指数减速，距离很小。
+        if self.drag.is_none() && !self.pano_active {
+            let speed_img = (self.pan_vel_x * self.pan_vel_x + self.pan_vel_y * self.pan_vel_y).sqrt();
+            if speed_img > 0.001 {
+                let tau = 0.105_f64;
+                let dtf = dt as f64;
+                let decay = (-dtf / tau).exp();
+                let factor = tau * (1.0 - decay);
+                self.view.cx += self.pan_vel_x * factor;
+                self.view.cy += self.pan_vel_y * factor;
+                self.pan_vel_x *= decay;
+                self.pan_vel_y *= decay;
+                let speed_screen = (self.pan_vel_x * self.pan_vel_x + self.pan_vel_y * self.pan_vel_y).sqrt()
+                    * self.view.zoom;
+                if speed_screen < 12.0 {
+                    self.pan_vel_x = 0.0;
+                    self.pan_vel_y = 0.0;
+                }
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+        }
+
         // 双击/快捷键：整体插值
         if let Some(mut a) = self.zoom_anim {
             // 第一帧才开始计时，避免点击到首个 tick 的延迟变成首帧跳跃。
@@ -5146,8 +6570,11 @@ impl App {
             let dy = self.zoom_anchor.1 - vh as f64 * 0.5;
             let ix = self.view.cx + dx / self.view.zoom;
             let iy = self.view.cy + dy / self.view.zoom;
-            let k = 1.0 - (-dt as f64 * 14.0).exp();
-            let next = self.view.zoom + (self.zoom_target - self.view.zoom) * k;
+            // log 空间平滑，缩放速度不受当前倍率影响，带一点柔和收尾。
+            let k = 1.0 - (-dt as f64 * 9.0).exp();
+            let lz = self.view.zoom.max(1e-9).ln();
+            let ltz = self.zoom_target.max(1e-9).ln();
+            let next = (lz + (ltz - lz) * k).exp();
             self.view.zoom = next;
             self.view.cx = ix - dx / next;
             self.view.cy = iy - dy / next;
@@ -5211,11 +6638,12 @@ impl App {
             }
         }
 
-        // 放大后请求视口裁剪；不支持裁剪的格式保留整图精修
-        if !self.pano_active && (self.zoom_target - self.view.zoom).abs() < 0.01 {
+        // 放大后用高分辨率 tile 环替代视口裁剪；不支持裁剪的格式保留整图精修
+        if !self.pano_active {
             if self.crop_supported() {
-                self.update_crop();
-            } else if let Some(loaded) = &self.frame {
+                self.update_tile_ring();
+            } else if (self.zoom_target - self.view.zoom).abs() < 0.01 {
+                if let Some(loaded) = &self.frame {
                 // 预览帧只是占位，不要为它触发精修，否则会和主图解码打架
                 // GIF 动画也不精修，否则会退回静态帧
                 if !loaded.is_preview && self.gif.is_none() {
@@ -5247,6 +6675,26 @@ impl App {
                 }
             }
         }
+    }
+
+        // 高清 tile / 一次性缓存 builder 加载期间同样显示加载圆圈（延迟 150ms 后出现，
+        // 可见视口所有层级就绪后再切对勾；外圈预取不单独触发/拖延圆圈）。
+        let tile_loading = self.tile_ring.visible_loading()
+            || (self.tile_layer_strength() > 0.001
+                && crate::tilecache::is_building(&self.path));
+        if tile_loading {
+            self.begin_load();
+            self.tile_load_active = true;
+        } else if self.tile_load_active {
+            if matches!(
+                self.load_mark,
+                LoadMark::Pending { .. } | LoadMark::Spinning { .. }
+            ) {
+                self.settle_load(now);
+            }
+            self.tile_load_active = false;
+        }
+        self.update_tick_schedule(now);
     }
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
@@ -5451,6 +6899,24 @@ impl App {
             if dx.abs() > 2.0 || dy.abs() > 2.0 {
                 drag.moved = true;
             }
+            let now = Instant::now();
+            let sdt = now.duration_since(drag.last_t).as_secs_f64();
+            if drag.moved {
+                let sdx = (x - drag.last_x) as f64;
+                let sdy = (y - drag.last_y) as f64;
+                if sdt > 0.005 && sdt < 0.12 {
+                    let nvx = sdx / sdt;
+                    let nvy = sdy / sdt;
+                    drag.vx = drag.vx * 0.35 + nvx * 0.65;
+                    drag.vy = drag.vy * 0.35 + nvy * 0.65;
+                } else if sdt >= 0.12 {
+                    drag.vx = 0.0;
+                    drag.vy = 0.0;
+                }
+            }
+            drag.last_x = x;
+            drag.last_y = y;
+            drag.last_t = now;
             if self.pano_active {
                 self.pano_yaw = (drag.cx as f32 - dx as f32 * 0.004)
                     .rem_euclid(std::f32::consts::TAU);
@@ -5523,10 +6989,13 @@ impl App {
         self.pressed_button = None;
         self.modal_click_swallow = false;
         self.pending_native_move = None;
+        self.pan_vel_x = 0.0;
+        self.pan_vel_y = 0.0;
     }
 
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
+        self.stop_inertia();
         self.reset_pointer_state();
         if self.loupe_active && self.loupe_pinned && !self.pano_active {
             // Shift 还按着：连续点击重新钉到新位置；松开 Shift 后的下一次点击才收起。
@@ -5645,6 +7114,11 @@ impl App {
                 cx: self.pano_yaw as f64,
                 cy: self.pano_pitch as f64,
                 moved: false,
+                last_x: x,
+                last_y: y,
+                last_t: Instant::now(),
+                vx: 0.0,
+                vy: 0.0,
             });
             unsafe {
                 SetCapture(self.hwnd);
@@ -5669,6 +7143,11 @@ impl App {
                 cx: self.view.cx,
                 cy: self.view.cy,
                 moved: false,
+                last_x: x,
+                last_y: y,
+                last_t: Instant::now(),
+                vx: 0.0,
+                vy: 0.0,
             });
             unsafe {
                 SetCapture(self.hwnd);
@@ -5684,9 +7163,24 @@ impl App {
         // 否则提前 return 会把 capture 和拖动态留在原地。
         let dragged = self.drag.as_ref().map(|d| d.moved).unwrap_or(false);
         let drag_start = self.drag.as_ref().map(|d| d.start);
+        let drag_vel = self.drag.as_ref().map(|d| (d.vx, d.vy, d.last_t));
         if self.drag.take().is_some() {
             unsafe {
                 let _ = ReleaseCapture();
+            }
+            if dragged && !self.pano_active && self.animations {
+                if let Some((vx, vy, lt)) = drag_vel {
+                    if lt.elapsed() < Duration::from_millis(70) {
+                        let speed = (vx * vx + vy * vy).sqrt();
+                        if speed > 120.0 {
+                            let cap = 900.0_f64;
+                            let k = if speed > cap { cap / speed } else { 1.0 };
+                            let zoom = self.view.zoom.max(0.01);
+                            self.pan_vel_x = -vx * k / zoom;
+                            self.pan_vel_y = -vy * k / zoom;
+                        }
+                    }
+                }
             }
             if std::env::var_os("MICASA_ANIMLOG").is_some() {
                 let (sx, sy) = drag_start.unwrap_or((0.0, 0.0));
@@ -5879,6 +7373,7 @@ impl App {
             self.invalidate();
             return;
         }
+        self.stop_inertia();
         if self.settings.wheel == WheelMode::Page && !ctrl {
             self.navigate(if delta > 0.0 { -1 } else { 1 });
             return;
@@ -5953,7 +7448,7 @@ fn shell_open(uri: &str) -> bool {
     (r.0 as isize) > 32
 }
 
-fn wrap_detail_value(r: &Renderer, text: &str, max_width: f32, size: f32) -> Vec<String> {
+fn wrap_detail_value(r: &mut Renderer, text: &str, max_width: f32, size: f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for ch in text.chars() {
@@ -6135,8 +7630,40 @@ pub fn dispatch_settings(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             Some(LRESULT(0))
         }
-        WM_DPICHANGED => Some(LRESULT(0)),
-        WM_SIZE => Some(LRESULT(0)),
+        WM_DPICHANGED => {
+            let rc = unsafe { *(lparam.0 as *const RECT) };
+            with_app(|app| {
+                if let Some(r) = app.settings_renderer.as_mut() {
+                    let _ = r.resize((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32);
+                }
+                app.invalidate_settings();
+            });
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rc.left,
+                    rc.top,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    SWP_NOACTIVATE,
+                );
+            }
+            Some(LRESULT(0))
+        }
+        WM_SIZE => {
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            with_app(|app| {
+                if let Some(r) = app.settings_renderer.as_mut() {
+                    let _ = r.resize((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32);
+                }
+                app.invalidate_settings();
+            });
+            Some(LRESULT(0))
+        }
         _ => None,
     }
 }
@@ -6164,11 +7691,35 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_SIZE => {
+            let minimized = wparam.0 == 1; // SIZE_MINIMIZED
             with_app(|app| {
+                if minimized {
+                    if !app.inactive_reclaimed {
+                        app.inactive_reclaimed = true;
+                        app.shrink_caches(true, "minimized");
+                    }
+                    return;
+                }
+                app.inactive_reclaimed = false;
+                app.ensure_fast_tick();
                 let (w, h) = app.client();
                 let _ = app.renderer.resize(w as u32, h as u32);
                 app.film.center_pending = true;
                 app.schedule_glass_refresh(Duration::from_millis(80));
+                if app.pano_active && !app.pano_ready {
+                    if let Some(f) = app.frame.as_ref() {
+                        if !f.pixels.is_empty() {
+                            app.pano_next_use_base();
+                        }
+                    }
+                    if !app.pano_ready {
+                        let req = app.path.clone();
+                        let gen = app.pano_gen;
+                        let page = app.page;
+                        let dec = app.pano_decoder.get_or_insert_with(|| Decoder::spawn(app.hwnd));
+                        dec.request(req, gen, 4096, page);
+                    }
+                }
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -6195,13 +7746,27 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
             with_app(|app| app.refresh_acrylic_look());
             Some(LRESULT(0))
         }
+        // WM_POWERBROADCAST: 电源/会话恢复时刷新外观并唤醒定时器
+        0x0218 => {
+            with_app(|app| {
+                app.refresh_acrylic_look();
+                app.invalidate();
+            });
+            Some(LRESULT(1))
+        }
         WM_TIMER if wparam.0 == TIMER_TICK => {
             with_app(|app| app.tick());
             None
         }
         WM_THUMB_READY => {
             with_app(|app| {
-                while let Ok(t) = app.thumb_worker.events.try_recv() {
+                let mut incoming = Vec::new();
+                if let Some(tw) = app.thumb_worker.as_ref() {
+                    while let Ok(t) = tw.events.try_recv() {
+                        incoming.push(t);
+                    }
+                }
+                for t in incoming {
                     let loading = matches!(app.thumbs.get(&t.path), Some(ThumbState::Loading));
                     if !loading {
                         continue;
@@ -6236,9 +7801,11 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         WM_SCAN_READY => {
             with_app(|app| {
                 let mut latest = None;
-                while let Ok(res) = app.scanner.events.try_recv() {
-                    if res.gen == app.scan_gen {
-                        latest = Some(res);
+                if let Some(scanner) = app.scanner.as_ref() {
+                    while let Ok(res) = scanner.events.try_recv() {
+                        if res.gen == app.scan_gen {
+                            latest = Some(res);
+                        }
                     }
                 }
                 if let Some(res) = latest {
@@ -6261,6 +7828,18 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                 while let Ok(ev) = app.decoder.events.try_recv() {
                     match ev {
                         Event::Frame(frame) => app.apply_frame(frame),
+                        Event::AnimFrame {
+                            gen,
+                            cycle,
+                            index,
+                            width,
+                            height,
+                            delay,
+                            has_alpha,
+                            pixels,
+                        } => app.apply_anim_frame(
+                            gen, cycle, index, width, height, delay, has_alpha, pixels,
+                        ),
                         Event::CropFailed { gen, message } => {
                             crate::log::line(&format!("crop failed gen={gen}: {message}"));
                             if gen == app.gen {
@@ -6277,9 +7856,11 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                         } => {
                             let changed =
                                 app.settings.observe_cache_sample(class, elapsed_ms, pixels);
-                            app.settings.save();
                             if changed {
-                                app.decoder.set_cache_policy(app.settings.cache_policy());
+                                app.settings.save();
+                                let cp = app.settings.cache_policy();
+                                app.decoder.set_cache_policy(cp);
+                                app.tile_ring.set_cache_policy(cp);
                             }
                             crate::log::line(&format!(
                                 "cache sample class={class:?} {}ms {}mp changed={changed}",
@@ -6305,34 +7886,50 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
                         }
                     }
                 }
-                while let Ok(ev) = app.loupe_decoder.events.try_recv() {
+                app.poll_tile_ring();
+                let mut levs = Vec::new();
+                if let Some(d) = app.loupe_decoder.as_ref() {
+                    while let Ok(ev) = d.events.try_recv() {
+                        levs.push(ev);
+                    }
+                }
+                for ev in levs {
                     match ev {
                         Event::Frame(frame) => app.apply_loupe_frame(frame),
                         Event::CropFailed { gen, message } => {
                             log::line(&format!("loupe crop failed gen={gen}: {message}"));
                         }
-                        Event::CacheSample { .. } => {}
+                        Event::CacheSample { .. } | Event::AnimFrame { .. } => {}
                         Event::Error { gen, message } => {
                             log::line(&format!("loupe decode error gen={gen}: {message}"));
                         }
                     }
                 }
-                while let Ok(ev) = app.pano_decoder.events.try_recv() {
+                let mut pevs = Vec::new();
+                if let Some(d) = app.pano_decoder.as_ref() {
+                    while let Ok(ev) = d.events.try_recv() {
+                        pevs.push(ev);
+                    }
+                }
+                for ev in pevs {
                     match ev {
                         Event::Frame(frame) => app.apply_pano_frame(frame),
                         Event::CropFailed { .. } => {}
-                        Event::CacheSample { .. } => {}
+                        Event::CacheSample { .. } | Event::AnimFrame { .. } => {}
                         Event::Error { gen, message } => {
                             log::line(&format!("pano decode error gen={gen}: {message}"));
                         }
                     }
                 }
+                // 缓存 builder 等后台完成也通过 WM_FRAME_READY 唤醒，触发下一轮 tick/重绘。
+                app.invalidate();
             });
             Some(LRESULT(0))
         }
         WM_MOUSEMOVE => {
             let (x, y) = mouse_xy(lparam);
             let pending = with_app(|app| {
+                app.pointer_moves = app.pointer_moves.saturating_add(1);
                 app.on_mouse_move(x, y);
                 app.pending_native_move.take()
             })
@@ -6422,11 +8019,28 @@ pub fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         WM_DROPFILES => {
             let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
             unsafe {
-                let mut buf = [0u16; 1024];
-                let n = DragQueryFileW(hdrop, 0, Some(&mut buf));
-                if n > 0 {
-                    let path = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
-                    with_app(|app| app.open_path(path));
+                let count = DragQueryFileW(hdrop, u32::MAX, None);
+                if count > 0 {
+                    // 多文件拖入明确只打开第一个；逐个查询长度并动态分配，避免固定缓冲越界。
+                    let mut first: Option<PathBuf> = None;
+                    for i in 0..count {
+                        let need = DragQueryFileW(hdrop, i, None) as usize;
+                        if need == 0 {
+                            continue;
+                        }
+                        let mut buf = vec![0u16; need + 1];
+                        let n = DragQueryFileW(hdrop, i, Some(&mut buf));
+                        if n > 0 {
+                            let take = (n as usize).min(need);
+                            let path = PathBuf::from(String::from_utf16_lossy(&buf[..take]));
+                            if first.is_none() {
+                                first = Some(path);
+                            }
+                        }
+                    }
+                    if let Some(path) = first {
+                        with_app(|app| app.open_path(path));
+                    }
                 }
                 DragFinish(hdrop);
             }
@@ -6639,6 +8253,7 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
                 return;
             }
             app.zoom_anim = None;
+            app.stop_inertia();
             let (vw, vh) = app.content();
             app.view
                 .reset_fit(app.image_dims.0, app.image_dims.1, vw as f64, vh as f64);
@@ -6652,6 +8267,7 @@ fn on_key(app: &mut App, vk: u16, repeat: bool) {
                 return;
             }
             app.zoom_anim = None;
+            app.stop_inertia();
             app.view
                 .set_zoom_centered(1.0, app.image_dims.0, app.image_dims.1);
             app.zoom_target = 1.0;
@@ -6670,6 +8286,21 @@ fn post_nc_click(hwnd: HWND) {
     unsafe {
         use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
         let _ = PostMessageW(Some(hwnd), WM_LBUTTONDBLCLK, WPARAM(0), LPARAM(lp));
+    }
+}
+
+fn process_memory_info() -> (u64, u64) {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        pmc.cb = size;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, size).is_ok() {
+            (pmc.WorkingSetSize as u64, pmc.PeakWorkingSetSize as u64)
+        } else {
+            (0, 0)
+        }
     }
 }
 

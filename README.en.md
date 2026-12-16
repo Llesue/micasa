@@ -73,7 +73,10 @@ Micasa is not trying to cover every professional format. It focuses on: **one ex
 - **RAW preview:** shows the camera's embedded JPEG preview for CR2 / CR3 / NEF / ARW / RAF / DNG / ORF / RW2 / PEF and more; no RAW decoding or demosaicing. RAW files are not tracked in folders by default; enable them in Settings.
 - **360° panorama:** 2:1 equirectangular images enter panorama mode automatically in window or fullscreen; on entry it drifts slowly in a direction chosen from the filename hash and stops only on drag, click or wheel; drag to look around, wheel to change FOV, `P` or the menu exits, and a 360° badge appears in the top-right; double-click toggles between 75° and 35° FOV.
 - **Correct colours:** CMYK goes through Little CMS with the embedded ICC profile; CMYK TIFF is no longer mistaken for BGRA and rendered black; EXIF orientation is applied.
-- **Bounded memory for huge images:** base + viewport crop. A 100 MP JPEG uses about 90–100 MB at fit and 130–150 MB at 100% (depending on screen size).
+- **Bounded memory for huge images:** base for fit and a fixed-budget per-level tile pyramid when zoomed in (3 low-priority background workers, about 192 MB GPU budget adaptively scaled by VRAM pressure, storing only the levels required by the current LOD; cache-worthy large images are decoded once by an independent background builder into the disk tile cache, and online tile workers read only the disk cache). A 100 MP JPEG uses about 90–100 MB at fit and stays within the tile budget when zoomed in.
+- **Large-image panning and continuous zoom:** tile requests decode directly at the mip resolution needed by the current LOD (floor/ceil levels) and drawing blends the two adjacent levels by fractional weight, so 50% uses the 1/2 layer, 25% the 1/4 layer and 75% blends continuously instead of letting the GPU minify full-resolution textures into noise or visible sharpness steps. The GPU stores only levels needed by the active viewport/ring, with per-level LRU eviction where **active entries are never evicted** (preventing low-zoom evict/re-request twitch loops); below the base-sharp threshold the tile layer hides while keeping its cache. Scheduling uses strict tiers — **visible viewport (coarser level first for coverage, then finer) → forward ring in the drag direction → remaining outer ring**; visible tiles can preempt ring workers and the pending-upload queue is ordered by visibility. Drag direction comes from actual drag velocity. Cache-worthy large images are decoded once by an independent background builder into the disk tile cache (memory guard, cancellable on navigation), and online workers then read only that cache; each tile fades in independently over 160 ms ease-out with per-frame redraws. Double-click fit→100% prefetches the target viewport and fades the high-res layer as a batch instead of showing blur then snapping sharp.
+- **Subtle zoom/pan feel:** a short conservative pan inertia after release (about 0.1 s exponential decay, at most ~90 DIP, interruptible at any time); wheel/keyboard zoom smooths in log space without overshoot and honours disabled system animations.
+- **Neighbour preview prefetch:** once the current image is stable and idle, a low-priority worker prefetches lightweight previews of the previous/next images (separate 2-entry LRU, about ≤24 MB extra, no setting). The first arrow key/page turn can show the placeholder immediately and upgrade to base; long-press navigation still skips previews and hard-cuts from the second image.
 - **Zoom follows the cursor.** Wheel and keyboard zoom around the anchor; double-click zooms in to 100% around the cursor, and returning to the fit/base view smoothly recentres without a two-stage jump; both large and small images can be dragged freely, with no forced recentring; maximum 8×fit / 150%.
 - **Rotation:** writes only EXIF orientation; already-decoded images rotate in memory, so huge files do not wait for a re-decode; rotate buttons hide when unsupported.
 - **Printing:** Ctrl+P or the print button in the capsule, single image/current page, system print dialog, A4/Letter/PDF, aspect-fit and centred.
@@ -86,9 +89,11 @@ Micasa is not trying to cover every professional format. It focuses on: **one ex
   - **Image blur:** uses the current image itself to build a low-resolution blurred backdrop filling the background, with only one blur-strength slider (default 50%; the minimum matches the previous 15% strength) and fixed darkening; window and fullscreen both follow the current image and page changes.
   - **Solid:** black by default, with dark presets (black / charcoal / navy / forest / purple / brown) plus a custom HSV picker; opacity defaults to 70%, and translucency shows the desktop directly.
 
-- **GIF / APNG / animated WebP:** plays automatically, pauses when unfocused/minimized, honours loop counts, and keeps playing after zoom.
-- **Huge-image tile cache:** progressive JPEG, large TIFF and static PNG files build a 1024 px tile cache on the first 100% decode; later crops read only nearby tiles, and the next fit open uses a cached base image. Alpha PNG and RGBA TIFF use lossless PNG tiles to preserve transparency. Entries invalidate by source file and are removed after 7 days unused or above 2 GB; `settings.ini` learns `cache_ms_mp_*` / `cache_trigger_ms` per machine.
-- **Details panel:** two-column label/value layout with name, path and created time; long names and paths wrap; the histogram is 2:1 and section headings are clearer.
+- **GIF / APNG / animated WebP:** streaming decode shows the first frame immediately and plays while the background decodes subsequent frames in order (about 4 frames read-ahead, never blocking the UI). If total frame bytes exceed budget it switches to a bounded frame ring and re-streams from the file when looping back; pauses when unfocused/minimized, honours loop counts and keeps playing after zoom. SVG/SVGZ have input size and decompression caps.
+- **Huge-image tile cache:** progressive JPEG, large TIFF and static PNG files build a 1024 px tile cache on the first 100% decode; later crops read only nearby tiles, and the next fit open uses a cached base image. Alpha PNG and RGBA TIFF use lossless PNG tiles to preserve transparency. Building runs with at most 2 EcoQoS background workers, prioritises the current hot region, waits about 650 ms of idle before filling the rest and aborts on navigation; the in-memory tile LRU is capped at 64 MB and `used` timestamps are written at most once per 10 minutes per entry. Entries invalidate by source file and are removed after 7 days unused or above 2 GB; `settings.ini` learns `cache_ms_mp_*` / `cache_trigger_ms` per machine.
+- **Details panel:** two-column label/value layout with name, path and created time; long names and paths wrap; the histogram is 2:1 and section headings are clearer. EXIF/properties load on a background thread with `(path, generation, dimensions)` key validation, so rapid navigation only shows correct info for the final image; the histogram is computed on demand and the static panel is cached off-screen so animations/zoom no longer relayout text every frame.
+- **Background work and power:** bounded caches for text layouts/icons/gradients/brushes; Glass desktop capture and blur refresh asynchronously with cross-fade; the settings window shares the main D3D11/D2D device; scan/thumbnail/details/prefetch/tile workers use EcoQoS tiers and coalescing queues; low-memory notifications trim caches and pause prefetch; minimize/focus loss releases GPU caches; the timer drops to 5 Hz and ends 1 ms precision while idle, returning to full refresh for animations/drag/loading.
+- **Settings persistence:** dragging sliders/colour pickers previews live without writing to disk, then commits once on mouse-up/action/close; INI writes are atomic (temp file + replace) with an 800 ms fallback; setting changes are dirty-checked per category so sliders no longer trigger folder rescans, cleared thumbnails or forced filmstrip recentring.
 - **Multi-page TIFF:** use the arrow keys to turn pages.
 - **SVG / SVGZ:** built-in lightweight renderer for path / rect / circle / ellipse / line / polyline / polygon, viewBox, transform, opacity and simple CSS.
 - **Single instance:** opening another image reuses the existing window.
@@ -98,7 +103,7 @@ Micasa is not trying to cover every professional format. It focuses on: **one ex
 
 ### Option 1: MSI installer (recommended)
 
-Download `Micasa-0.1.5-x64.msi` and double-click it. It installs to `C:\Program Files\Micasa` and creates a Start Menu shortcut.
+Download `Micasa-0.1.6-x64.msi` and double-click it. It installs to `C:\Program Files\Micasa` and creates a Start Menu shortcut.
 
 The wizard lets you choose:
 
@@ -111,11 +116,11 @@ Windows 10/11 does **not** let an installer silently change the default viewer. 
 
 Uninstall from **Settings → Apps → Installed apps → Micasa**, or from the Start Menu. Uninstalling keeps `%APPDATA%\micasa\settings.ini`.
 
-> The installer and exe are currently unsigned, so SmartScreen may warn about an unknown publisher. Choose **More info → Run anyway**, or verify the download with `SHA256SUMS-0.1.5.txt`.
+> The installer and exe are currently unsigned, so SmartScreen may warn about an unknown publisher. Choose **More info → Run anyway**, or verify the download with `SHA256SUMS-0.1.6.txt`.
 
 ### Option 2: Portable ZIP
 
-Download `Micasa-0.1.5-portable-x64.zip` and extract it to a **writable** folder (not `Program Files`).
+Download `Micasa-0.1.6-portable-x64.zip` and extract it to a **writable** folder (not `Program Files`).
 
 The ZIP contains an **empty `micasa.ini`**. When Micasa sees that file next to the exe it enters portable mode: all settings are written to `micasa.ini` instead of `%APPDATA%`. Keep that ini next to the exe for a true portable install; delete it to go back to `%APPDATA%\micasa\settings.ini`.
 
@@ -231,7 +236,7 @@ When a codec is missing, the app shows an install prompt with a Store button. Re
 - **Video** (MP4 / MOV / WebM etc.): not supported. Video playback is a different product.
 - **PSD / AI / EPS / PDF:** not supported. These are editing/document formats, not image viewing formats.
 - **SVG text, gradients, filters, @media, pseudo-classes, var(), full CSS cascade:** not supported. The built-in renderer covers the common icon/illustration subset; a full SVG/CSS engine would be larger than the viewer itself.
-- **10-bit / HDR / wide-gamut output:** currently sRGB 8-bit; CMYK is converted to sRGB. The D2D/DXGI HDR and wide-gamut pipeline is complex and out of scope for 0.1.5.
+- **10-bit / HDR / wide-gamut output:** currently sRGB 8-bit; CMYK is converted to sRGB. The D2D/DXGI HDR and wide-gamut pipeline is complex and still out of scope for 0.1.6.
 - **BigTIFF, tiled TIFF, some professional TIFFs:** support depends on WIC and is not guaranteed; adding libtiff would increase size.
 - **Very large PNG / TIFF / BMP:** WIC usually decodes the full frame, so multi-GB files may be very slow or run out of memory.
 - **Very large GIF / APNG / animated WebP:** all animation frames are read and cached, so multi-GB animations will likely exhaust memory.

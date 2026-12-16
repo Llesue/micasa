@@ -685,8 +685,18 @@ impl Settings {
         out.push_str(&format!("cache_samples_tiff={}\n", self.cache_samples[1]));
         out.push_str(&format!("cache_samples_png={}\n", self.cache_samples[2]));
         out.push_str(&format!("cache_samples_other={}\n", self.cache_samples[3]));
-        if let Err(e) = std::fs::write(&path, out) {
-            crate::log::line(&format!("settings save failed: {e}"));
+        let tmp = path.with_file_name(format!(
+            "{}.tmp{}",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("micasa.ini"),
+            std::process::id()
+        ));
+        let result = std::fs::write(&tmp, &out).and_then(|_| std::fs::rename(&tmp, &path));
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
+            // 兜底直接写，避免临时文件问题导致完全丢设置
+            if let Err(e2) = std::fs::write(&path, out) {
+                crate::log::line(&format!("settings save failed: {e}; fallback {e2}"));
+            }
         }
     }
 

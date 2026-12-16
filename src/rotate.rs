@@ -56,6 +56,11 @@ pub enum Support {
 
 /// 打开文件后探测一次：格式、可写、是否存在 EXIF Orientation 槽位。
 pub fn probe(path: &Path) -> Support {
+    static CACHE: std::sync::OnceLock<crate::probe::Cache<Support>> = std::sync::OnceLock::new();
+    crate::probe::cached(&CACHE, path, || probe_uncached(path))
+}
+
+fn probe_uncached(path: &Path) -> Support {
     if crate::raw::is_raw(path) {
         return Support::UnsupportedFormat;
     }
@@ -101,7 +106,7 @@ pub fn rotate_pixels(src: &[u8], w: u32, h: u32, clockwise: bool) -> (Vec<u8>, u
         return (src.to_vec(), w, h);
     }
     let (dw, dh) = (h, w);
-    let mut dst = vec![0u8; src.len()];
+    let mut dst = crate::bufpool::acquire(src.len());
     let wu = w as usize;
     let dwu = dw as usize;
     for y in 0..h as usize {

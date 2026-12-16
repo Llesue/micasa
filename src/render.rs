@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DeviceContext, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP,
+    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1Factory1, ID2D1SolidColorBrush,
     D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
     D2D1_COLOR_SPACE_SRGB, D2D1_BITMAP_BRUSH_PROPERTIES1,
@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1BitmapBrush1, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     D2D1_PROPERTY_TYPE_MATRIX_5X4, ID2D1Effect, CLSID_D2D1ColorMatrix,
     D2D1_ELLIPSE, D2D1_LAYER_OPTIONS1, D2D1_LAYER_PARAMETERS1,
-    ID2D1Geometry, ID2D1Layer,
+    ID2D1Geometry, ID2D1Layer, ID2D1LinearGradientBrush,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
@@ -44,7 +44,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -55,9 +55,10 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, DXGI_PRESENT, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIAdapter3, IDXGIDevice, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO, DXGI_PRESENT, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Imaging::{
     IWICImagingFactory, CLSID_WICImagingFactory, GUID_ContainerFormatPng,
@@ -101,16 +102,34 @@ enum Presenter {
     Wuc(crate::wuc::WucPresenter),
 }
 
+struct OffscreenState {
+    prev_d2d: ID2D1DeviceContext,
+    prev_brushes: Vec<(D2D1_COLOR_F, ID2D1SolidColorBrush, u64)>,
+    prev_vgrad: Option<(f32, f32, f32, f32, D2D1_COLOR_F, D2D1_COLOR_F, ID2D1LinearGradientBrush)>,
+    prev_tick: u64,
+    bmp: windows::Win32::Graphics::Direct2D::ID2D1Bitmap1,
+}
+
 pub struct Renderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap: IDXGISwapChain1,
     d2d: ID2D1DeviceContext,
+    d2d_device: ID2D1Device,
     d2d_factory: ID2D1Factory1,
     dwrite: IDWriteFactory,
-    text_small: IDWriteTextFormat,
     icon_format: IDWriteTextFormat,
-    brushes: Vec<(D2D1_COLOR_F, ID2D1SolidColorBrush)>,
+    brushes: Vec<(D2D1_COLOR_F, ID2D1SolidColorBrush, u64)>,
+    brush_tick: u64,
+    text_layouts: Vec<(String, u32, u32, u32, u8, IDWriteTextLayout, u64)>,
+    icon_layouts: Vec<(char, u32, u32, IDWriteTextLayout, u64)>,
+    text_formats: Vec<((u32, u8), IDWriteTextFormat)>,
+    layout_tick: u64,
+    bitmap_pool: Vec<(u32, u32, windows::Win32::Graphics::Direct2D::ID2D1Bitmap1)>,
+    bitmap_pool_bytes: usize,
+    adapter3: Option<IDXGIAdapter3>,
+    offscreen: Option<OffscreenState>,
+    vgrad: Option<(f32, f32, f32, f32, D2D1_COLOR_F, D2D1_COLOR_F, ID2D1LinearGradientBrush)>,
     wic: IWICImagingFactory,
     presenter: Presenter,
     width: u32,
@@ -124,6 +143,7 @@ pub struct Renderer {
     pub snapshot: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Bitmap(pub windows::Win32::Graphics::Direct2D::ID2D1Bitmap1);
 
 impl Renderer {
@@ -134,6 +154,87 @@ impl Renderer {
     /// 不启用 WUC 的轻量渲染器，用于独立的设置窗口（避免重复创建 DispatcherQueue / backdrop）。
     pub fn new_legacy(hwnd: HWND, width: u32, height: u32) -> Result<Self> {
         Self::new_impl(hwnd, width, height, false)
+    }
+
+    /// 独立设置窗口复用主窗口的 D3D11/D2D 设备与 DXGI factory，避免再创建一套 GPU 设备。
+    pub fn new_legacy_shared(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        parent: &Renderer,
+    ) -> Result<Self> {
+        unsafe {
+            let device = parent.device.clone();
+            let context = parent.context.clone();
+            let dxgi_device: IDXGIDevice = device.cast()?;
+            let adapter = dxgi_device.GetAdapter()?;
+            let factory: IDXGIFactory2 = adapter.GetParent()?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let swap = factory.CreateSwapChainForComposition(&device, &desc, None)?;
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
+            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = dcomp.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            target.SetRoot(&visual)?;
+            dcomp.Commit()?;
+            let presenter = Presenter::Legacy {
+                _dcomp: dcomp,
+                _target: target,
+                _visual: visual,
+            };
+            let d2d_factory = parent.d2d_factory.clone();
+            let d2d_device = parent.d2d_device.clone();
+            let d2d = d2d_device.CreateDeviceContext(Default::default())?;
+            d2d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let dwrite = parent.dwrite.clone();
+            let icon_format = make_icon_format(&dwrite)?;
+            let wic = parent.wic.clone();
+            let invert_effect = d2d.CreateEffect(&CLSID_D2D1ColorMatrix).ok();
+            Ok(Self {
+                device,
+                context,
+                swap,
+                d2d,
+                d2d_device,
+                d2d_factory,
+                dwrite,
+                icon_format,
+                brushes: Vec::new(),
+                brush_tick: 0,
+                text_layouts: Vec::new(),
+                icon_layouts: Vec::new(),
+                text_formats: Vec::new(),
+                layout_tick: 0,
+                bitmap_pool: Vec::new(),
+                bitmap_pool_bytes: 0,
+                adapter3: adapter.cast::<IDXGIAdapter3>().ok(),
+                offscreen: None,
+                vgrad: None,
+                wic,
+                presenter,
+                width,
+                height,
+                checker_light: None,
+                checker_dark: None,
+                noise_brush: None,
+                invert_effect,
+                pano: None,
+                layer: None,
+                snapshot: None,
+            })
+        }
     }
 
     fn new_impl(hwnd: HWND, width: u32, height: u32, allow_wuc: bool) -> Result<Self> {
@@ -224,7 +325,6 @@ impl Renderer {
             d2d.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let text_small = make_format(&dwrite, 13.0)?;
             let icon_format = make_icon_format(&dwrite)?;
 
             let wic: IWICImagingFactory =
@@ -237,11 +337,21 @@ impl Renderer {
                 context,
                 swap,
                 d2d,
+                d2d_device,
                 d2d_factory,
                 dwrite,
-                text_small,
                 icon_format,
                 brushes: Vec::new(),
+                brush_tick: 0,
+                text_layouts: Vec::new(),
+                icon_layouts: Vec::new(),
+                text_formats: Vec::new(),
+                layout_tick: 0,
+                bitmap_pool: Vec::new(),
+                bitmap_pool_bytes: 0,
+                adapter3: adapter.cast::<IDXGIAdapter3>().ok(),
+                offscreen: None,
+                vgrad: None,
                 wic,
                 presenter,
                 width,
@@ -263,6 +373,40 @@ impl Renderer {
 
     pub fn wuc_active(&self) -> bool {
         matches!(self.presenter, Presenter::Wuc(_))
+    }
+
+    /// 查询本地显存预算/当前用量（DXGI 1.4+）。失败返回 None。
+    pub fn gpu_memory_info(&self) -> Option<(u64, u64)> {
+        let a = self.adapter3.as_ref()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        unsafe {
+            a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                .ok()?;
+        }
+        Some((info.CurrentUsage, info.Budget))
+    }
+
+    /// 回收纹理池与文本布局缓存（最小化/低内存/语言切换时）。
+    pub fn trim_caches(&mut self) {
+        self.bitmap_pool.clear();
+        self.bitmap_pool_bytes = 0;
+        self.clear_text_cache();
+    }
+
+    pub fn clear_text_cache(&mut self) {
+        self.text_layouts.clear();
+        self.icon_layouts.clear();
+        self.text_formats.clear();
+    }
+
+    pub fn recycle_bitmap(&mut self, width: u32, height: u32, bmp: Bitmap) {
+        let bytes = width as usize * height as usize * 4;
+        const MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
+        if self.bitmap_pool_bytes + bytes > MAX_POOL_BYTES {
+            return;
+        }
+        self.bitmap_pool.push((width, height, bmp.0));
+        self.bitmap_pool_bytes += bytes;
     }
 
     pub fn set_wuc_backdrop(&mut self, enabled: bool) {
@@ -291,6 +435,68 @@ impl Renderer {
         self.width = width;
         self.height = height;
         Ok(())
+    }
+
+    /// 开始把后续绘制录到离屏 D2D 位图（静态详情面板缓存）。
+    /// offset_x 会加到绘制坐标上（面板从屏幕 x=px 处开始）。
+    pub fn begin_offscreen(&mut self, width: u32, height: u32, offset_x: f32) -> bool {
+        if self.offscreen.is_some() || width == 0 || height == 0 {
+            return false;
+        }
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                ..Default::default()
+            };
+            let Ok(dc) = self.d2d_device.CreateDeviceContext(Default::default()) else {
+                return false;
+            };
+            let Ok(bmp) = dc.CreateBitmap(
+                D2D_SIZE_U { width, height },
+                None,
+                0,
+                &props,
+            ) else {
+                return false;
+            };
+            dc.SetTarget(&bmp);
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            dc.BeginDraw();
+            let clear = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+            dc.Clear(Some(&clear));
+            dc.SetTransform(&Matrix3x2::translation(offset_x, 0.0));
+            let prev_d2d = std::mem::replace(&mut self.d2d, dc);
+            let prev_brushes = std::mem::take(&mut self.brushes);
+            let prev_vgrad = self.vgrad.take();
+            let prev_tick = self.brush_tick;
+            self.brush_tick = 0;
+            self.offscreen = Some(OffscreenState {
+                prev_d2d,
+                prev_brushes,
+                prev_vgrad,
+                prev_tick,
+                bmp: bmp.clone(),
+            });
+            true
+        }
+    }
+
+    pub fn end_offscreen(&mut self) -> Option<Bitmap> {
+        let st = self.offscreen.take()?;
+        unsafe {
+            let _ = self.d2d.EndDraw(None, None);
+        }
+        self.d2d = st.prev_d2d;
+        self.brushes = st.prev_brushes;
+        self.vgrad = st.prev_vgrad;
+        self.brush_tick = st.prev_tick;
+        Some(Bitmap(st.bmp))
     }
 
     pub fn begin(&mut self) -> Result<()> {
@@ -391,16 +597,30 @@ impl Renderer {
 
     fn brush(&mut self, color: Color) -> Result<ID2D1SolidColorBrush> {
         let c = color.d2d();
-        if let Some((_, b)) = self
+        self.brush_tick = self.brush_tick.wrapping_add(1);
+        if let Some((_, b, used)) = self
             .brushes
-            .iter()
-            .find(|(k, _)| k.r == c.r && k.g == c.g && k.b == c.b && k.a == c.a)
+            .iter_mut()
+            .find(|(k, _, _)| k.r == c.r && k.g == c.g && k.b == c.b && k.a == c.a)
         {
+            *used = self.brush_tick;
             return Ok(b.clone());
         }
         unsafe {
             let b = self.d2d.CreateSolidColorBrush(&c, None)?;
-            self.brushes.push((c, b.clone()));
+            // 固定容量 LRU，避免连续 alpha 动画永久累积画刷。
+            const MAX_BRUSHES: usize = 96;
+            if self.brushes.len() >= MAX_BRUSHES {
+                if let Some((idx, _)) = self
+                    .brushes
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (_, _, used))| *used)
+                {
+                    self.brushes.swap_remove(idx);
+                }
+            }
+            self.brushes.push((c, b.clone(), self.brush_tick));
             Ok(b)
         }
     }
@@ -460,53 +680,140 @@ impl Renderer {
 
     /// 纵向渐变填充，用来做顶部的压暗遮罩
     pub fn fill_vgradient(&mut self, rect: D2D_RECT_F, top: Color, bottom: Color) {
-        unsafe {
-            let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: top.d2d() },
-                D2D1_GRADIENT_STOP { position: 1.0, color: bottom.d2d() },
-            ];
-            let Ok(collection) = self.d2d.CreateGradientStopCollection(
-                &stops,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_COLOR_SPACE_SRGB,
-                D2D1_BUFFER_PRECISION_8BPC_UNORM,
-                D2D1_EXTEND_MODE_CLAMP,
-                D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
-            ) else {
-                return;
-            };
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2 { x: rect.left, y: rect.top },
-                endPoint: Vector2 { x: rect.left, y: rect.bottom },
-            };
-            let Ok(brush) = self.d2d.CreateLinearGradientBrush(&props, None, &collection) else {
-                return;
-            };
-            self.d2d.FillRectangle(&rect, &brush);
+        let tc = top.d2d();
+        let bc = bottom.d2d();
+        let key = (rect.left, rect.top, rect.right, rect.bottom, tc, bc);
+        let same = self.vgrad.as_ref().map(|(l, t, r, b, tc0, bc0, _)| {
+            (*l - key.0).abs() < 0.01
+                && (*t - key.1).abs() < 0.01
+                && (*r - key.2).abs() < 0.01
+                && (*b - key.3).abs() < 0.01
+                && tc0.r == tc.r && tc0.g == tc.g && tc0.b == tc.b && tc0.a == tc.a
+                && bc0.r == bc.r && bc0.g == bc.g && bc0.b == bc.b && bc0.a == bc.a
+        }).unwrap_or(false);
+        if !same {
+            unsafe {
+                let stops = [
+                    D2D1_GRADIENT_STOP { position: 0.0, color: tc },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: bc },
+                ];
+                let Ok(collection) = self.d2d.CreateGradientStopCollection(
+                    &stops,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_COLOR_SPACE_SRGB,
+                    D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                    D2D1_EXTEND_MODE_CLAMP,
+                    D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
+                ) else {
+                    return;
+                };
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { x: rect.left, y: rect.top },
+                    endPoint: Vector2 { x: rect.left, y: rect.bottom },
+                };
+                let Ok(brush) = self.d2d.CreateLinearGradientBrush(&props, None, &collection) else {
+                    return;
+                };
+                self.vgrad = Some((key.0, key.1, key.2, key.3, tc, bc, brush));
+            }
+        }
+        if let Some((_, _, _, _, _, _, brush)) = &self.vgrad {
+            unsafe {
+                self.d2d.FillRectangle(&rect, brush);
+            }
         }
     }
 
-    pub fn measure(&self, text: &str, size: f32) -> f32 {
+    fn format_for(&mut self, size: f32, align: Align) -> Result<IDWriteTextFormat> {
+        let sb = size.to_bits();
+        let ak = match align {
+            Align::Left => 0u8,
+            Align::Center => 1u8,
+        };
+        if let Some((_, f)) = self.text_formats.iter().find(|((s, a), _)| *s == sb && *a == ak) {
+            return Ok(f.clone());
+        }
+        let fmt = make_format(&self.dwrite, size)?;
+        unsafe {
+            fmt.SetTextAlignment(match align {
+                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            })?;
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            if matches!(align, Align::Center) {
+                fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            }
+        }
+        if self.text_formats.len() >= 48 {
+            self.text_formats.remove(0);
+        }
+        self.text_formats.push(((sb, ak), fmt.clone()));
+        Ok(fmt)
+    }
+
+    fn get_text_layout(
+        &mut self,
+        text: &str,
+        size: f32,
+        w: f32,
+        h: f32,
+        align: Align,
+    ) -> Result<IDWriteTextLayout> {
+        let wb = w.max(1.0).to_bits();
+        let hb = h.max(1.0).to_bits();
+        let sb = size.to_bits();
+        let ak = match align {
+            Align::Left => 0u8,
+            Align::Center => 1u8,
+        };
+        self.layout_tick = self.layout_tick.wrapping_add(1);
+        let tick = self.layout_tick;
+        if let Some(pos) = self
+            .text_layouts
+            .iter()
+            .position(|(t, s, ww, hh, a, _, _)| t == text && *s == sb && *ww == wb && *hh == hb && *a == ak)
+        {
+            let e = self.text_layouts.remove(pos);
+            let layout = e.5.clone();
+            self.text_layouts.push((e.0, e.1, e.2, e.3, e.4, e.5, tick));
+            return Ok(layout);
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let fmt = self.format_for(size, align)?;
+        let layout = unsafe {
+            self.dwrite
+                .CreateTextLayout(&wide, &fmt, w.max(1.0), h.max(1.0))?
+        };
+        if self.text_layouts.len() >= 512 {
+            if let Some((idx, _)) = self
+                .text_layouts
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, _, _, _, _, _, used))| *used)
+            {
+                self.text_layouts.remove(idx);
+            }
+        }
+        self.text_layouts.push((
+            text.to_string(),
+            sb,
+            wb,
+            hb,
+            ak,
+            layout.clone(),
+            tick,
+        ));
+        Ok(layout)
+    }
+
+    pub fn measure(&mut self, text: &str, size: f32) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        let format = if (size - 13.0).abs() < 0.01 {
-            self.text_small.clone()
-        } else {
-            match make_format(&self.dwrite, size) {
-                Ok(f) => f,
-                Err(_) => return text.chars().count() as f32 * size * 0.6,
-            }
+        let Ok(layout) = self.get_text_layout(text, size, 4096.0, 100.0, Align::Left) else {
+            return text.chars().count() as f32 * size * 0.6;
         };
         unsafe {
-            let layout = self
-                .dwrite
-                .CreateTextLayout(&wide, &format, 4096.0, 100.0)
-                .ok();
-            let Some(layout) = layout else {
-                return text.chars().count() as f32 * size * 0.6;
-            };
             let mut m = DWRITE_TEXT_METRICS::default();
             if layout.GetMetrics(&mut m).is_ok() {
                 m.widthIncludingTrailingWhitespace
@@ -780,9 +1087,19 @@ float4 ps_main(VSOut i) : SV_Target {
         }
     }
 
+    /// 释放全景纹理与 pipeline，离开全景/切图/内存压力时调用。
+    pub fn pano_clear(&mut self) {
+        self.pano = None;
+    }
+
     /// 上传 equirectangular 全景图到 GPU。像素是预乘 BGRA。
     pub fn pano_set_image(&mut self, width: u32, height: u32, pixels: &[u8]) -> bool {
-        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        if width == 0
+            || height == 0
+            || width > 8192
+            || height > 8192
+            || width as u64 * height as u64 > 16_000_000
+        {
             return false;
         }
         if pixels.len() < (width as usize * height as usize * 4) {
@@ -1094,16 +1411,36 @@ float4 ps_main(VSOut i) : SV_Target {
 
     /// 用 Segoe MDL2 Assets 画一个图标字形，整体尺寸统一。
     pub fn icon(&mut self, glyph: char, r: D2D_RECT_F, color: Color) -> Result<()> {
-        let mut buf = [0u16; 2];
-        let wide = glyph.encode_utf16(&mut buf);
+        let w = (r.right - r.left).max(1.0);
+        let h = (r.bottom - r.top).max(1.0);
+        let wb = w.to_bits();
+        let hb = h.to_bits();
+        self.layout_tick = self.layout_tick.wrapping_add(1);
+        let tick = self.layout_tick;
+        let layout = if let Some(pos) = self
+            .icon_layouts
+            .iter()
+            .position(|(c, ww, hh, _, _)| *c == glyph && *ww == wb && *hh == hb)
+        {
+            let e = self.icon_layouts.remove(pos);
+            let layout = e.3.clone();
+            self.icon_layouts.push((e.0, e.1, e.2, e.3, tick));
+            layout
+        } else {
+            let mut buf = [0u16; 2];
+            let wide = glyph.encode_utf16(&mut buf);
+            let layout = unsafe {
+                self.dwrite
+                    .CreateTextLayout(wide, &self.icon_format, w, h)?
+            };
+            if self.icon_layouts.len() >= 128 {
+                self.icon_layouts.remove(0);
+            }
+            self.icon_layouts.push((glyph, wb, hb, layout.clone(), tick));
+            layout
+        };
+        let b = self.brush(color)?;
         unsafe {
-            let layout = self.dwrite.CreateTextLayout(
-                wide,
-                &self.icon_format,
-                (r.right - r.left).max(1.0),
-                (r.bottom - r.top).max(1.0),
-            )?;
-            let b = self.brush(color)?;
             self.d2d.DrawTextLayout(
                 Vector2 { x: r.left, y: r.top },
                 &layout,
@@ -1125,28 +1462,15 @@ float4 ps_main(VSOut i) : SV_Target {
         if text.is_empty() {
             return Ok(());
         }
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        let format = if (size - 13.0).abs() < 0.01 {
-            self.text_small.clone()
-        } else {
-            make_format(&self.dwrite, size)?
-        };
+        let layout = self.get_text_layout(
+            text,
+            size,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            align,
+        )?;
+        let b = self.brush(color)?;
         unsafe {
-            format.SetTextAlignment(match align {
-                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
-                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-            })?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            if matches!(align, Align::Center) {
-                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            }
-            let layout = self.dwrite.CreateTextLayout(
-                &wide,
-                &format,
-                (rect.right - rect.left).max(1.0),
-                (rect.bottom - rect.top).max(1.0),
-            )?;
-            let b = self.brush(color)?;
             self.d2d.DrawTextLayout(
                 Vector2 { x: rect.left, y: rect.top },
                 &layout,
@@ -1157,8 +1481,44 @@ float4 ps_main(VSOut i) : SV_Target {
         Ok(())
     }
 
-    /// 上传一帧 RGBA（预乘 BGRA）到 GPU
+    /// 上传一帧 RGBA（预乘 BGRA）到 GPU；同尺寸纹理优先复用池内对象。
     pub fn upload(&mut self, width: u32, height: u32, pixels: &[u8]) -> Result<Bitmap> {
+        let bench_t0 = if crate::log::bench_enabled() && pixels.len() >= 4 * 1024 * 1024 {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        if width == 0 || height == 0 {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+        }
+        let need = width as usize * height as usize * 4;
+        if pixels.len() < need {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+        }
+        if let Some(pos) = self
+            .bitmap_pool
+            .iter()
+            .position(|(w, h, _)| *w == width && *h == height)
+        {
+            let (w, h, bmp) = self.bitmap_pool.remove(pos);
+            self.bitmap_pool_bytes = self.bitmap_pool_bytes.saturating_sub(w as usize * h as usize * 4);
+            let ok = unsafe {
+                bmp.CopyFromMemory(None, pixels.as_ptr() as *const core::ffi::c_void, width * 4)
+                    .is_ok()
+            };
+            if ok {
+                if let Some(t) = bench_t0 {
+                    crate::log::line(&format!(
+                        "bench upload {}x{} {:.1}ms (reuse)",
+                        width,
+                        height,
+                        t.elapsed().as_secs_f64() * 1000.0
+                    ));
+                }
+                return Ok(Bitmap(bmp));
+            }
+            // 复用失败就丢弃后回退到新建。
+        }
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1176,6 +1536,14 @@ float4 ps_main(VSOut i) : SV_Target {
                 width * 4,
                 &props,
             )?;
+            if let Some(t) = bench_t0 {
+                crate::log::line(&format!(
+                    "bench upload {}x{} {:.1}ms",
+                    width,
+                    height,
+                    t.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
             Ok(Bitmap(bmp))
         }
     }

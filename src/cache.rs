@@ -107,7 +107,6 @@ pub fn store(path: &Path, names: &[String], formats: u32) {
     let ok = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(&data)?;
-        f.sync_all().ok();
         fs::rename(&tmp, &file)
     })();
     if ok.is_err() {

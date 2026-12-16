@@ -258,7 +258,7 @@ pub fn cache_class(path: &std::path::Path) -> CacheClass {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CropRect {
     pub x: u32,
     pub y: u32,
@@ -283,6 +283,8 @@ pub struct Frame {
     pub has_alpha: bool,
     /// GIF 动画帧（第一帧同时放在 pixels 里）
     pub anim: Option<crate::gif::Anim>,
+    /// 流式动画元数据（首帧在 pixels 里，其余帧通过 AnimFrame 事件到达）
+    pub anim_meta: Option<crate::gif::AnimMeta>,
     /// 多页 TIFF 的当前页（0 基）和总页数
     pub page: u32,
     pub pages: u32,
@@ -290,11 +292,21 @@ pub struct Frame {
     pub rotate: crate::rotate::Support,
     /// 静态大图的视口裁剪；None 表示整图
     pub crop: Option<CropRect>,
-    pub pixels: Vec<u8>,
+    pub pixels: Arc<Vec<u8>>,
 }
 
 pub enum Event {
     Frame(Frame),
+    AnimFrame {
+        gen: u64,
+        cycle: u32,
+        index: u32,
+        width: u32,
+        height: u32,
+        delay: u32,
+        has_alpha: bool,
+        pixels: Vec<u8>,
+    },
     Error { gen: u64, message: String },
     CropFailed { gen: u64, message: String },
     CacheSample { class: CacheClass, elapsed_ms: u32, pixels: u64 },
@@ -321,13 +333,22 @@ pub enum Job {
         page: u32,
     },
     CacheDone { gen: u64 },
+    Trim,
     Quit,
+}
+
+struct AnimFlow {
+    gen: AtomicU64,
+    cycle: std::sync::atomic::AtomicU32,
+    ack: AtomicU64,
 }
 
 pub struct Decoder {
     tx: Sender<Job>,
     latest: Arc<AtomicU64>,
+    activity: Arc<AtomicU64>,
     busy: Arc<AtomicU64>,
+    flow: Arc<AnimFlow>,
     policy: Arc<RwLock<CachePolicy>>,
     pub events: Receiver<Event>,
 }
@@ -338,10 +359,27 @@ impl Decoder {
     }
 
     pub fn spawn_with_policy(hwnd: HWND, policy: CachePolicy) -> Self {
+        Self::spawn_impl(hwnd, policy, false)
+    }
+
+    /// 低优先级 + EcoQoS 后台解码线程（tile 环等）。
+    pub fn spawn_background(hwnd: HWND, policy: CachePolicy) -> Self {
+        Self::spawn_impl(hwnd, policy, true)
+    }
+
+    fn spawn_impl(hwnd: HWND, policy: CachePolicy, background: bool) -> Self {
         let (job_tx, job_rx) = channel::<Job>();
         let (evt_tx, evt_rx) = channel::<Event>();
         let latest = Arc::new(AtomicU64::new(0));
         let latest_for_worker = latest.clone();
+        let activity = Arc::new(AtomicU64::new(0));
+        let activity_for_worker = activity.clone();
+        let flow = Arc::new(AnimFlow {
+            gen: AtomicU64::new(0),
+            cycle: std::sync::atomic::AtomicU32::new(0),
+            ack: AtomicU64::new(0),
+        });
+        let flow_for_worker = flow.clone();
         let busy = Arc::new(AtomicU64::new(0));
         let busy_for_worker = busy.clone();
         let policy = Arc::new(RwLock::new(policy));
@@ -361,6 +399,9 @@ impl Decoder {
                     job_tx_for_worker,
                     policy_for_worker,
                     busy_for_worker,
+                    background,
+                    activity_for_worker,
+                    flow_for_worker,
                 );
             })
             .expect("spawn decode thread");
@@ -368,7 +409,9 @@ impl Decoder {
         Self {
             tx: job_tx,
             latest,
+            activity,
             busy,
+            flow,
             policy,
             events: evt_rx,
         }
@@ -382,6 +425,7 @@ impl Decoder {
 
     pub fn request(&self, path: PathBuf, gen: u64, max_side: u32, page: u32) {
         self.latest.store(gen, Ordering::SeqCst);
+        self.activity.fetch_add(1, Ordering::Relaxed);
         let _ = self.tx.send(Job::Open {
             path,
             gen,
@@ -393,6 +437,7 @@ impl Decoder {
     /// 同一个文件换分辨率重新解码（放大后的精修）
     pub fn refine(&self, path: PathBuf, gen: u64, max_side: u32, page: u32) {
         self.latest.store(gen, Ordering::SeqCst);
+        self.activity.fetch_add(1, Ordering::Relaxed);
         let _ = self.tx.send(Job::Refine {
             path,
             gen,
@@ -404,6 +449,7 @@ impl Decoder {
     /// 静态大图只解可见区域，max_side 是裁剪位图的长边上限。
     pub fn crop(&self, path: PathBuf, gen: u64, crop: CropRect, max_side: u32, page: u32) {
         self.latest.store(gen, Ordering::SeqCst);
+        self.activity.fetch_add(1, Ordering::Relaxed);
         let _ = self.tx.send(Job::Crop {
             path,
             gen,
@@ -411,6 +457,25 @@ impl Decoder {
             max_side,
             page,
         });
+    }
+
+    /// 低内存/最小化时释放解码器会话里缓存的整图/基础像素。
+    pub fn trim(&self) {
+        let _ = self.tx.send(Job::Trim);
+    }
+
+    /// 告诉流式动画解码器当前播放到的帧，控制预解码窗口（约 4 帧）。
+    pub fn anim_ack(&self, gen: u64, cycle: u32, index: u32) {
+        self.flow.gen.store(gen, Ordering::SeqCst);
+        self.flow.cycle.store(cycle, Ordering::SeqCst);
+        self.flow.ack.store(index as u64, Ordering::SeqCst);
+    }
+
+    /// 有界环循环回到开头时，请求后台从文件流重新解码一轮。
+    pub fn anim_restart(&self, gen: u64, cycle: u32) {
+        self.flow.gen.store(gen, Ordering::SeqCst);
+        self.flow.cycle.store(cycle, Ordering::SeqCst);
+        self.flow.ack.store(0, Ordering::SeqCst);
     }
 
     pub fn is_latest(&self, gen: u64) -> bool {
@@ -428,6 +493,7 @@ impl Drop for Decoder {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker(
     hwnd: HWND,
     tx: Sender<Event>,
@@ -436,7 +502,13 @@ fn worker(
     job_tx: Sender<Job>,
     policy: Arc<RwLock<CachePolicy>>,
     busy: Arc<AtomicU64>,
+    background: bool,
+    activity: Arc<AtomicU64>,
+    flow: Arc<AnimFlow>,
 ) {
+    if background {
+        crate::threading::background_current(true, true);
+    }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -455,6 +527,13 @@ fn worker(
         };
 
     while let Ok(job) = rx.recv() {
+        if let Job::Trim = job {
+            if let Some(s) = session.as_mut() {
+                s.full = None;
+                s.base = None;
+            }
+            continue;
+        }
         if let Job::CacheDone { gen } = job {
             if let Some(s) = session.as_mut() {
                 if s.full.as_ref().map(|f| f.gen) == Some(gen) {
@@ -484,7 +563,7 @@ fn worker(
                 max_side,
                 page,
             } => (path, gen, max_side, false, page, Some(crop)),
-            Job::CacheDone { .. } | Job::Quit => break,
+            Job::CacheDone { .. } | Job::Trim | Job::Quit => break,
         };
 
         if latest.load(Ordering::SeqCst) != gen {
@@ -514,11 +593,25 @@ fn worker(
             && page == 0
             && session.as_ref().and_then(|s| s.full.as_ref()).is_none()
             && crate::tilecache::lookup(&path, files::exif_orientation(&path)).is_none();
+        if !refine && crop.is_none() && page == 0 {
+            if let Some((mut frame, source)) = start_anim_stream(&factory, &path, max_side, gen) {
+                if latest.load(Ordering::SeqCst) == gen {
+                    frame.crop = None;
+                    let meta = frame.anim_meta.clone().expect("anim meta");
+                    let _ = tx.send(Event::Frame(frame));
+                    post_frame_ready(hwnd);
+                    run_anim_stream(hwnd, &tx, &latest, &flow, gen, source, &meta);
+                }
+                busy.store(0, Ordering::SeqCst);
+                continue;
+            }
+        }
         let t_job = std::time::Instant::now();
         match decode_one(
             &factory,
             &mut session,
             &latest,
+            &activity,
             &job_tx,
             &policy_now,
             DecodeRequest {
@@ -542,7 +635,7 @@ fn worker(
                         if let Some(s) = session.as_mut() {
                             if s.cacheable && s.base.is_none() {
                                 s.base = Some(BaseFrame {
-                                    data: Arc::new(frame.pixels.clone()),
+                                    data: frame.pixels.clone(),
                                     w: frame.width,
                                     h: frame.height,
                                 });
@@ -734,6 +827,7 @@ struct Session {
     opened: Opened,
     full: Option<FullPixels>,
     base: Option<BaseFrame>,
+    icc: Option<Option<Vec<u8>>>,
 }
 
 struct BaseFrame {
@@ -782,6 +876,7 @@ fn ensure_session(
             opened,
             full: None,
             base: None,
+            icc: None,
         });
     }
     let s = session.as_ref().expect("session");
@@ -1054,11 +1149,12 @@ fn decode_preview(
                                         full_side: sw.max(sh),
                                         has_alpha,
                                         anim: None,
+                                        anim_meta: None,
                                         page: 0,
                                         pages: count,
                                         rotate,
                                         crop: None,
-                                        pixels: buf,
+                                        pixels: Arc::new(buf),
                                     });
                                 }
                             }
@@ -1092,7 +1188,7 @@ unsafe fn thumb_to_pixels(
         )
         .ok()?;
     let stride = tw * 4;
-    let mut buf = vec![0u8; (stride * th) as usize];
+    let mut buf = crate::bufpool::acquire((stride * th) as usize);
     converter
         .CopyPixels(std::ptr::null(), stride, &mut buf)
         .ok()?;
@@ -1137,11 +1233,12 @@ fn shell_preview_frame(
         full_side: dw.max(dh),
         has_alpha,
         anim: None,
+        anim_meta: None,
         page: 0,
         pages,
         rotate: crate::rotate::Support::Unknown,
         crop: None,
-        pixels: buf,
+        pixels: Arc::new(buf),
     })
 }
 
@@ -1161,7 +1258,7 @@ fn alpha_capable(path: &std::path::Path) -> bool {
 }
 
 fn has_alpha_px(buf: &[u8]) -> bool {
-    buf.as_chunks::<4>().0.iter().any(|p| p[3] != 255)
+    crate::simd::has_non_opaque_px(buf)
 }
 
 /// 显示方向裁剪矩形 -> 文件原始方向裁剪矩形。所有 EXIF 方向都是轴对齐变换，
@@ -1258,11 +1355,12 @@ fn frame_from_pixels(
         full_side: sw.max(sh),
         has_alpha: alpha_capable(path) && has_alpha_px(&buf),
         anim: None,
+        anim_meta: None,
         page,
         pages,
         rotate,
         crop: None,
-        pixels: buf,
+        pixels: Arc::new(buf),
     }
 }
 
@@ -1285,6 +1383,11 @@ fn is_tiff(path: &std::path::Path) -> bool {
 }
 
 fn jpeg_is_progressive(path: &std::path::Path) -> bool {
+    static CACHE: std::sync::OnceLock<crate::probe::Cache<bool>> = std::sync::OnceLock::new();
+    crate::probe::cached(&CACHE, path, || jpeg_is_progressive_uncached(path))
+}
+
+fn jpeg_is_progressive_uncached(path: &std::path::Path) -> bool {
     use std::io::Read;
     let mut head = vec![0u8; 2 * 1024 * 1024];
     let Ok(mut f) = std::fs::File::open(path) else { return false };
@@ -1333,6 +1436,7 @@ fn decode_one(
     factory: &IWICImagingFactory,
     session: &mut Option<Session>,
     latest: &Arc<AtomicU64>,
+    activity: &Arc<AtomicU64>,
     job_tx: &Sender<Job>,
     cache_policy: &CachePolicy,
     req: DecodeRequest,
@@ -1402,11 +1506,12 @@ fn decode_one(
             full_side: img.disp_w.max(img.disp_h),
             has_alpha: true,
             anim: None,
+            anim_meta: None,
             page: 0,
             pages: 1,
             rotate: crate::rotate::Support::UnsupportedFormat,
             crop: None,
-            pixels: img.pixels,
+            pixels: Arc::new(img.pixels),
         });
     }
 
@@ -1414,7 +1519,7 @@ fn decode_one(
     if !refine && matches!(ext.as_str(), "png" | "apng") && crate::apng::is_apng(path) {
         match crate::apng::decode(path, max_side) {
             Ok(a) => {
-                let pixels = a.frames[0].clone();
+                let pixels = Arc::new(a.frames[0].clone());
                 crate::log::line(&format!(
                     "apng frames={} loops={} {}x{} -> {}x{}",
                     a.frames.len(),
@@ -1435,6 +1540,7 @@ fn decode_one(
                     full_side: a.disp_w.max(a.disp_h),
                     has_alpha: a.has_alpha,
                     anim: Some(a),
+                    anim_meta: None,
                     page: 0,
                     pages: 1,
                     rotate: crate::rotate::Support::UnsupportedFormat,
@@ -1450,7 +1556,7 @@ fn decode_one(
     if !refine && ext == "gif" {
         match crate::gif::decode(path, max_side) {
             Ok(a) => {
-                let pixels = a.frames[0].clone();
+                let pixels = Arc::new(a.frames[0].clone());
                 crate::log::line(&format!(
                     "gif frames={} loops={} {}x{} -> {}x{}",
                     a.frames.len(),
@@ -1471,6 +1577,7 @@ fn decode_one(
                     full_side: a.disp_w.max(a.disp_h),
                     has_alpha: a.has_alpha,
                     anim: Some(a),
+                    anim_meta: None,
                     page: 0,
                     pages: 1,
                     rotate: crate::rotate::Support::UnsupportedFormat,
@@ -1595,10 +1702,19 @@ fn decode_one(
             .unwrap_or(false);
         // ICC 只对 CMYK 有意义；非 JPEG 不要整文件扫描，TIFF 直接读 ICC tag。
         let icc = if is_cmyk {
-            if is_jpeg {
-                extract_icc(path)
+            let cached = session.as_ref().and_then(|s| s.icc.clone());
+            if let Some(v) = cached {
+                v
             } else {
-                crate::raw::tiff_icc(path)
+                let v = if is_jpeg {
+                    extract_icc(path)
+                } else {
+                    crate::raw::tiff_icc(path)
+                };
+                if let Some(s) = session.as_mut() {
+                    s.icc = Some(v.clone());
+                }
+                v
             }
         } else {
             None
@@ -1674,7 +1790,7 @@ fn decode_one(
                     GUID_WICPixelFormat32bppPBGRA
                 };
                 let stride = sw * 4;
-                let mut full = vec![0u8; (stride * sh) as usize];
+                let mut full = crate::bufpool::acquire((stride * sh) as usize);
                 let t_full = std::time::Instant::now();
                 let mut full_ok = false;
                 if let Ok(t) =
@@ -1739,8 +1855,10 @@ fn decode_one(
                             let path_build = path.to_path_buf();
                             let icc_build = icc.clone();
                             let latest_build = latest.clone();
+                            let activity_build = activity.clone();
                             let job_tx_build = job_tx.clone();
                             let full_build = full.clone();
+                            let hot = source_crop(c, sw, sh, orientation);
                             let base_build = session
                                 .as_ref()
                                 .and_then(|s| s.base.as_ref())
@@ -1748,12 +1866,8 @@ fn decode_one(
                             std::thread::Builder::new()
                                 .name("tile-cache-build".into())
                                 .spawn(move || {
+                                    crate::threading::background_current(true, true);
                                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                                    // 切块是纯后台工作：低于普通优先级，别和用户交互抢 CPU。
-                                    let _ = windows::Win32::System::Threading::SetThreadPriority(
-                                        windows::Win32::System::Threading::GetCurrentThread(),
-                                        windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-                                    );
                                     let factory = CoCreateInstance(
                                         &CLSID_WICImagingFactory,
                                         None,
@@ -1763,6 +1877,25 @@ fn decode_one(
                                         let _ = job_tx_build.send(Job::CacheDone { gen });
                                         return;
                                     };
+                                    // 等用户停留稳定（~650ms 无新解码/交互请求）再开始后台切全图，
+                                    // 并优先构建当前视口热区；切图/旋转/文件变化 latest 改变立即中止。
+                                    let mut last_act = activity_build.load(Ordering::Relaxed);
+                                    let mut stable_since = std::time::Instant::now();
+                                    loop {
+                                        std::thread::sleep(std::time::Duration::from_millis(50));
+                                        if latest_build.load(Ordering::SeqCst) != gen {
+                                            let _ = job_tx_build.send(Job::CacheDone { gen });
+                                            return;
+                                        }
+                                        let a = activity_build.load(Ordering::Relaxed);
+                                        if a != last_act {
+                                            last_act = a;
+                                            stable_since = std::time::Instant::now();
+                                        }
+                                        if stable_since.elapsed() >= std::time::Duration::from_millis(650) {
+                                            break;
+                                        }
+                                    }
                                     let t = std::time::Instant::now();
                                     let cmyk_build = if is_cmyk {
                                         CmykConverter::new(icc_build.as_deref())
@@ -1783,6 +1916,7 @@ fn decode_one(
                                             base: base_build
                                                 .as_ref()
                                                 .map(|(a, bw, bh)| (a.as_slice(), *bw, *bh)),
+                                            hot: Some(hot),
                                         },
                                         &latest_build,
                                         |x, y, cw, ch| {
@@ -1840,7 +1974,7 @@ fn decode_one(
                     anim.frames.len(),
                     anim.loops
                 ));
-                let first_pixels = anim.frames[0].clone();
+                let first_pixels = Arc::new(anim.frames[0].clone());
                 return Ok(Frame {
                     gen,
                     refine: false,
@@ -1852,6 +1986,7 @@ fn decode_one(
                     full_side: anim.disp_w.max(anim.disp_h),
                     has_alpha: anim.has_alpha,
                     anim: Some(anim),
+                    anim_meta: None,
                     page: 0,
                     pages: 1,
                     rotate,
@@ -1893,7 +2028,7 @@ fn decode_one(
                         .map(|r| r as *const WICRect)
                         .unwrap_or(std::ptr::null());
                     let stride = w * 4;
-                    let mut buf = vec![0u8; (stride * h) as usize];
+                    let mut buf = crate::bufpool::acquire((stride * h) as usize);
                     let fmt = GUID_WICPixelFormat32bppPBGRA;
                     if t.CopyPixels(
                         prc,
@@ -1969,7 +2104,7 @@ fn decode_one(
                         .map(|r| r as *const WICRect)
                         .unwrap_or(std::ptr::null());
                     let stride = w * 4;
-                    let mut raw = vec![0u8; (stride * h) as usize];
+                    let mut raw = crate::bufpool::acquire((stride * h) as usize);
                     if t.CopyPixels(
                         prc,
                         w,
@@ -2049,7 +2184,7 @@ fn decode_one(
                                 .unwrap_or(false)
                             {
                                 let stride = c.w * 4;
-                                let mut raw = vec![0u8; (stride * c.h) as usize];
+                                let mut raw = crate::bufpool::acquire((stride * c.h) as usize);
                                 if source
                                     .CopyPixels(std::ptr::null(), stride, &mut raw)
                                     .is_ok()
@@ -2124,7 +2259,7 @@ fn decode_one(
         };
 
         let stride = tw * 4;
-        let mut buf = vec![0u8; (stride * th) as usize];
+        let mut buf = crate::bufpool::acquire((stride * th) as usize);
 
         if is_cmyk {
             // WIC 的 scaler 对 CMYK 的输出格式不一定是 CMYK：
@@ -2248,11 +2383,13 @@ pub fn decode_for_print(
                 .map_err(|e| format!("{}: {e}", t("WIC 初始化失败", "WIC init failed")))?;
         let mut session = None;
         let latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (job_tx, _job_rx) = channel();
         decode_one(
             &factory,
             &mut session,
             &latest,
+            &activity,
             &job_tx,
             &CachePolicy::disabled(),
             DecodeRequest {
@@ -2268,26 +2405,38 @@ pub fn decode_for_print(
 }
 
 fn webp_anim_info(path: &std::path::Path) -> Option<(Vec<u32>, u16)> {
-    let data = std::fs::read(path).ok()?;
-    if data.len() < 20 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let mut head = [0u8; 12];
+    f.read_exact(&mut head).ok()?;
+    if &head[0..4] != b"RIFF" || &head[8..12] != b"WEBP" {
         return None;
     }
-    let mut pos = 12usize;
+    let mut pos = 12u64;
     let mut delays = Vec::new();
     let mut loops = 0u16;
-    while pos + 8 <= data.len() {
-        let typ = &data[pos..pos + 4];
-        let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
-        let body = pos + 8;
-        if body + len > data.len() {
+    while pos + 8 <= file_len {
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        let mut ch = [0u8; 8];
+        if f.read_exact(&mut ch).is_err() {
             break;
         }
-        match typ {
+        let len = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]) as u64;
+        let body = pos + 8;
+        if body + len > file_len {
+            break;
+        }
+        match &ch[0..4] {
             b"ANIM" if len >= 6 => {
-                loops = u16::from_le_bytes([data[body + 4], data[body + 5]]);
+                let mut b = [0u8; 6];
+                f.read_exact(&mut b).ok()?;
+                loops = u16::from_le_bytes([b[4], b[5]]);
             }
             b"ANMF" if len >= 16 => {
-                let d = &data[body + 12..body + 15];
+                let mut b = [0u8; 15];
+                f.read_exact(&mut b).ok()?;
+                let d = &b[12..15];
                 let ms = d[0] as u32 | ((d[1] as u32) << 8) | ((d[2] as u32) << 16);
                 delays.push(ms.max(20));
             }
@@ -2361,11 +2510,11 @@ fn decode_webp_anim(
             )
             .ok()?;
         let stride = tw * 4;
-        let mut buf = vec![0u8; (stride * th) as usize];
+        let mut buf = crate::bufpool::acquire((stride * th) as usize);
         converter
             .CopyPixels(std::ptr::null(), stride, &mut buf)
             .ok()?;
-        has_alpha |= buf.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
+        has_alpha |= crate::simd::has_non_opaque_px(&buf);
         frames.push(buf);
     }
     Some(crate::gif::Anim {
@@ -2378,6 +2527,526 @@ fn decode_webp_anim(
         disp_h: sh,
         has_alpha,
     })
+    }
+}
+
+struct WebpStream {
+    opened: Opened,
+    factory: IWICImagingFactory,
+    pages: u32,
+    next: u32,
+    sw: u32,
+    sh: u32,
+    tw: u32,
+    th: u32,
+    delays: Vec<u32>,
+    loops: u16,
+}
+
+impl WebpStream {
+    fn new(
+        factory: IWICImagingFactory,
+        opened: Opened,
+        pages: u32,
+        max_side: u32,
+        delays: Vec<u32>,
+        loops: u16,
+    ) -> Option<Self> {
+        if pages == 0 || pages > 4096 || delays.len() != pages as usize {
+            return None;
+        }
+        unsafe {
+            let frame0 = opened.decoder.GetFrame(0).ok()?;
+            let mut sw = 0u32;
+            let mut sh = 0u32;
+            frame0.GetSize(&mut sw, &mut sh).ok()?;
+            if sw == 0 || sh == 0 {
+                return None;
+            }
+            let scale = (max_side.max(64) as f64 / sw.max(sh) as f64).min(1.0);
+            let tw = ((sw as f64 * scale).round() as u32).max(1);
+            let th = ((sh as f64 * scale).round() as u32).max(1);
+            Some(Self {
+                opened,
+                factory,
+                pages,
+                next: 0,
+                sw,
+                sh,
+                tw,
+                th,
+                delays,
+                loops,
+            })
+        }
+    }
+
+    fn meta(&self) -> crate::gif::AnimMeta {
+        crate::gif::AnimMeta {
+            delays: self.delays.clone(),
+            loops: self.loops,
+            width: self.tw,
+            height: self.th,
+            disp_w: self.sw,
+            disp_h: self.sh,
+            has_alpha: false,
+            total: self.pages,
+        }
+    }
+
+    fn next_frame(&mut self) -> Result<Option<crate::gif::AnimFrame>, String> {
+        if self.next >= self.pages {
+            return Ok(None);
+        }
+        let i = self.next;
+        unsafe {
+            let frame = self
+                .opened
+                .decoder
+                .GetFrame(i)
+                .map_err(|e| format!("webp frame: {e}"))?;
+            let source: IWICBitmapSource = frame.cast().map_err(|e| e.to_string())?;
+            let source: IWICBitmapSource = if self.tw == self.sw && self.th == self.sh {
+                source
+            } else {
+                let scaler = self.factory.CreateBitmapScaler().map_err(|e| e.to_string())?;
+                scaler
+                    .Initialize(
+                        &source,
+                        self.tw,
+                        self.th,
+                        WICBitmapInterpolationModeHighQualityCubic,
+                    )
+                    .map_err(|e| e.to_string())?;
+                scaler.cast().map_err(|e| e.to_string())?
+            };
+            let converter = self
+                .factory
+                .CreateFormatConverter()
+                .map_err(|e| e.to_string())?;
+            converter
+                .Initialize(
+                    &source,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    Default::default(),
+                )
+                .map_err(|e| e.to_string())?;
+            let stride = self.tw * 4;
+            let mut buf = crate::bufpool::acquire((stride * self.th) as usize);
+            converter
+                .CopyPixels(std::ptr::null(), stride, &mut buf)
+                .map_err(|e| e.to_string())?;
+            let has_alpha = crate::simd::has_non_opaque_px(&buf);
+            let delay = self.delays[i as usize];
+            self.next += 1;
+            Ok(Some(crate::gif::AnimFrame {
+                pixels: buf,
+                width: self.tw,
+                height: self.th,
+                delay,
+                has_alpha,
+            }))
+        }
+    }
+
+    fn reset(&mut self) -> Result<(), String> {
+        self.next = 0;
+        Ok(())
+    }
+}
+
+enum AnimSource {
+    Gif(crate::gif::GifDecoder),
+    Apng(crate::apng::ApngDecoder),
+    Webp(WebpStream),
+}
+
+impl AnimSource {
+    fn next_frame(&mut self) -> Result<Option<crate::gif::AnimFrame>, String> {
+        match self {
+            AnimSource::Gif(d) => d.next_frame(),
+            AnimSource::Apng(d) => d.next_frame(),
+            AnimSource::Webp(d) => d.next_frame(),
+        }
+    }
+    fn reset(&mut self) -> Result<(), String> {
+        match self {
+            AnimSource::Gif(d) => d.reset(),
+            AnimSource::Apng(d) => d.reset(),
+            AnimSource::Webp(d) => d.reset(),
+        }
+    }
+}
+
+fn start_anim_stream(
+    factory: &IWICImagingFactory,
+    path: &std::path::Path,
+    max_side: u32,
+    gen: u64,
+) -> Option<(Frame, AnimSource)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let (meta, mut source, first, rotate) = if ext == "gif" {
+        let mut d = crate::gif::GifDecoder::open(path, max_side).ok()?;
+        let meta = d.meta();
+        let first = d.next_frame().ok()??;
+        (
+            meta,
+            AnimSource::Gif(d),
+            first,
+            crate::rotate::Support::UnsupportedFormat,
+        )
+    } else if matches!(ext.as_str(), "png" | "apng") && crate::apng::is_apng(path) {
+        let mut d = crate::apng::ApngDecoder::open(path, max_side).ok()?;
+        let meta = d.meta();
+        let first = d.next_frame().ok()??;
+        (
+            meta,
+            AnimSource::Apng(d),
+            first,
+            crate::rotate::Support::UnsupportedFormat,
+        )
+    } else if ext == "webp" {
+        let opened = open_decoder(factory, path).ok()?;
+        let pages = unsafe { opened.decoder.GetFrameCount().ok()? };
+        if pages <= 1 {
+            return None;
+        }
+        let (delays, loops) = webp_anim_info(path)?;
+        let mut d = WebpStream::new(factory.clone(), opened, pages, max_side, delays, loops)?;
+        let mut meta = d.meta();
+        let first = d.next_frame().ok()??;
+        meta.has_alpha = first.has_alpha;
+        (meta, AnimSource::Webp(d), first, crate::rotate::probe(path))
+    } else {
+        return None;
+    };
+    let has_alpha = meta.has_alpha || first.has_alpha;
+    let frame = Frame {
+        gen,
+        refine: false,
+        preview: false,
+        width: first.width,
+        height: first.height,
+        disp_w: meta.disp_w,
+        disp_h: meta.disp_h,
+        full_side: meta.disp_w.max(meta.disp_h),
+        has_alpha,
+        anim: None,
+        anim_meta: Some(meta),
+        page: 0,
+        pages: 1,
+        rotate,
+        crop: None,
+        pixels: Arc::new(first.pixels),
+    };
+    let _ = &mut source;
+    Some((frame, source))
+}
+
+fn post_frame_ready(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_FRAME_READY,
+            Default::default(),
+            Default::default(),
+        );
+    }
+}
+
+fn run_anim_stream(
+    hwnd: HWND,
+    tx: &Sender<Event>,
+    latest: &Arc<AtomicU64>,
+    flow: &Arc<AnimFlow>,
+    gen: u64,
+    mut source: AnimSource,
+    meta: &crate::gif::AnimMeta,
+) {
+    use std::sync::atomic::Ordering;
+    let total = meta.total as usize;
+    if total == 0 {
+        return;
+    }
+    let frame_bytes = meta.width as u64 * meta.height as u64 * 4;
+    let ring = total > 512 || frame_bytes.saturating_mul(total as u64) > 256 * 1024 * 1024;
+    // 等 UI 收到首帧并写回 ack/gen，建立流控基准。
+    loop {
+        if latest.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        if flow.gen.load(Ordering::SeqCst) == gen {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let mut cycle = flow.cycle.load(Ordering::SeqCst);
+    let mut next_idx: usize = 1; // 首帧已随 Frame 发送
+    loop {
+        if latest.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        let fc = flow.cycle.load(Ordering::SeqCst);
+        if fc != cycle {
+            if source.reset().is_err() {
+                return;
+            }
+            cycle = fc;
+            match source.next_frame() {
+                Ok(Some(f)) => {
+                    let _ = tx.send(Event::AnimFrame {
+                        gen,
+                        cycle,
+                        index: 0,
+                        width: f.width,
+                        height: f.height,
+                        delay: f.delay,
+                        has_alpha: f.has_alpha,
+                        pixels: f.pixels,
+                    });
+                    post_frame_ready(hwnd);
+                }
+                _ => return,
+            }
+            next_idx = 1;
+            continue;
+        }
+        if next_idx >= total {
+            if ring {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                continue;
+            }
+            return;
+        }
+        let ack = flow.ack.load(Ordering::SeqCst);
+        if flow.gen.load(Ordering::SeqCst) == gen && next_idx as u64 > ack + 4 {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            continue;
+        }
+        match source.next_frame() {
+            Ok(Some(f)) => {
+                let delay = f.delay;
+                let idx = next_idx as u32;
+                let _ = tx.send(Event::AnimFrame {
+                    gen,
+                    cycle,
+                    index: idx,
+                    width: f.width,
+                    height: f.height,
+                    delay,
+                    has_alpha: f.has_alpha,
+                    pixels: f.pixels,
+                });
+                next_idx += 1;
+                post_frame_ready(hwnd);
+            }
+            Ok(None) => return,
+            Err(e) => {
+                crate::log::line(&format!("anim stream error gen={gen}: {e}"));
+                return;
+            }
+        }
+    }
+}
+
+/// 为超大/耗时图片启动独立的一次性磁盘 tile 缓存构建器：单线程全图解码一次，
+/// 后台切块写盘；在线 tile worker 期间不并发重复全解。完成后发 WM_FRAME_READY。
+pub fn spawn_cache_builder(hwnd: HWND, path: PathBuf) {
+    let Some(token) = crate::tilecache::begin_build(&path) else {
+        return;
+    };
+    let token_thread = token.clone();
+    let hwnd_raw = hwnd.0 as isize;
+    let path_thread = path.clone();
+    let res = std::thread::Builder::new()
+        .name("tile-cache-full".into())
+        .spawn(move || {
+            crate::threading::background_current(true, true);
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let ok = build_tile_cache_blocking(&path_thread, &token_thread);
+            let canceled = token_thread.load(Ordering::SeqCst) != 0;
+            crate::tilecache::finish_build(&path_thread, ok, canceled);
+            if ok {
+                crate::tilecache::cleanup();
+            }
+            let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+            post_frame_ready(hwnd);
+        });
+    if res.is_err() {
+        crate::tilecache::finish_build(&path, false, false);
+    }
+}
+
+fn build_tile_cache_blocking(path: &std::path::Path, token: &Arc<AtomicU64>) -> bool {
+    use std::sync::atomic::Ordering;
+    let orientation = crate::files::exif_orientation(path);
+    if crate::tilecache::lookup(path, orientation).is_some() {
+        return true;
+    }
+    let factory: IWICImagingFactory =
+        match unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) } {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+    let Ok(opened) = open_decoder(&factory, path) else {
+        return false;
+    };
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_jpeg = matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif");
+    let is_tiff = matches!(ext.as_str(), "tif" | "tiff");
+    let is_png = ext == "png";
+    unsafe {
+        let frame = match opened.decoder.GetFrame(0) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        let mut sw = 0u32;
+        let mut sh = 0u32;
+        if frame.GetSize(&mut sw, &mut sh).is_err() || sw == 0 || sh == 0 {
+            return false;
+        }
+        let is_cmyk = frame
+            .GetPixelFormat()
+            .map(|g| g == GUID_WICPixelFormat32bppCMYK)
+            .unwrap_or(false);
+        let full_bytes = sw as u64 * sh as u64 * 4;
+        // 超大图全解一次性占用可能 1GB+；可用物理内存不足则放弃，避免整机换页。
+        let free = available_physical();
+        if free != u64::MAX && free < full_bytes.saturating_add(1_000_000_000) {
+            crate::log::line(&format!(
+                "tile cache build skipped: low memory need={}MB free={}MB",
+                full_bytes / 1048576,
+                free / 1048576
+            ));
+            return false;
+        }
+        let icc = if is_cmyk {
+            if is_jpeg {
+                extract_icc(path)
+            } else {
+                crate::raw::tiff_icc(path)
+            }
+        } else {
+            None
+        };
+        let fmt = if is_cmyk {
+            GUID_WICPixelFormat32bppCMYK
+        } else {
+            GUID_WICPixelFormat32bppPBGRA
+        };
+        let stride = sw * 4;
+        let mut full = vec![0u8; (stride as usize) * (sh as usize)];
+        let mut full_ok = false;
+        // CMYK 帧原生就是 32bppCMYK：全尺寸直接 CopyPixels，避免 transform 额外中间缓冲。
+        if is_cmyk {
+            if let Ok(src) = frame.cast::<IWICBitmapSource>() {
+                full_ok = src.CopyPixels(std::ptr::null(), stride, &mut full).is_ok();
+            }
+        }
+        if !full_ok {
+            if let Ok(t) =
+                frame.cast::<windows::Win32::Graphics::Imaging::IWICBitmapSourceTransform>()
+            {
+                full_ok = t
+                    .CopyPixels(
+                        std::ptr::null(),
+                        sw,
+                        sh,
+                        &fmt,
+                        windows::Win32::Graphics::Imaging::WICBitmapTransformRotate0,
+                        stride,
+                        &mut full,
+                    )
+                    .is_ok();
+            }
+        }
+        if !full_ok && !is_cmyk {
+            if let Ok(src) = frame.cast::<IWICBitmapSource>() {
+                full_ok = src.CopyPixels(std::ptr::null(), stride, &mut full).is_ok();
+            }
+        }
+        if !full_ok {
+            crate::log::line("tile cache builder full decode failed");
+            return false;
+        }
+        if token.load(Ordering::SeqCst) != 0 {
+            crate::log::line("tile cache builder canceled after full decode");
+            return false;
+        }
+        let alpha = !is_cmyk && ((is_tiff || is_png) && has_alpha_px(&full));
+        let full = Arc::new(full);
+        // 两个切块线程各用一个 lcms 转换器（池化复用），大 CMYK 转换可并行。
+        let cmyk_pool: Option<std::sync::Mutex<Vec<CmykConverter>>> = if is_cmyk {
+            Some(std::sync::Mutex::new(Vec::new()))
+        } else {
+            None
+        };
+        let icc_ref = icc.as_deref();
+        let t0 = std::time::Instant::now();
+        crate::log::line(&format!(
+            "tile cache builder start {}x{} cmyk={} full={}MB",
+            sw,
+            sh,
+            is_cmyk,
+            full_bytes / 1048576
+        ));
+        let ok = crate::tilecache::build(
+            &factory,
+            &crate::tilecache::BuildSpec {
+                path,
+                orientation,
+                w: sw,
+                h: sh,
+                gen: 0,
+                alpha,
+                base: None,
+                hot: None,
+            },
+            token,
+            |x, y, cw, ch| {
+                let region = crop_region(&full, sw, x, y, cw, ch);
+                if let Some(pool) = cmyk_pool.as_ref() {
+                    let conv = {
+                        let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
+                        g.pop()
+                    };
+                    let conv = match conv {
+                        Some(c) => c,
+                        None => match CmykConverter::new(icc_ref) {
+                            Ok(c) => c,
+                            Err(_) => return None,
+                        },
+                    };
+                    let out = conv.convert(&region);
+                    pool.lock().unwrap_or_else(|e| e.into_inner()).push(conv);
+                    Some(out)
+                } else {
+                    Some(region)
+                }
+            },
+        );
+        crate::log::line(&format!(
+            "tile cache builder done ok={} in {:?}",
+            ok,
+            t0.elapsed()
+        ));
+        if let Ok(v) = Arc::try_unwrap(full) {
+            crate::bufpool::release(v);
+        }
+        ok
     }
 }
 
@@ -2421,7 +3090,7 @@ fn scale_bgra(
                 WICBitmapInterpolationModeHighQualityCubic,
             )
             .map_err(|e| e.to_string())?;
-        let mut out = vec![0u8; (tw * th * 4) as usize];
+        let mut out = crate::bufpool::acquire((tw * th * 4) as usize);
         scaler
             .CopyPixels(std::ptr::null(), tw * 4, &mut out)
             .map_err(|e| e.to_string())?;
@@ -2459,26 +3128,100 @@ impl CmykConverter {
         Ok(Self { tr, _src: src, _dst: dst })
     }
 
-    fn convert(&self, raw: &[u8]) -> Vec<u8> {
-        let mut out = vec![0u8; raw.len()];
-        self.tr.transform_pixels(raw, &mut out);
+    fn convert_into(&self, raw: &[u8], out: &mut [u8]) {
+        self.tr.transform_pixels(raw, out);
         for px in out.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
+    }
+
+    fn convert(&self, raw: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; raw.len()];
+        self.convert_into(raw, &mut out);
         out
     }
 }
 
 /// CMYK -> sRGB。用 lcms2，和 ImageMagick 同一个引擎。
+fn icc_hash(embedded: Option<&[u8]>) -> u64 {
+    let Some(b) = embedded else { return 0 };
+    let mut h = 0xcbf29ce484222325u64;
+    for x in b.iter().take(4096) {
+        h ^= *x as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= b.len() as u64;
+    h
+}
+
+thread_local! {
+    static CMYK_CACHE: std::cell::RefCell<Option<(u64, CmykConverter)>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn cmyk_to_bgra(
     embedded: Option<&[u8]>,
     raw: &[u8],
-    _w: u32,
-    _h: u32,
+    w: u32,
+    h: u32,
 ) -> Result<Vec<u8>, String> {
     let t0 = std::time::Instant::now();
-    let converter = CmykConverter::new(embedded)?;
-    let out = converter.convert(raw);
+    // 大 CMYK 图按行分条并行转换；每个线程独立 lcms 转换器，互不共享状态。
+    let pixels = raw.len() / 4;
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(4);
+    if cores >= 2 && pixels >= 1_500_000 && w > 0 && h >= 64 {
+        let threads = cores.min((h as usize) / 32).max(2);
+        let row_bytes = w as usize * 4;
+        let total_rows = raw.len() / row_bytes.max(1);
+        if total_rows >= threads {
+            let rows_per = total_rows.div_ceil(threads);
+            let mut out = crate::bufpool::acquire(raw.len());
+            let fail: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+            std::thread::scope(|scope| {
+                for (rc, oc) in raw
+                    .chunks(rows_per * row_bytes)
+                    .zip(out.chunks_mut(rows_per * row_bytes))
+                {
+                    let fail = &fail;
+                    scope.spawn(move || {
+                        match CmykConverter::new(embedded) {
+                            Ok(conv) => conv.convert_into(rc, oc),
+                            Err(e) => {
+                                let mut g = fail.lock().unwrap_or_else(|x| x.into_inner());
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = fail.into_inner().unwrap_or_else(|x| x.into_inner()) {
+                return Err(e);
+            }
+            if std::env::var_os("MICASA_LCMS_LOG").is_some() {
+                crate::log::line(&format!(
+                    "lcms parallel {} threads profile+transform={:?}",
+                    threads,
+                    t0.elapsed()
+                ));
+            }
+            return Ok(out);
+        }
+    }
+    let key = icc_hash(embedded);
+    let out = CMYK_CACHE.with(|cell| -> Result<Vec<u8>, String> {
+        let need_new = cell.borrow().as_ref().map(|(k, _)| *k != key).unwrap_or(true);
+        if need_new {
+            let conv = CmykConverter::new(embedded)?;
+            *cell.borrow_mut() = Some((key, conv));
+        }
+        let borrow = cell.borrow();
+        let (_, conv) = borrow.as_ref().expect("cmyk converter");
+        Ok(conv.convert(raw))
+    })?;
     if std::env::var_os("MICASA_LCMS_LOG").is_some() {
         crate::log::line(&format!("lcms profile+transform={:?}", t0.elapsed()));
     }
@@ -2486,6 +3229,11 @@ pub(crate) fn cmyk_to_bgra(
 }
 
 fn system_cmyk_profile() -> Option<std::path::PathBuf> {
+    static CACHE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(system_cmyk_profile_uncached).clone()
+}
+
+fn system_cmyk_profile_uncached() -> Option<std::path::PathBuf> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let dir = std::path::Path::new(&root)
         .join("System32")
@@ -2540,7 +3288,7 @@ pub(crate) fn apply_orientation(
     }
 
     let (dw, dh) = if orientation >= 5 { (h, w) } else { (w, h) };
-    let mut dst = vec![0u8; src.len()];
+    let mut dst = crate::bufpool::acquire(src.len());
     let (sw, sh) = (w as usize, h as usize);
     let dwu = dw as usize;
 

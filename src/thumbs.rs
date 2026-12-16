@@ -1,9 +1,10 @@
 //! 底部导航栏的缩略图线程。和主解码分开，避免大图阻塞缩略图。
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -31,33 +32,45 @@ enum Job {
         path: PathBuf,
         target: u32,
     },
-    Quit,
+}
+
+struct ThumbQueue {
+    jobs: VecDeque<Job>,
+    quit: bool,
 }
 
 pub struct ThumbWorker {
-    tx: Sender<Job>,
+    queue: Arc<(Mutex<ThumbQueue>, Condvar)>,
     latest: Arc<AtomicU64>,
     pub events: Receiver<Thumb>,
 }
 
 impl ThumbWorker {
     pub fn spawn(hwnd: HWND) -> Self {
-        let (job_tx, job_rx) = channel::<Job>();
         let (evt_tx, evt_rx) = channel::<Thumb>();
         let latest = Arc::new(AtomicU64::new(0));
         let latest_for_worker = latest.clone();
         let hwnd_raw = hwnd.0 as isize;
+        let queue = Arc::new((
+            Mutex::new(ThumbQueue {
+                jobs: VecDeque::new(),
+                quit: false,
+            }),
+            Condvar::new(),
+        ));
+        let queue_for_worker = queue.clone();
 
         std::thread::Builder::new()
             .name("wic-thumbs".into())
             .spawn(move || {
+                crate::threading::background_current(true, true);
                 let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-                worker(hwnd, evt_tx, job_rx, latest_for_worker);
+                worker(hwnd, evt_tx, queue_for_worker, latest_for_worker);
             })
             .expect("spawn thumb thread");
 
         Self {
-            tx: job_tx,
+            queue,
             latest,
             events: evt_rx,
         }
@@ -65,20 +78,45 @@ impl ThumbWorker {
 
     pub fn set_gen(&self, gen: u64) {
         self.latest.store(gen, Ordering::SeqCst);
+        // 切图/换目录时清掉旧代缩略图任务，防止快速翻页积压。
+        let (lock, _) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.jobs.retain(|j| match j {
+            Job::Load { gen: g, .. } => *g == gen,
+        });
     }
 
     pub fn request(&self, gen: u64, path: PathBuf, target: u32) {
-        let _ = self.tx.send(Job::Load { gen, path, target });
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if q.jobs.iter().any(|j| matches!(j, Job::Load { path: p, .. } if p == &path)) {
+            return;
+        }
+        q.jobs.push_back(Job::Load { gen, path, target });
+        // 有界队列：丢弃最旧的待处理项。
+        const MAX_PENDING: usize = 128;
+        while q.jobs.len() > MAX_PENDING {
+            q.jobs.pop_front();
+        }
+        cv.notify_one();
     }
 }
 
 impl Drop for ThumbWorker {
     fn drop(&mut self) {
-        let _ = self.tx.send(Job::Quit);
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.quit = true;
+        cv.notify_one();
     }
 }
 
-fn worker(hwnd: HWND, tx: Sender<Thumb>, rx: Receiver<Job>, latest: Arc<AtomicU64>) {
+fn worker(
+    hwnd: HWND,
+    tx: Sender<Thumb>,
+    queue: Arc<(Mutex<ThumbQueue>, Condvar)>,
+    latest: Arc<AtomicU64>,
+) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -91,9 +129,21 @@ fn worker(hwnd: HWND, tx: Sender<Thumb>, rx: Receiver<Job>, latest: Arc<AtomicU6
             }
         };
 
-    while let Ok(job) = rx.recv() {
+    loop {
+        let job = {
+            let (lock, cv) = &*queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if q.quit {
+                    return;
+                }
+                if let Some(job) = q.jobs.pop_front() {
+                    break job;
+                }
+                q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
         match job {
-            Job::Quit => break,
             Job::Load { gen, path, target } => {
                 if latest.load(Ordering::SeqCst) != gen {
                     continue;
@@ -159,7 +209,7 @@ fn decode_thumb(
                                 .is_ok()
                             {
                                 let stride = tw * 4;
-                                let mut buf = vec![0u8; (stride * th) as usize];
+                                let mut buf = crate::bufpool::acquire((stride * th) as usize);
                                 if converter
                                     .CopyPixels(std::ptr::null(), stride, &mut buf)
                                     .is_ok()
@@ -238,7 +288,7 @@ fn decode_thumb(
                 let (mut w, mut h) = (tw, th);
                 if t.GetClosestSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
                     let stride = w * 4;
-                    let mut raw = vec![0u8; (stride * h) as usize];
+                    let mut raw = crate::bufpool::acquire((stride * h) as usize);
                     if t.CopyPixels(
                         std::ptr::null(),
                         w,
@@ -275,7 +325,7 @@ fn decode_thumb(
             let (mut w, mut h) = (tw, th);
             if t.GetClosestSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
                 let stride = w * 4;
-                let mut buf = vec![0u8; (stride * h) as usize];
+                let mut buf = crate::bufpool::acquire((stride * h) as usize);
                 if t.CopyPixels(
                     std::ptr::null(),
                     w,
@@ -311,7 +361,7 @@ fn decode_thumb(
                     )
                     .map_err(|e| format!("转换失败: {e}"))?;
                 let stride = tw * 4;
-                let mut buf = vec![0u8; (stride * th) as usize];
+                let mut buf = crate::bufpool::acquire((stride * th) as usize);
                 converter
                     .CopyPixels(std::ptr::null(), stride, &mut buf)
                     .map_err(|e| format!("读取像素失败: {e}"))?;

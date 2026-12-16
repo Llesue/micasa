@@ -368,49 +368,193 @@ fn downscale(src: &[u8], w: usize, h: usize, factor: usize) -> Raw {
 }
 
 fn box_blur(buf: &mut [u8], w: usize, h: usize, radius: i32) {
+    if radius <= 0 || w == 0 || h == 0 {
+        return;
+    }
+    let r = radius as usize;
     let mut tmp = buf.to_vec();
+    // 横向滑动窗口平均，O(w*h) 与半径无关。
     for y in 0..h {
+        let row = y * w * 4;
+        let mut sum = [0u32; 3];
+        let mut count = 0u32;
+        let add = |x: usize, sum: &mut [u32; 3], count: &mut u32| {
+            let i = row + x * 4;
+            sum[0] += buf[i] as u32;
+            sum[1] += buf[i + 1] as u32;
+            sum[2] += buf[i + 2] as u32;
+            *count += 1;
+        };
+        let rem = |x: usize, sum: &mut [u32; 3], count: &mut u32| {
+            let i = row + x * 4;
+            sum[0] -= buf[i] as u32;
+            sum[1] -= buf[i + 1] as u32;
+            sum[2] -= buf[i + 2] as u32;
+            *count -= 1;
+        };
+        for x in 0..w.min(r + 1) {
+            add(x, &mut sum, &mut count);
+        }
         for x in 0..w {
-            let mut acc = [0u32; 3];
-            let mut n = 0u32;
-            for d in -radius..=radius {
-                let xx = x as i32 + d;
-                if xx < 0 || xx >= w as i32 {
-                    continue;
-                }
-                let i = (y * w + xx as usize) * 4;
-                acc[0] += buf[i] as u32;
-                acc[1] += buf[i + 1] as u32;
-                acc[2] += buf[i + 2] as u32;
-                n += 1;
+            if x + r < w {
+                add(x + r, &mut sum, &mut count);
             }
-            let o = (y * w + x) * 4;
-            tmp[o] = (acc[0] / n) as u8;
-            tmp[o + 1] = (acc[1] / n) as u8;
-            tmp[o + 2] = (acc[2] / n) as u8;
+            if x > r {
+                rem(x - r - 1, &mut sum, &mut count);
+            }
+            let n = count.max(1);
+            let o = row + x * 4;
+            tmp[o] = (sum[0] / n) as u8;
+            tmp[o + 1] = (sum[1] / n) as u8;
+            tmp[o + 2] = (sum[2] / n) as u8;
             tmp[o + 3] = 255;
         }
     }
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = [0u32; 3];
-            let mut n = 0u32;
-            for d in -radius..=radius {
-                let yy = y as i32 + d;
-                if yy < 0 || yy >= h as i32 {
-                    continue;
-                }
-                let i = (yy as usize * w + x) * 4;
-                acc[0] += tmp[i] as u32;
-                acc[1] += tmp[i + 1] as u32;
-                acc[2] += tmp[i + 2] as u32;
-                n += 1;
+    // 纵向滑动窗口平均。
+    for x in 0..w {
+        let mut sum = [0u32; 3];
+        let mut count = 0u32;
+        for y in 0..h.min(r + 1) {
+            let i = (y * w + x) * 4;
+            sum[0] += tmp[i] as u32;
+            sum[1] += tmp[i + 1] as u32;
+            sum[2] += tmp[i + 2] as u32;
+            count += 1;
+        }
+        for y in 0..h {
+            if y + r < h {
+                let i = ((y + r) * w + x) * 4;
+                sum[0] += tmp[i] as u32;
+                sum[1] += tmp[i + 1] as u32;
+                sum[2] += tmp[i + 2] as u32;
+                count += 1;
             }
+            if y > r {
+                let i = ((y - r - 1) * w + x) * 4;
+                sum[0] -= tmp[i] as u32;
+                sum[1] -= tmp[i + 1] as u32;
+                sum[2] -= tmp[i + 2] as u32;
+                count -= 1;
+            }
+            let n = count.max(1);
             let o = (y * w + x) * 4;
-            buf[o] = (acc[0] / n) as u8;
-            buf[o + 1] = (acc[1] / n) as u8;
-            buf[o + 2] = (acc[2] / n) as u8;
+            buf[o] = (sum[0] / n) as u8;
+            buf[o + 1] = (sum[1] / n) as u8;
+            buf[o + 2] = (sum[2] / n) as u8;
             buf[o + 3] = 255;
         }
+    }
+}
+
+/// 毛玻璃底图刷新 worker：后台抓屏/合并旧底图/裁剪模糊，UI 线程只上传结果。
+/// 只保留最新请求，过期 generation 结果由 UI 丢弃。
+pub struct GlassWorker {
+    shared: std::sync::Arc<(
+        std::sync::Mutex<GlassState>,
+        std::sync::Condvar,
+    )>,
+    rx: std::sync::mpsc::Receiver<GlassResult>,
+}
+
+struct GlassRequest {
+    gen: u64,
+    exclude: RECT,
+    client: RECT,
+    blur: f32,
+}
+
+struct GlassState {
+    pending: Option<GlassRequest>,
+    quit: bool,
+    last_done_gen: u64,
+}
+
+pub struct GlassResult {
+    pub gen: u64,
+    pub snapshot: Option<Snapshot>,
+}
+
+impl GlassWorker {
+    pub fn spawn(hwnd_raw: isize, initial_desk: Option<Desk>) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<GlassResult>();
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(GlassState {
+                pending: None,
+                quit: false,
+                last_done_gen: 0,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let shared_w = shared.clone();
+        std::thread::Builder::new()
+            .name("glass-refresh".into())
+            .spawn(move || {
+                crate::threading::background_current(true, false);
+                let mut desk = initial_desk;
+                loop {
+                    let req = {
+                        let (lock, cv) = &*shared_w;
+                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if g.quit {
+                                return;
+                            }
+                            if let Some(r) = g.pending.take() {
+                                break r;
+                            }
+                            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    if req.gen <= {
+                        let (lock, _) = &*shared_w;
+                        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        g.last_done_gen
+                    } {
+                        continue;
+                    }
+                    if desk.is_none() {
+                        let hwnd = windows::Win32::Foundation::HWND(
+                            hwnd_raw as *mut core::ffi::c_void,
+                        );
+                        desk = crate::window::capture_desktop_excluding(hwnd);
+                    }
+                    let snap = if let Some(d) = desk.as_mut() {
+                        d.refresh(req.exclude);
+                        d.snapshot_for(req.client, req.blur)
+                    } else {
+                        None
+                    };
+                    {
+                        let (lock, _) = &*shared_w;
+                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        g.last_done_gen = req.gen;
+                    }
+                    let _ = tx.send(GlassResult {
+                        gen: req.gen,
+                        snapshot: snap,
+                    });
+                }
+            })
+            .ok();
+        Self { shared, rx }
+    }
+
+    pub fn request(&self, gen: u64, exclude: RECT, client: RECT, blur: f32) {
+        let (lock, cv) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // 只保留最新请求；Worker 正在处理的旧请求完成后会被 generation 丢弃。
+        if g.pending.as_ref().map(|p| p.gen < gen).unwrap_or(true) {
+            g.pending = Some(GlassRequest {
+                gen,
+                exclude,
+                client,
+                blur,
+            });
+        }
+        cv.notify_one();
+    }
+
+    pub fn try_recv(&self) -> Option<GlassResult> {
+        self.rx.try_recv().ok()
     }
 }

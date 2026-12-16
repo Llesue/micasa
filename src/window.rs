@@ -1051,6 +1051,17 @@ pub fn animations_enabled() -> bool {
     enabled.as_bool()
 }
 
+/// 进入毛玻璃时动态补抓桌面：短暂用 WDA_EXCLUDEFROMCAPTURE 排除自身，抓完恢复。
+pub fn capture_desktop_excluding(hwnd: HWND) -> Option<crate::backdrop::Desk> {
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let desk = crate::backdrop::Desk::capture_screen();
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        desk
+    }
+}
+
 pub fn close(hwnd: HWND) {
     unsafe {
         let _ = DestroyWindow(hwnd);
