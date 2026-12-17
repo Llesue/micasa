@@ -1,11 +1,11 @@
 # Micasa 0.1.7
 
-对比上一个正式版 0.1.6 的修复。
+对比上一个正式版 0.1.6 的更新。
 
 ## fix
 
-- 修复快速按方向键切换图片（尤其是长按连翻）时，右侧详情面板一整段时间不显示 EXIF/文件信息的问题。现在每张新图真正上屏后都会立即异步加载详情，不再在长按连翻期间暂停或延迟；后台线程会合并积压请求只处理最新一张，旧请求的结果按 `(路径, generation, 尺寸)` 校验后直接丢弃，切到新图时先清空旧详情，因此连翻过程中详情保持可见且不会串图。
-- 不影响长按连翻的既有行为：第一下保留正常过渡，第二张起硬切、跳过预览并等待主帧，详情加载不会阻塞图片切换。
+- 修复快速按方向键切换图片（包括连续轻点和长按连翻）时，右侧详情面板只剩直方图、文件信息和 EXIF 空白的问题。现在切图时会提前异步加载并在内存中缓存详情，切换瞬间立即显示当前图片的文件信息，缓存命中或加载完成后立即显示完整 EXIF；邻居图片会预取详情，过期结果只进入缓存并经过严格校验后才显示，不会串图。长按连翻的过渡、硬切、跳过预览和等待主帧行为保持不变。
+- 修复中文输入法开启时按 `i` 等快捷键会被输入法拦截、需要先切英文的问题。Micasa 窗口内不再启用 IME/TSF 文本输入，快捷键直接生效，不影响其他程序的输入法状态。
 
 ## 安装
 
@@ -18,12 +18,12 @@ Windows 10/11 不允许安装包静默修改默认程序，安装后请在“默
 
 # Micasa 0.1.7 (English)
 
-Fixes since the previous stable release, 0.1.6.
+Changes since the previous stable release, 0.1.6.
 
 ## fix
 
-- Fixed the details panel staying blank without EXIF/file information while rapidly switching images with the arrow keys (especially during long-press navigation). Each newly displayed image now requests its details immediately, including during nav-hold; the background worker coalesces queued requests to the latest one, stale results are dropped by `(path, generation, dimensions)` validation, and old details are cleared when a new image appears, so details remain visible during rapid navigation and can never show another image's metadata.
-- Preserved the existing long-press navigation invariants: the first arrow keeps the normal transition, the second image onward hard-cuts, skips previews and waits for the main frame; details loading never blocks navigation.
+- Fixed the details panel showing only the histogram while rapidly switching images with the arrow keys (both rapid taps and long-press navigation): file information and EXIF are now loaded ahead asynchronously and cached in memory. The current image's file information appears immediately on each frame, with full EXIF shown as soon as cached/loaded; neighbour details are prefetched, stale results are only cached and validated before display so another image's metadata can never appear. Long-press transition, hard-cut, preview skipping and main-frame waiting behavior are unchanged.
+- Fixed `i` and other shortcuts being intercepted by the Chinese IME, which previously required switching to English first. IME/TSF text input is now disabled inside Micasa windows so shortcuts work directly, without changing the input method state of other applications.
 
 ## Installation
 

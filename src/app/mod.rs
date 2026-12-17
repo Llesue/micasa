@@ -1,7 +1,7 @@
 //! 应用状态机：窗口、输入、绘制。
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::decode::{CropRect, Decoder, Event, Frame, WM_FRAME_READY};
-use crate::details::Details;
+use crate::details::{Details, DetailsCacheKey};
 use crate::files;
 use crate::log;
 use crate::render::{rect, Align, Bitmap, Color, Renderer};
@@ -98,6 +98,7 @@ const NARROW_DETAILS_WIDTH: f32 = 560.0;
 const NARROW_FILM_WIDTH: f32 = 440.0;
 const CAPSULE_PAD: f32 = 10.0;
 const CAPSULE_H: f32 = 26.0;
+const DETAILS_MEM_CACHE_MAX: usize = 64;
 
 // 右上角加载状态：150ms 内完成就当没发生；转圈至少停留 300ms 再切对勾；
 // 对勾停 500ms、淡出 180ms。
@@ -497,6 +498,7 @@ struct App {
     last_img_blur: Instant,
     prefetch: Option<crate::prefetch::PrefetchWorker>,
     prefetch_armed: Option<(PathBuf, u64, usize)>,
+    details_prefetch_armed: Option<(PathBuf, u64, usize)>,
     memory_low: bool,
     mem_notify: Option<HANDLE>,
     last_mem_check: Instant,
@@ -570,7 +572,11 @@ struct App {
     details: Option<Details>,
     details_key: Option<(PathBuf, u64)>,
     details_worker: crate::details::DetailsWorker,
-    details_req_key: Option<crate::details::DetailsKey>,
+    details_req_key: Option<DetailsCacheKey>,
+    details_full: bool,
+    details_view_key: Option<DetailsCacheKey>,
+    details_mem: HashMap<DetailsCacheKey, Details>,
+    details_mem_order: VecDeque<DetailsCacheKey>,
     details_show_gps: bool,
     hist_bmp: Option<Bitmap>,
     details_cache: Option<Bitmap>,
@@ -627,6 +633,7 @@ pub fn run(path: PathBuf) -> Result<()> {
             windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
         );
     }
+    crate::window::disable_ime_for_thread();
     crate::window::register_class()?;
 
     let settings = Settings::load();
@@ -803,6 +810,7 @@ pub fn run(path: PathBuf) -> Result<()> {
         last_img_blur: Instant::now() - Duration::from_secs(1),
         prefetch: None,
         prefetch_armed: None,
+        details_prefetch_armed: None,
         memory_low: false,
         mem_notify: unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification).ok() },
         last_mem_check: Instant::now() - Duration::from_secs(1),
@@ -877,6 +885,10 @@ pub fn run(path: PathBuf) -> Result<()> {
         details_key: None,
         details_worker: crate::details::DetailsWorker::spawn(),
         details_req_key: None,
+        details_full: false,
+        details_view_key: None,
+        details_mem: HashMap::new(),
+        details_mem_order: VecDeque::new(),
         details_show_gps: false,
         hist_bmp: None,
         details_cache: None,
@@ -2175,6 +2187,7 @@ impl App {
         self.index = index;
         self.scan_pending = needs_scan;
         self.prefetch_armed = None;
+        self.details_prefetch_armed = None;
         self.strip_gen += 1;
         self.thumb_set_gen();
         self.thumbs.clear();
@@ -2229,6 +2242,7 @@ impl App {
     fn apply_scan(&mut self, res: ScanResult) {
         self.scan_pending = false;
         self.prefetch_armed = None;
+        self.details_prefetch_armed = None;
         if res.folder.is_empty() {
             log::line("scan returned empty; keep single-file list");
             return;
@@ -2265,9 +2279,20 @@ impl App {
     fn open_current(&mut self) {
         crate::tilecache::cancel_builds();
         self.gen += 1;
+        if self.details_open {
+            let path = self.path.clone();
+            let key = crate::details::cache_key(&path);
+            if !self.details_mem.contains_key(&key)
+                && self.details_req_key.as_ref() != Some(&key)
+            {
+                self.details_req_key = Some(key);
+                self.details_worker.request(path);
+            }
+        }
         self.pan_vel_x = 0.0;
         self.pan_vel_y = 0.0;
         self.prefetch_armed = None;
+        self.details_prefetch_armed = None;
         self.tile_ring.reset(&mut self.renderer);
         // 翻页时保留上一帧，避免解码跟不上时整张图消失。
         let scale = self.nav_anim_scale.clamp(0.0, 1.0);
@@ -2390,6 +2415,7 @@ impl App {
             p.invalidate(path);
         }
         self.prefetch_armed = None;
+        self.details_prefetch_armed = None;
     }
 
     fn apply_frame(&mut self, mut frame: Frame) {
@@ -2617,23 +2643,14 @@ impl App {
                         self.details_show_gps = false;
                         self.hist_bmp = new_hist;
                         if let Some((path, gen, w, h)) = details_pending {
-                            // 无论是否在长按连翻，当前显示图都立即异步加载详情；
-                            // worker 会合并积压请求只解最新一张，旧结果按 key 丢弃。
-                            // 切到新图先清空旧详情避免串图，新结果到达后立刻显示。
-                            let key = (path.clone(), gen, w, h);
-                            if self.details_key.as_ref() != Some(&(path.clone(), gen))
-                                && self.details_req_key.as_ref() != Some(&key)
-                            {
-                                self.details = None;
-                                self.details_key = None;
-                                self.details_req_key = Some(key.clone());
-                                self.details_worker.request(key, path, (w, h));
-                            }
+                            self.show_current_details(&path, gen, (w, h));
                         }
                     } else {
                         self.details = None;
                         self.details_key = None;
                         self.details_req_key = None;
+                        self.details_full = false;
+                        self.details_view_key = None;
                         self.hist_bmp = None;
                     }
                     self.film.center_pending = true;
@@ -3606,6 +3623,8 @@ impl App {
             self.details = None;
             self.details_key = None;
             self.details_req_key = None;
+            self.details_full = false;
+            self.details_view_key = None;
             self.hist_bmp = None;
             self.details_cache = None;
         }
@@ -3642,47 +3661,106 @@ impl App {
         }
     }
 
+    fn details_mem_get(&mut self, key: &DetailsCacheKey) -> Option<Details> {
+        let value = self.details_mem.get(key).cloned()?;
+        if let Some(pos) = self.details_mem_order.iter().position(|k| k == key) {
+            self.details_mem_order.remove(pos);
+        }
+        self.details_mem_order.push_back(key.clone());
+        Some(value)
+    }
+
+    fn details_mem_put(&mut self, key: DetailsCacheKey, value: Details) {
+        if !self.details_mem.contains_key(&key) {
+            while self.details_mem.len() >= DETAILS_MEM_CACHE_MAX {
+                let Some(old) = self.details_mem_order.pop_front() else {
+                    break;
+                };
+                self.details_mem.remove(&old);
+            }
+            self.details_mem_order.push_back(key.clone());
+        }
+        self.details_mem.insert(key, value);
+    }
+
+    fn details_mem_forget(&mut self, path: &std::path::Path) {
+        self.details_mem
+            .retain(|(p, _, _), _| !files::same_path(p, path));
+        self.details_mem_order
+            .retain(|(p, _, _)| !files::same_path(p, path));
+    }
+
+    /// 当前帧真正上屏时切换到该图的详情：缓存命中立即显示完整详情；
+    /// 未命中先用同步文件信息占位并立即发后台请求，绝不保留上一张详情。
+    fn show_current_details(&mut self, path: &std::path::Path, gen: u64, dims: (u32, u32)) {
+        let path = path.to_path_buf();
+        let key = crate::details::cache_key(&path);
+        self.details_view_key = Some(key.clone());
+        let same = self.details_key.as_ref() == Some(&(path.clone(), gen));
+        if same && self.details_full {
+            if let Some(d) = self.details.take() {
+                self.details = Some(crate::details::attach_dims(d, dims));
+            }
+            return;
+        }
+        if same && !self.details_full {
+            if let Some(d) = self.details.take() {
+                self.details = Some(crate::details::attach_dims(d, dims));
+            }
+        } else if let Some(base) = self.details_mem_get(&key) {
+            self.details = Some(crate::details::attach_dims(base, dims));
+            self.details_key = Some((path.clone(), gen));
+            self.details_full = true;
+            self.details_req_key = None;
+            return;
+        } else {
+            let base = crate::details::load_file(&path);
+            self.details = Some(crate::details::attach_dims(base, dims));
+            self.details_key = Some((path.clone(), gen));
+            self.details_full = false;
+        }
+        if self.details_req_key.as_ref() != Some(&key) {
+            self.details_req_key = Some(key);
+            self.details_worker.request(path);
+        }
+    }
+
     fn ensure_details(&mut self) {
         if !self.details_open || self.frame.is_none() {
             return;
         }
-        let key = (self.path.clone(), self.gen);
-        if self.details_key.as_ref() == Some(&key) {
-            return;
-        }
+        let path = self.path.clone();
+        let gen = self.gen;
         let dims = (self.image_dims.0 as u32, self.image_dims.1 as u32);
-        let req_key = (self.path.clone(), self.gen, dims.0, dims.1);
-        if self.details_req_key.as_ref() == Some(&req_key) {
+        let same = self.details_key.as_ref() == Some(&(path.clone(), gen));
+        if same && self.details_full {
+            self.details_view_key = Some(crate::details::cache_key(&path));
             return;
         }
-        self.details = None;
-        self.details_key = None;
-        self.hist_bmp = None;
-        self.details_req_key = Some(req_key.clone());
-        self.details_worker
-            .request(req_key, self.path.clone(), dims);
+        if !same {
+            self.hist_bmp = None;
+        }
+        self.show_current_details(&path, gen, dims);
     }
 
     fn poll_details_worker(&mut self) {
         while let Some((key, details)) = self.details_worker.try_recv() {
-            if !self.details_open {
+            // 任何结果都进入内存缓存（供再次切回/邻居预取命中），但只有
+            // 与当前已上屏图片严格匹配时才允许替换面板内容，避免串图。
+            self.details_mem_put(key.clone(), details.clone());
+            if !self.details_open || self.frame.is_none() {
                 continue;
             }
-            if self.details_req_key.as_ref() != Some(&key) {
-                log::line(&format!("details drop stale gen={} path={}", key.1, key.0.display()));
+            if self.details_view_key.as_ref() != Some(&key) {
                 continue;
             }
-            if key.1 != self.gen
-                || !files::same_path(&key.0, &self.path)
-                || self.ui_dims.0 as u32 != key.2
-                || self.ui_dims.1 as u32 != key.3
-            {
-                log::line(&format!("details drop mismatch gen={} path={}", key.1, key.0.display()));
-                continue;
+            let dims = (self.ui_dims.0 as u32, self.ui_dims.1 as u32);
+            self.details = Some(crate::details::attach_dims(details, dims));
+            self.details_key = Some((self.path.clone(), self.gen));
+            self.details_full = true;
+            if self.details_req_key.as_ref() == Some(&key) {
+                self.details_req_key = None;
             }
-            self.details = Some(details);
-            self.details_key = Some((key.0, key.1));
-            self.details_req_key = None;
             self.invalidate();
         }
     }
@@ -3855,6 +3933,9 @@ impl App {
                 self.details = None;
                 self.details_key = None;
                 self.details_req_key = None;
+                self.details_full = false;
+                self.details_view_key = None;
+                self.details_mem_forget(&path);
                 // 取消在途的 crop/refine；旋转后坐标系已经变了
                 self.gen += 1;
                 self.crop_pending = false;
@@ -6101,6 +6182,8 @@ impl App {
         }
         if strong {
             crate::bufpool::trim();
+            self.details_mem.clear();
+            self.details_mem_order.clear();
             self.decoder.trim();
             if let Some(d) = self.loupe_decoder.as_ref() {
                 d.trim();
@@ -6148,7 +6231,10 @@ impl App {
             return;
         }
         let key = (self.path.clone(), self.gen, self.index);
-        if self.prefetch_armed.as_ref() == Some(&key) {
+        let need_preview = self.prefetch_armed.as_ref() != Some(&key);
+        let need_details =
+            self.details_open && self.details_prefetch_armed.as_ref() != Some(&key);
+        if !need_preview && !need_details {
             return;
         }
         let len = self.folder.len();
@@ -6183,12 +6269,24 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        self.prefetch_armed = Some(key);
-        log::line(&format!("prefetch request n={}", paths.len()));
-        let worker = self
-            .prefetch
-            .get_or_insert_with(crate::prefetch::PrefetchWorker::spawn);
-        worker.request(paths);
+        if need_preview {
+            self.prefetch_armed = Some(key.clone());
+            log::line(&format!("prefetch request n={}", paths.len()));
+            let worker = self
+                .prefetch
+                .get_or_insert_with(crate::prefetch::PrefetchWorker::spawn);
+            worker.request(paths.clone());
+        }
+        if need_details {
+            self.details_prefetch_armed = Some(key);
+            let missing: Vec<PathBuf> = paths
+                .into_iter()
+                .filter(|p| !self.details_mem.contains_key(&crate::details::cache_key(p)))
+                .collect();
+            if !missing.is_empty() {
+                self.details_worker.prefetch(missing);
+            }
+        }
         let _ = now;
     }
 

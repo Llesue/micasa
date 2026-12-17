@@ -1,5 +1,6 @@
 //! 详情面板的数据：文件信息 + 相机 EXIF（走 Windows 属性系统）。
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
@@ -176,20 +177,10 @@ fn push(rows: &mut Vec<(String, String)>, label: &str, value: Option<&str>) {
     rows.push((label.to_string(), value.to_string()));
 }
 
-pub fn load(path: &Path, dims: (u32, u32)) -> Details {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_uppercase())
-        .unwrap_or_default();
-    let meta = std::fs::metadata(path).ok();
-    let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-    let modified = meta
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+/// 不引入本地时区依赖，按 UTC 显示文件时间；属性系统可用时优先用系统格式化。
+fn format_time(time: Option<std::time::SystemTime>) -> String {
+    time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| {
-            // 不引入本地时区依赖，显示 UTC 时间；属性系统可用时优先用系统格式化
             let secs = d.as_secs() as i64;
             let days = secs.div_euclid(86400);
             let rem = secs.rem_euclid(86400);
@@ -200,36 +191,17 @@ pub fn load(path: &Path, dims: (u32, u32)) -> Details {
                 (rem % 3600) / 60
             )
         })
-        .unwrap_or_else(|| "—".into());
+        .unwrap_or_else(|| "—".into())
+}
 
-    let wide_path = wide(&path.as_os_str().to_string_lossy());
-    let store: Option<IPropertyStore> = unsafe {
-        SHGetPropertyStoreFromParsingName(PCWSTR(wide_path.as_ptr()), None, GPS_DEFAULT).ok()
-    };
-    let modified = store
-        .as_ref()
-        .and_then(|s| prop_str(s, "System.DateModified"))
-        .unwrap_or(modified);
-    let created = store
-        .as_ref()
-        .and_then(|s| prop_str(s, "System.DateCreated"))
-        .or_else(|| {
-            meta.as_ref()
-                .and_then(|m| m.created().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| {
-                    let secs = d.as_secs() as i64;
-                    let days = secs.div_euclid(86400);
-                    let rem = secs.rem_euclid(86400);
-                    let (y, m, d) = civil_from_days(days);
-                    format!(
-                        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
-                        rem / 3600,
-                        (rem % 3600) / 60
-                    )
-                })
-        })
-        .unwrap_or_else(|| "—".into());
+fn file_ext(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_uppercase())
+        .unwrap_or_default()
+}
+
+fn file_name_and_path(path: &Path) -> (String, String) {
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -240,37 +212,95 @@ pub fn load(path: &Path, dims: (u32, u32)) -> Details {
         .and_then(|p| p.file_name())
         .map(|p| format!("{}/{}", p.to_string_lossy(), name))
         .unwrap_or_else(|| path.to_string_lossy().to_string());
+    (name, path_text)
+}
 
-    let mut sections = Vec::new();
-    let mut file_rows = vec![
+fn base_file_rows(path: &Path) -> Vec<(String, String)> {
+    let ext = file_ext(path);
+    let meta = std::fs::metadata(path).ok();
+    let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let modified = format_time(meta.as_ref().and_then(|m| m.modified().ok()));
+    let created = format_time(meta.as_ref().and_then(|m| m.created().ok()));
+    let (name, path_text) = file_name_and_path(path);
+    let mut rows = vec![
         (t("名称", "Name").to_string(), name),
         (t("路径", "Path").to_string(), path_text),
         (t("大小", "Size").to_string(), size_text(bytes)),
         (t("修改时间", "Modified").to_string(), modified),
         (t("创建时间", "Created").to_string(), created),
         (
-            t("图片尺寸", "Dimensions").to_string(),
-            format!(
-                "{} × {} ({:.1} MP)",
-                dims.0,
-                dims.1,
-                dims.0 as f64 * dims.1 as f64 / 1e6
-            ),
-        ),
-        (
             t("格式", "Format").to_string(),
             if ext.is_empty() {
                 "—".into()
             } else {
-                ext.clone()
+                ext
             },
         ),
     ];
     if crate::raw::is_raw(path) {
-        file_rows.push((
+        rows.push((
             t("预览", "Preview").to_string(),
             t("RAW 内嵌 JPEG", "RAW embedded JPEG").to_string(),
         ));
+    }
+    rows
+}
+
+/// 只读文件系统元数据的轻量详情，供切图瞬间同步占位；不打开属性系统/EXIF。
+pub fn load_file(path: &Path) -> Details {
+    Details {
+        sections: vec![Section {
+            title: t("文件", "File"),
+            rows: base_file_rows(path),
+        }],
+        gps: Vec::new(),
+    }
+}
+
+/// 把当前帧的显示尺寸写入文件段；尺寸在渲染时注入，便于提前发起详情请求。
+pub fn attach_dims(mut details: Details, dims: (u32, u32)) -> Details {
+    if dims.0 == 0 || dims.1 == 0 {
+        return details;
+    }
+    let label = t("图片尺寸", "Dimensions").to_string();
+    let value = format!(
+        "{} × {} ({:.1} MP)",
+        dims.0,
+        dims.1,
+        dims.0 as f64 * dims.1 as f64 / 1e6
+    );
+    if let Some(file) = details.sections.first_mut() {
+        if let Some(row) = file.rows.iter_mut().find(|(k, _)| k == &label) {
+            row.1 = value;
+        } else {
+            let pos = file.rows.len().min(5);
+            file.rows.insert(pos, (label, value));
+        }
+    }
+    details
+}
+
+pub fn load(path: &Path) -> Details {
+    let wide_path = wide(&path.as_os_str().to_string_lossy());
+    let store: Option<IPropertyStore> = unsafe {
+        SHGetPropertyStoreFromParsingName(PCWSTR(wide_path.as_ptr()), None, GPS_DEFAULT).ok()
+    };
+    let mut sections = Vec::new();
+    let mut file_rows = base_file_rows(path);
+    let modified = store
+        .as_ref()
+        .and_then(|s| prop_str(s, "System.DateModified"));
+    let created = store
+        .as_ref()
+        .and_then(|s| prop_str(s, "System.DateCreated"));
+    let modified_label = t("修改时间", "Modified");
+    let created_label = t("创建时间", "Created");
+    for (label, value) in file_rows.iter_mut() {
+        if let Some(v) = modified.as_ref().filter(|_| label == modified_label) {
+            *value = v.clone();
+        } else if let Some(v) = created.as_ref().filter(|_| label == created_label) {
+            *value = v.clone();
+        }
     }
     if let Some(store) = &store {
         if let Some(date) = prop_str(store, "System.Photo.DateTaken") {
@@ -433,17 +463,27 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
 }
 
 
-pub type DetailsKey = (std::path::PathBuf, u64, u32, u32);
+pub type DetailsCacheKey = (std::path::PathBuf, u64, u64);
+
+pub fn cache_key(path: &Path) -> DetailsCacheKey {
+    let stamp = crate::probe::stamp(path).unwrap_or((0, 0));
+    (path.to_path_buf(), stamp.0, stamp.1)
+}
+
+enum DetailsJob {
+    Current(std::path::PathBuf),
+    Prefetch(Vec<std::path::PathBuf>),
+}
 
 pub struct DetailsWorker {
-    tx: Sender<(DetailsKey, std::path::PathBuf, u32, u32)>,
-    rx: Receiver<(DetailsKey, Details)>,
+    tx: Sender<DetailsJob>,
+    rx: Receiver<(DetailsCacheKey, Details)>,
 }
 
 impl DetailsWorker {
     pub fn spawn() -> Self {
-        let (tx, job_rx) = channel::<(DetailsKey, std::path::PathBuf, u32, u32)>();
-        let (evt_tx, rx) = channel::<(DetailsKey, Details)>();
+        let (tx, job_rx) = channel::<DetailsJob>();
+        let (evt_tx, rx) = channel::<(DetailsCacheKey, Details)>();
         std::thread::Builder::new()
             .name("details".into())
             .spawn(move || {
@@ -454,13 +494,50 @@ impl DetailsWorker {
                         windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
                     )
                 };
-                while let Ok(mut job) = job_rx.recv() {
-                    // 合并积压请求，只处理最新的一张（配合快速切图/连翻）。
-                    while let Ok(next) = job_rx.try_recv() {
-                        job = next;
+                let mut prefetch: VecDeque<std::path::PathBuf> = VecDeque::new();
+                loop {
+                    let mut current: Option<std::path::PathBuf> = None;
+                    // 没有预取任务时阻塞等待；有预取时也先看队列里有没有新的当前图请求。
+                    if prefetch.is_empty() {
+                        match job_rx.recv() {
+                            Ok(DetailsJob::Current(path)) => current = Some(path),
+                            Ok(DetailsJob::Prefetch(paths)) => {
+                                for p in paths {
+                                    if !prefetch.contains(&p) {
+                                        prefetch.push_back(p);
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
                     }
-                    let (key, path, w, h) = job;
-                    let details = load(&path, (w, h));
+                    // 当前图请求优先于邻居预取；连续切图时合并为最新一张。
+                    while let Ok(job) = job_rx.try_recv() {
+                        match job {
+                            DetailsJob::Current(path) => {
+                                current = Some(path);
+                                prefetch.clear();
+                            }
+                            DetailsJob::Prefetch(paths) => {
+                                if current.is_none() {
+                                    for p in paths {
+                                        if !prefetch.contains(&p) {
+                                            prefetch.push_back(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let path = match current {
+                        Some(path) => path,
+                        None => match prefetch.pop_front() {
+                            Some(path) => path,
+                            None => continue,
+                        },
+                    };
+                    let key = cache_key(&path);
+                    let details = load(&path);
                     let _ = evt_tx.send((key, details));
                 }
             })
@@ -468,11 +545,17 @@ impl DetailsWorker {
         Self { tx, rx }
     }
 
-    pub fn request(&self, key: DetailsKey, path: std::path::PathBuf, dims: (u32, u32)) {
-        let _ = self.tx.send((key, path, dims.0, dims.1));
+    pub fn request(&self, path: std::path::PathBuf) {
+        let _ = self.tx.send(DetailsJob::Current(path));
     }
 
-    pub fn try_recv(&self) -> Option<(DetailsKey, Details)> {
+    pub fn prefetch(&self, paths: Vec<std::path::PathBuf>) {
+        if !paths.is_empty() {
+            let _ = self.tx.send(DetailsJob::Prefetch(paths));
+        }
+    }
+
+    pub fn try_recv(&self) -> Option<(DetailsCacheKey, Details)> {
         self.rx.try_recv().ok()
     }
 }

@@ -32,6 +32,9 @@ use windows::Win32::UI::Accessibility::{
     HIGHCONTRASTW, HCF_HIGHCONTRASTON,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::Ime::{
+    ImmAssociateContextEx, ImmDisableIME, ImmDisableTextFrameService, HIMC,
+};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -153,6 +156,21 @@ unsafe fn pick_image_inner() -> Option<std::path::PathBuf> {
     }
 }
 
+/// 看图器窗口没有文本输入，关闭本线程的 IME/TSF 文本服务，
+/// 避免中文输入法截获 `i` 等快捷键；不影响其他进程/窗口的输入法状态。
+pub fn disable_ime_for_thread() {
+    unsafe {
+        let _ = ImmDisableIME(0);
+        let _ = ImmDisableTextFrameService(0);
+    }
+}
+
+fn detach_ime(hwnd: HWND) {
+    unsafe {
+        let _ = ImmAssociateContextEx(hwnd, HIMC(std::ptr::null_mut()), 0);
+    }
+}
+
 pub fn register_class() -> Result<()> {
     let mut wc = WNDCLASSW {
         style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
@@ -208,6 +226,7 @@ pub fn create(fullscreen: bool, rect: RECT) -> Result<HWND> {
             None,
         )
     }?;
+    detach_ime(hwnd);
     unsafe {
         if let Ok(h) = LoadImageW(
             Some(hinstance()),
@@ -719,6 +738,7 @@ pub fn create_settings_window(owner: HWND, rect: RECT) -> Result<HWND> {
             None,
         )
     }?;
+    detach_ime(hwnd);
     set_chrome(hwnd, false);
     Ok(hwnd)
 }
