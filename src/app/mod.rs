@@ -571,7 +571,6 @@ struct App {
     details_key: Option<(PathBuf, u64)>,
     details_worker: crate::details::DetailsWorker,
     details_req_key: Option<crate::details::DetailsKey>,
-    details_retry_at: Option<Instant>,
     details_show_gps: bool,
     hist_bmp: Option<Bitmap>,
     details_cache: Option<Bitmap>,
@@ -878,7 +877,6 @@ pub fn run(path: PathBuf) -> Result<()> {
         details_key: None,
         details_worker: crate::details::DetailsWorker::spawn(),
         details_req_key: None,
-        details_retry_at: None,
         details_show_gps: false,
         hist_bmp: None,
         details_cache: None,
@@ -2619,20 +2617,17 @@ impl App {
                         self.details_show_gps = false;
                         self.hist_bmp = new_hist;
                         if let Some((path, gen, w, h)) = details_pending {
-                            if self.nav_hold.is_some() {
+                            // 无论是否在长按连翻，当前显示图都立即异步加载详情；
+                            // worker 会合并积压请求只解最新一张，旧结果按 key 丢弃。
+                            // 切到新图先清空旧详情避免串图，新结果到达后立刻显示。
+                            let key = (path.clone(), gen, w, h);
+                            if self.details_key.as_ref() != Some(&(path.clone(), gen))
+                                && self.details_req_key.as_ref() != Some(&key)
+                            {
                                 self.details = None;
                                 self.details_key = None;
-                                self.details_req_key = None;
-                                self.details_retry_at =
-                                    Some(Instant::now() + Duration::from_millis(120));
-                            } else {
-                                let key = (path.clone(), gen, w, h);
-                                if self.details_key.as_ref() != Some(&(path.clone(), gen)) {
-                                    self.details = None;
-                                    self.details_key = None;
-                                    self.details_req_key = Some(key.clone());
-                                    self.details_worker.request(key, path, (w, h));
-                                }
+                                self.details_req_key = Some(key.clone());
+                                self.details_worker.request(key, path, (w, h));
                             }
                         }
                     } else {
@@ -3281,14 +3276,12 @@ impl App {
     fn release_nav(&mut self, dir: isize) {
         if self.nav_hold.map(|h| h.dir == dir).unwrap_or(false) {
             self.nav_hold = None;
-            self.details_retry_at = Some(Instant::now() + Duration::from_millis(80));
         }
     }
 
     fn stop_nav_hold(&mut self) {
         if self.nav_hold.is_some() {
             self.nav_hold = None;
-            self.details_retry_at = Some(Instant::now() + Duration::from_millis(80));
         }
     }
 
@@ -3653,14 +3646,6 @@ impl App {
         if !self.details_open || self.frame.is_none() {
             return;
         }
-        // 长按连翻期间不为每张中间图排队 EXIF；等停留后再加载最终图。
-        if self.nav_hold.is_some() {
-            self.details = None;
-            self.details_key = None;
-            self.details_req_key = None;
-            self.details_retry_at = Some(Instant::now() + Duration::from_millis(120));
-            return;
-        }
         let key = (self.path.clone(), self.gen);
         if self.details_key.as_ref() == Some(&key) {
             return;
@@ -3812,7 +3797,6 @@ impl App {
             || self.glass_refresh_at.is_some()
             || self.wuc_blur_at.is_some()
             || self.details_req_key.is_some()
-            || self.details_retry_at.is_some()
             || self.details_copied.is_some()
             || self.zoom_hint.is_some()
             || self.print_status.is_some()
@@ -6305,16 +6289,6 @@ impl App {
         } else {
             self.tick_nav_hold(now);
             self.tick_loupe(now);
-        }
-        if self.nav_hold.is_none() {
-            if let Some(at) = self.details_retry_at {
-                if now >= at {
-                    self.details_retry_at = None;
-                    self.ensure_details();
-                }
-            }
-        } else {
-            self.details_retry_at = Some(now + Duration::from_millis(120));
         }
         if let Some((_, at)) = self.zoom_hint {
             if at.elapsed().as_secs_f32() >= 1.0 {
