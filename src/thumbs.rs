@@ -46,9 +46,9 @@ pub struct ThumbWorker {
 }
 
 impl ThumbWorker {
-    pub fn spawn(hwnd: HWND) -> Self {
+    pub fn spawn(hwnd: HWND, gen: u64) -> Self {
         let (evt_tx, evt_rx) = channel::<Thumb>();
-        let latest = Arc::new(AtomicU64::new(0));
+        let latest = Arc::new(AtomicU64::new(gen));
         let latest_for_worker = latest.clone();
         let hwnd_raw = hwnd.0 as isize;
         let queue = Arc::new((

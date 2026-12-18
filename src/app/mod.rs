@@ -2233,10 +2233,12 @@ impl App {
     }
 
     fn thumb_request(&mut self, path: PathBuf, target: u32) {
+        let gen = self.strip_gen;
+        let hwnd = self.hwnd;
         let tw = self
             .thumb_worker
-            .get_or_insert_with(|| ThumbWorker::spawn(self.hwnd));
-        tw.request(self.strip_gen, path, target);
+            .get_or_insert_with(|| ThumbWorker::spawn(hwnd, gen));
+        tw.request(gen, path, target);
     }
 
     fn apply_scan(&mut self, res: ScanResult) {
