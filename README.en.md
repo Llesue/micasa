@@ -84,7 +84,7 @@ Micasa is not trying to cover every professional format. It focuses on: **one ex
 - **Narrow-window adaptation:** below 560 DIP wide, the capsule hides the details button and the details panel is not shown; below 440 DIP wide, the bottom filmstrip is hidden. Both return when the window is widened (scaled by DPI).
 - **Circular magnifier:** hold `Shift` to show only the crosshair; click to pin it and show a 100% magnified view beside it. The circle marks the sampled area. Clicking again while Shift is held re-pins it; after releasing Shift, the next click or drag dismisses it. Fixed magnification; the wheel does not change it.
 - **Background modes:** Acrylic / Glass / Image blur / Solid; Acrylic by default. Window and fullscreen share the same mode.
-  - **Acrylic:** on Windows 11 22H2+ uses a Windows.UI.Composition backdrop blur for live desktop blurring with a fine noise layer; colour and opacity control the tint layer's colour and coverage (brightness), defaulting to black at 70%; noise strength and blur strength are adjustable, defaulting to 20% / 50%. It keeps blurring and updating live when unfocused instead of falling back to grey or black, and falls back to an opaque version of the chosen colour under high contrast, battery saver, or when system transparency is disabled. Windows 10 1809+ / Windows 11 21H2 use the classic system acrylic (live blur; blur radius is fixed by the system, so the blur slider is hidden; colour, opacity and noise are overlaid by the app). Older systems or unavailable system APIs fall back to Glass automatically.
+  - **Acrylic:** on Windows 11 22H2+ uses a Windows.UI.Composition backdrop blur for live desktop blurring with a fine noise layer; colour and opacity control the tint layer's colour and coverage (brightness), defaulting to black at 70%; noise strength and blur strength are adjustable, defaulting to 20% / 50%. It keeps blurring and updating live when unfocused instead of falling back to grey or black, and falls back to an opaque version of the chosen colour under high contrast, battery saver, or when system transparency is disabled. Windows 10 and systems without this system acrylic support do not use system acrylic and fall back to the self-drawn Glass background automatically.
   - **Glass:** fully self-drawn screenshot blur with adjustable blur strength (default 30%); hidden by default when Acrylic is available, and revealed as a debugging option with `F2`; when Acrylic is unavailable, Background settings show Glass / Image blur / Solid directly and fall back to Glass automatically, with colour, opacity and blur mapped to the Glass settings, and `F2` is ignored. Dragging or resizing fades the background to black over 200 ms; dropping refreshes the desktop outside the window in a low-resolution virtual-desktop buffer, crops the area behind the window and fades back in over 200 ms, without capturing itself or flashing the window. Colour and colour-layer opacity default to black at 70%.
   - **Image blur:** uses the current image itself to build a low-resolution blurred backdrop filling the background, with only one blur-strength slider (default 50%; the minimum matches the previous 15% strength) and fixed darkening; window and fullscreen both follow the current image and page changes.
   - **Solid:** black by default, with dark presets (black / charcoal / navy / forest / purple / brown) plus a custom HSV picker; opacity defaults to 70%, and translucency shows the desktop directly.
@@ -103,7 +103,7 @@ Micasa is not trying to cover every professional format. It focuses on: **one ex
 
 ### Option 1: MSI installer (recommended)
 
-Download `Micasa-1.0.0-x64.msi` and double-click it. It installs to `C:\Program Files\Micasa` and creates a Start Menu shortcut.
+Download `Micasa-1.0.1-x64.msi` and double-click it. It installs to `C:\Program Files\Micasa` and creates a Start Menu shortcut.
 
 The wizard lets you choose:
 
@@ -116,11 +116,11 @@ Windows 10/11 does **not** let an installer silently change the default viewer. 
 
 Uninstall from **Settings → Apps → Installed apps → Micasa**, or from the Start Menu. Uninstalling keeps `%APPDATA%\micasa\settings.ini`.
 
-> The installer and exe are currently unsigned, so SmartScreen may warn about an unknown publisher. Choose **More info → Run anyway**, or verify the download with `SHA256SUMS-1.0.0.txt`.
+> The installer and exe are currently unsigned, so SmartScreen may warn about an unknown publisher. Choose **More info → Run anyway**, or verify the download with `SHA256SUMS-1.0.1.txt`.
 
 ### Option 2: Portable ZIP
 
-Download `Micasa-1.0.0-portable-x64.zip` and extract it to a **writable** folder (not `Program Files`).
+Download `Micasa-1.0.1-portable-x64.zip` and extract it to a **writable** folder (not `Program Files`).
 
 The ZIP contains an **empty `micasa.ini`**. When Micasa sees that file next to the exe it enters portable mode: all settings are written to `micasa.ini` instead of `%APPDATA%`. Keep that ini next to the exe for a true portable install; delete it to go back to `%APPDATA%\micasa\settings.ini`.
 
@@ -181,11 +181,11 @@ Click the three-dot menu in the top-right: **Settings / Keyboard shortcuts / Lan
 |---|---|
 | Transparent background | None / light checker / dark checker / solid black / solid white |
 | Image animations | Follow system / on / off (GIF / APNG / animated WebP) |
-| Background | Acrylic / Image blur / Solid, Acrylic by default. Glass is hidden unless F2 is pressed for debugging while Acrylic is available (debug or selected Glass shows Acrylic / Glass / Image blur / Solid); when Acrylic is unavailable, Glass / Image blur / Solid are shown directly and Glass is used automatically |
+| Background | Acrylic / Image blur / Solid, Acrylic by default. Glass is hidden unless F2 is pressed for debugging while Acrylic is available (Win11 22H2+; debug or selected Glass shows Acrylic / Glass / Image blur / Solid); on Windows 10 and other systems where Acrylic is unavailable, Glass / Image blur / Solid are shown directly and Glass is used automatically |
 | Colour (Acrylic / Glass / Solid) | Dark presets (black / charcoal / navy / forest / purple / brown) + custom HSV picker; black by default |
 | Opacity (Acrylic / Glass / Solid) | Slider, default 70%; for Acrylic it controls the tint layer's coverage (brightness), for Glass how much the colour layer covers the blurred backdrop, for Solid how much it covers the desktop |
 | Noise (Acrylic) | Slider, default 20%; 0% disables it, higher values add more grain |
-| Blur (Acrylic / Glass / Image blur) | Slider, default 50% for Acrylic, 30% for Glass and 50% for Image blur; for Acrylic it controls the live blur radius (only adjustable on the Win11 22H2+ WUC path; hidden on Windows 10 classic acrylic), for Glass the screenshot blur strength, for Image blur the blur strength of the current-image backdrop (minimum matches the previous 15% strength); for Acrylic and Glass 0% means no blur |
+| Blur (Acrylic / Glass / Image blur) | Slider, default 50% for Acrylic, 30% for Glass and 50% for Image blur; for Acrylic it controls the live blur radius (only adjustable on the Win11 22H2+ WUC path), for Glass the screenshot blur strength, for Image blur the blur strength of the current-image backdrop (minimum matches the previous 15% strength); for Acrylic and Glass 0% means no blur |
 | Browsed formats | JPEG / PNG / GIF / BMP / TIFF / ICO / JPEG XR / DDS / SVG / WebP / RAW preview; WebP animation / HEIC / AVIF need system extensions; RAW is off by default. Formats whose extensions are installed and usable no longer show the `i` hint icon; HEIC requires both HEIF + HEVC |
 | Large-image cache | Automatic; `settings.ini` learns `cache_auto` / `cache_trigger_ms` / `cache_ms_mp_*` from measured decode time. `cache_trigger_ms=0` caches anything above the pixel floor. Cache building is deferred above 65% CPU or when memory is low |
 | Toolbar auto-hide | 1 s / 2.5 s / 5 s / never |
@@ -236,7 +236,7 @@ When a codec is missing, the app shows an install prompt with a Store button. Re
 - **Video** (MP4 / MOV / WebM etc.): not supported. Video playback is a different product.
 - **PSD / AI / EPS / PDF:** not supported. These are editing/document formats, not image viewing formats.
 - **SVG text, gradients, filters, @media, pseudo-classes, var(), full CSS cascade:** not supported. The built-in renderer covers the common icon/illustration subset; a full SVG/CSS engine would be larger than the viewer itself.
-- **10-bit / HDR / wide-gamut output:** currently sRGB 8-bit; CMYK is converted to sRGB. The D2D/DXGI HDR and wide-gamut pipeline is complex and still out of scope for 1.0.0.
+- **10-bit / HDR / wide-gamut output:** currently sRGB 8-bit; CMYK is converted to sRGB. The D2D/DXGI HDR and wide-gamut pipeline is complex and still out of scope for 1.0.1.
 - **BigTIFF, tiled TIFF, some professional TIFFs:** support depends on WIC and is not guaranteed; adding libtiff would increase size.
 - **Very large PNG / TIFF / BMP:** WIC usually decodes the full frame, so multi-GB files may be very slow or run out of memory.
 - **Very large GIF / APNG / animated WebP:** all animation frames are read and cached, so multi-GB animations will likely exhaust memory.
@@ -285,7 +285,7 @@ fit:  about 90–100 MB (base only, no full-image re-decode)
 ### Rendering details
 
 - Per-monitor DPI V2; multi-monitor fullscreen; window position/size/maximized state restored when leaving fullscreen. With “Remember window” enabled it also persists across launches.
-- Background: Acrylic (Windows 11 22H2+ uses live Windows.UI.Composition backdrop blur + fine noise; Windows 10 1809+ / Windows 11 21H2 use WCA classic acrylic with a fixed system blur; tint colour/opacity default black 70%, stays active when unfocused, opaque-colour fallback under high contrast/battery saver/transparency off) / Glass (virtual desktop downscaled to 1/8 as a base buffer; refreshes avoid the window rectangle, then crop and box-blur; no WDA; colour/opacity default black 70%, blur strength default 30%; quick drags finish black-out before swapping the backdrop) / Image blur (current image downscaled to 192 px long side, two box-blur passes scaled by the blur slider, cover-filled and darkened; one blur slider only, default 50%) / Solid (dark presets or custom + opacity default 70%).
+- Background: Acrylic (Windows 11 22H2+ uses live Windows.UI.Composition backdrop blur + fine noise; tint colour/opacity default black 70%, stays active when unfocused, opaque-colour fallback under high contrast/battery saver/transparency off; Windows 10 and earlier fall back to self-drawn Glass automatically) / Glass (virtual desktop downscaled to 1/8 as a base buffer; refreshes avoid the window rectangle, then crop and box-blur; no WDA; colour/opacity default black 70%, blur strength default 30%; quick drags finish black-out before swapping the backdrop) / Image blur (current image downscaled to 192 px long side, two box-blur passes scaled by the blur slider, cover-filled and darkened; one blur slider only, default 50%) / Solid (dark presets or custom + opacity default 70%).
 - Transparent images: checkerboard drawn by a GPU bitmap brush.
 - Closing the window calls `TerminateProcess` directly to avoid hangs in D3D/DComp/DLL detach.
 

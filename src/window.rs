@@ -23,7 +23,7 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
@@ -413,14 +413,13 @@ pub fn set_chrome(hwnd: HWND, fullscreen: bool) {
     }
 }
 
-/// 亚克力需要 Win11 22H2+（build 22621+）的 DWM system backdrop。
-/// Win10 及更早版本禁用亚克力，由上层的毛玻璃模式接管。
+/// 亚克力需要 Win11 22H2+（build 22621+）的 WUC 实时背景。
+/// Win10 的 WCA 经典亚克力在 DComp 合成窗口上会退化成不透明灰色，
+/// 因此 Win10 及更早版本禁用系统亚克力，由上层的自绘毛玻璃接管。
 /// 可用的亚克力后端。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AcrylicBackend {
     None,
-    /// Win10 1809+ / Win11 21H2 的经典 WCA 亚克力（未文档化，模糊半径固定）。
-    Accent,
     /// Win11 22H2+ 的 WUC 自绘实时亚克力（模糊可调）。
     Wuc,
 }
@@ -449,15 +448,6 @@ fn windows_version() -> (u32, u32) {
     }
 }
 
-fn wca_available() -> bool {
-    unsafe {
-        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
-            return false;
-        };
-        GetProcAddress(user32, windows::core::s!("SetWindowCompositionAttribute")).is_some()
-    }
-}
-
 pub fn acrylic_backend() -> AcrylicBackend {
     static BACKEND: std::sync::OnceLock<AcrylicBackend> = std::sync::OnceLock::new();
     *BACKEND.get_or_init(|| {
@@ -468,14 +458,11 @@ pub fn acrylic_backend() -> AcrylicBackend {
         if build >= 22621 {
             return AcrylicBackend::Wuc;
         }
-        if build >= 17763 && wca_available() {
-            return AcrylicBackend::Accent;
-        }
         AcrylicBackend::None
     })
 }
 
-/// 系统亚克力是否可用（Win11 22H2+ 的 WUC 或 Win10 1809+ 的 WCA）。
+/// 系统亚克力是否可用（仅 Win11 22H2+ 的 WUC）。
 pub fn acrylic_supported() -> bool {
     acrylic_backend() != AcrylicBackend::None
 }
@@ -483,47 +470,6 @@ pub fn acrylic_supported() -> bool {
 /// 是否支持 Win11 22H2+ 的 WUC 自绘实时亚克力（可调模糊）。
 pub fn wuc_supported() -> bool {
     acrylic_backend() == AcrylicBackend::Wuc
-}
-
-#[repr(C)]
-struct AccentPolicy {
-    state: i32,
-    flags: i32,
-    gradient_color: u32,
-    animation_id: i32,
-}
-
-#[repr(C)]
-struct WcaData {
-    attribute: i32,
-    data: *mut core::ffi::c_void,
-    size: usize,
-}
-
-unsafe fn set_accent(hwnd: HWND, state: i32) -> bool {
-    unsafe {
-        let mut policy = AccentPolicy {
-            state,
-            flags: 2,
-            gradient_color: 0,
-            animation_id: 0,
-        };
-        let mut data = WcaData {
-            attribute: 19, // WCA_ACCENT_POLICY
-            data: &mut policy as *mut _ as *mut core::ffi::c_void,
-            size: std::mem::size_of::<AccentPolicy>(),
-        };
-        // 未文档化 API，user32.lib 没有导出符号，只能运行时取地址。
-        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
-            return false;
-        };
-        let Some(proc) = GetProcAddress(user32, windows::core::s!("SetWindowCompositionAttribute"))
-        else {
-            return false;
-        };
-        let f: unsafe extern "system" fn(HWND, *mut WcaData) -> i32 = std::mem::transmute(proc);
-        f(hwnd, &mut data) != 0
-    }
 }
 
 /// 切换主窗口是否置顶。
@@ -610,8 +556,8 @@ pub fn acrylic_look() -> AcrylicLook {
 }
 
 /// 应用窗口背景材质。返回 true 表示系统亚克力材质正在生效。
-/// Win11 22H2+ 走 DWM system backdrop（WUC 激活时由 WUC 自绘，不启用 DWM 材质）；
-/// Win10 1809+ 走 WCA 经典亚克力；毛玻璃/纯色会关闭系统材质并返回 false。
+/// Win11 22H2+ 走 DWM/WUC 亚克力；Win10 及更早版本不启用系统亚克力，
+/// 返回 false 由上层自动回退自绘毛玻璃。毛玻璃/纯色会关闭系统材质并返回 false。
 pub fn set_backdrop(
     hwnd: HWND,
     mode: crate::settings::BackgroundMode,
@@ -638,21 +584,11 @@ pub fn set_backdrop(
             )
             .is_ok();
             if ok {
-                let _ = set_accent(hwnd, 0);
                 return true;
             }
-            // Win11 22H2+ 上 DWM system backdrop 失败时，退回经典 WCA。
-            let _ = set_accent(hwnd, 0);
-            return set_accent(hwnd, 4);
         }
-        if want_acrylic && backend == AcrylicBackend::Accent {
-            let _ = DwmExtendFrameIntoClientArea(hwnd, &extend);
-            return set_accent(hwnd, 4);
-        }
-        // 亚克力需要把整个客户区扩成 DWM 框架，材质才透得出来；
-        // 毛玻璃/纯色把边距清零，避免扩展框架垫一层系统纯白，
-        // 这样纯色的半透明区域才能由 DComp 直接和桌面合成。
-        let _ = set_accent(hwnd, 0);
+        // 毛玻璃/纯色/亚克力不可用时关闭系统背景材质并清零框架边距，
+        // 避免扩展框架垫一层系统纯白，让 DComp 直接和桌面合成。
         let margins = MARGINS::default();
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
         let kind: u32 = 0; // DWMSBT_AUTO
